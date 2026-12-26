@@ -42,12 +42,23 @@ pub enum Line {
 }
 
 /// Outcome of reading one bounded newline-delimited line from a byte buffer.
+/// Inspect `LineReader.close_reason()` for the explicit terminal cause (`.Eof`,
+/// `.Overrun`, or `.InvalidUtf8`).
 @derive(Eq, Show)
 pub enum ReadLineResult {
     Line(str)
     Eof
     Pending
     Overrun
+}
+
+/// Why a `LineReader` stopped accepting bytes.
+@derive(Copy, Eq, Show)
+pub enum LineReaderClose {
+    Open
+    Eof
+    Overrun
+    InvalidUtf8
 }
 
 /// Bounded outbound FIFO queue with `64 KiB` write batching and `4 MiB` cap.
@@ -57,10 +68,18 @@ pub struct Outbound {
     priv messages: Vec<str>
     priv bytes: u64
     priv closed: bool
+    priv pending: std.bytes.Bytes
+    priv pending_off: u64
 }
 
 pub fn Outbound.new() -> Outbound {
-    Outbound { messages: [], bytes: 0, closed: false }
+    Outbound {
+        messages: []
+        bytes: 0
+        closed: false
+        pending: std.bytes.Bytes.new()
+        pending_off: 0
+    }
 }
 
 pub fn Outbound.is_closed(o: Outbound) -> bool {
@@ -68,7 +87,8 @@ pub fn Outbound.is_closed(o: Outbound) -> bool {
 }
 
 pub fn Outbound.queued_bytes(o: Outbound) -> u64 {
-    o.bytes
+    let rem = if o.pending_off < o.pending.len() { o.pending.len() - o.pending_off } else { 0u64 }
+    o.bytes + rem
 }
 
 pub fn Outbound.queued_len(o: Outbound) -> u64 {
@@ -83,6 +103,8 @@ pub fn Outbound.close(mut o: Outbound) {
     o.closed = true
     o.messages.clear()
     o.bytes = 0
+    o.pending.clear()
+    o.pending_off = 0
 }
 
 /// Queue one serialized JSON line without blocking. Returns `false` if closed or overflowed.
@@ -91,7 +113,11 @@ pub fn Outbound.send(mut o: Outbound, json: str) -> bool {
         return false
     }
     let size = json.len() + 1
-    if size > MAX_QUEUED || o.bytes + size > MAX_QUEUED {
+    if size > MAX_QUEUED {
+        o.close()
+        return false
+    }
+    if o.queued_bytes() > MAX_QUEUED - size {
         o.close()
         return false
     }
@@ -108,9 +134,15 @@ pub fn Outbound.take_batch(mut o: Outbound) -> Option<std.bytes.Bytes> {
     }
     let buf = std.bytes.Bytes.new()
     let take_count: u64 = 0
-    while take_count < o.messages.len() && buf.len() < MAX_BATCH {
+    while take_count < o.messages.len() {
         let line = o.messages[take_count].clone()
         let line_size = line.len() + 1
+        // Stop before exceeding MAX_BATCH once this batch already holds a message.
+        // A single message larger than MAX_BATCH is still emitted alone so the
+        // queue always makes progress.
+        if take_count > 0 && buf.len() + line_size > MAX_BATCH {
+            break
+        }
         if o.bytes >= line_size {
             o.bytes = o.bytes - line_size
         } else {
@@ -129,118 +161,220 @@ pub fn Outbound.take_batch(mut o: Outbound) -> Option<std.bytes.Bytes> {
     .Some(move buf)
 }
 
+/// Whether `o` holds unwritten bytes from an earlier partial write.
+pub fn Outbound.has_pending(o: Outbound) -> bool {
+    o.pending_off < o.pending.len()
+}
+
+/// Ensure `pending` holds a non-empty batch from the front of the queue.
+/// Returns `false` when nothing remains to send (or the queue is closed).
+pub fn Outbound.fill_pending(mut o: Outbound) -> bool {
+    if o.closed {
+        return false
+    }
+    if o.has_pending() {
+        return true
+    }
+    o.pending.clear()
+    o.pending_off = 0
+    match o.take_batch() {
+        .Some(buf) => {
+            o.pending = move buf
+            o.pending_off = 0
+            o.has_pending()
+        }
+        .None => false
+    }
+}
+
+/// Slice of currently unwritten pending bytes.
+pub fn Outbound.pending_slice(o: Outbound) -> [u8] {
+    o.pending.view_of()[o.pending_off..o.pending.len()]
+}
+
+/// Advance the pending write cursor by `n` bytes written (clamped to remaining).
+pub fn Outbound.advance_pending(mut o: Outbound, n: u64) {
+    let rem = if o.pending_off < o.pending.len() { o.pending.len() - o.pending_off } else { 0u64 }
+    let step = if n < rem { n } else { rem }
+    o.pending_off = o.pending_off + step
+    if o.pending_off >= o.pending.len() {
+        o.pending.clear()
+        o.pending_off = 0
+    }
+}
+
 /// Bounded incremental line reader enforcing `max_line` bytes (default `MAX_LINE`).
 /// Guaranteed to yield `Line.Closed` on EOF, overrun, invalid UTF-8, or read failure.
 pub struct LineReader {
     priv buf: std.bytes.Bytes
+    priv pos: u64
     priv max_line: u64
+    priv cur_line_len: u64
+    priv pending_newlines: u64
     priv closed: bool
+    priv close_reason: LineReaderClose
 }
 
 pub fn LineReader.new(max_line: u64 = MAX_LINE) -> LineReader {
-    LineReader { buf: std.bytes.Bytes.new(), max_line, closed: false }
+    LineReader {
+        buf: std.bytes.Bytes.new()
+        pos: 0
+        max_line
+        cur_line_len: 0
+        pending_newlines: 0
+        closed: false
+        close_reason: .Open
+    }
 }
 
 pub fn LineReader.is_closed(r: LineReader) -> bool {
     r.closed
 }
 
+/// Explicit terminal cause for this reader (`.Open` while still accepting bytes).
+pub fn LineReader.close_reason(r: LineReader) -> LineReaderClose {
+    r.close_reason
+}
+
 /// Append raw bytes read from the socket. Exceeding `max_line` without a newline
 /// marks the reader closed (overrun) so memory stays strictly bounded.
+/// Tracks the current line length incrementally, so chunked delivery is O(N) total.
 pub fn LineReader.feed(mut r: LineReader, chunk: [u8]) -> bool {
     if r.closed {
         return false
     }
-    let cur_len: u64 = 0
-    let existing = r.buf.view_of()
-    for i in 0..existing.len() {
-        if existing[i] == '\n' {
-            cur_len = 0
-        } else {
-            cur_len = cur_len + 1
-        }
+    // Drop fully consumed prefix space before appending if a cursor accumulated.
+    if r.pos > 0 && (r.pos >= r.buf.len() || (r.pos >= 4096u64 && r.pos >= r.buf.len() - r.pos)) {
+        let off = r.pos
+        r.buf.consume(off)
+        r.pos = 0
     }
     for b in chunk {
         if b == '\n' {
-            cur_len = 0
+            r.cur_line_len = 0
+            r.pending_newlines = r.pending_newlines + 1
         } else {
-            cur_len = cur_len + 1
-            if cur_len > r.max_line {
+            if r.cur_line_len >= r.max_line {
                 r.buf.clear()
+                r.pos = 0
+                r.cur_line_len = 0
+                r.pending_newlines = 0
                 r.closed = true
+                r.close_reason = .Overrun
                 return false
             }
+            r.cur_line_len = r.cur_line_len + 1
         }
         r.buf.push_byte(b)
     }
     true
 }
 
+priv fn LineReader.fail(mut r: LineReader, reason: LineReaderClose) {
+    r.buf.clear()
+    r.pos = 0
+    r.cur_line_len = 0
+    r.pending_newlines = 0
+    r.closed = true
+    r.close_reason = reason
+}
+
+priv fn LineReader.compact(mut r: LineReader) {
+    if r.pos == 0 {
+        return
+    }
+    if r.pos >= r.buf.len() {
+        r.buf.clear()
+        r.pos = 0
+    } else if r.pos >= r.buf.len() - r.pos {
+        let off = r.pos
+        r.buf.consume(off)
+        r.pos = 0
+    }
+}
+
 /// Pop the next complete newline-delimited line from the buffer, stripping trailing `\r`.
 /// If `eof` is true and no newline remains, flushes a final unterminated line then reports `.Eof`.
+/// Uses a read offset cursor compacted when consumed or half-consumed (O(1) amortized per line).
+/// Terminal failures are explicit in `close_reason()`: `.Overrun` is reserved for
+/// exceeding `max_line`, while invalid UTF-8 closes with `.InvalidUtf8` and yields
+/// `.Eof` instead of pretending to be an overrun. After EOF, `.Eof` is returned persistently.
 pub fn LineReader.next_line(mut r: LineReader, eof: bool) -> ReadLineResult {
     if r.closed {
-        return .Overrun
+        if r.close_reason is .Overrun {
+            return .Overrun
+        }
+        return .Eof
     }
     let view = r.buf.view_of()
-    let nl_pos: Option<u64> = .None
-    for i in 0..view.len() {
-        if view[i] == '\n' {
-            nl_pos = .Some(i)
-            break
+    let unread_len = view.len() - r.pos
+    let nl_pos: Option<u64> = if r.pending_newlines == 0 {
+        .None
+    } else {
+        let found: Option<u64> = .None
+        for i in r.pos..view.len() {
+            if view[i] == '\n' {
+                found = .Some(i)
+                break
+            }
         }
+        found
     }
     match nl_pos {
-        .Some(pos) => {
-            if pos > r.max_line {
-                r.buf.clear()
-                r.closed = true
+        .Some(nl) => {
+            let start = r.pos
+            if nl - start > r.max_line {
+                r.fail(.Overrun)
                 return .Overrun
             }
-            let end = if pos > 0 && view[pos - 1] == '\r' { pos - 1 } else { pos }
-            let line_bytes: Vec<u8> = []
-            for i in 0..end {
+            let end = if nl > start && view[nl - 1] == '\r' { nl - 1 } else { nl }
+            let line_bytes: Vec<u8> = Vec.with_capacity(end - start)
+            for i in start..end {
                 line_bytes.push(view[i])
             }
-            let rest = std.bytes.Bytes.new()
-            for i in (pos + 1)..view.len() {
-                rest.push_byte(view[i])
+            r.pos = nl + 1
+            if r.pending_newlines > 0 {
+                r.pending_newlines = r.pending_newlines - 1
             }
-            r.buf = move rest
+            if r.pending_newlines == 0 {
+                r.cur_line_len = unread_len - (r.pos - start)
+            }
             let decoded = try {
                 std.text.from_utf8(line_bytes)?
             } catch {
                 std.Malformed { .. } => {
-                    r.buf.clear()
-                    r.closed = true
-                    return .Overrun
+                    r.fail(.InvalidUtf8)
+                    return .Eof
                 }
             }
+            r.compact()
             .Line(move decoded)
         }
         .None => {
-            if view.len() > r.max_line {
-                r.buf.clear()
-                r.closed = true
+            if unread_len > r.max_line {
+                r.fail(.Overrun)
                 return .Overrun
             }
             if !eof {
                 return .Pending
             }
-            if view.is_empty() {
-                r.closed = true
+            if unread_len == 0u64 {
+                r.fail(.Eof)
                 return .Eof
             }
-            let line_bytes: Vec<u8> = []
-            for i in 0..view.len() {
+            let start = r.pos
+            let line_bytes: Vec<u8> = Vec.with_capacity(unread_len)
+            for i in start..view.len() {
                 line_bytes.push(view[i])
             }
-            r.buf.clear()
-            r.closed = true
+            r.fail(.Eof)
             let decoded = try {
                 std.text.from_utf8(line_bytes)?
             } catch {
-                std.Malformed { .. } => return .Overrun
+                std.Malformed { .. } => {
+                    r.close_reason = .InvalidUtf8
+                    return .Eof
+                }
             }
             .Line(move decoded)
         }

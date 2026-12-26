@@ -1,6 +1,12 @@
 /// SPDX-License-Identifier: GPL-3.0-or-later
 namespace artery.apply.config
 
+priv const MAX_IDLE_SECS_U64: u64 = 18446744073709551
+priv const MAX_IDLE_SECS_I64: i64 = 18446744073709551
+priv const MAX_I32_VALUE: i64 = 2147483647
+priv const MAX_U32_VALUE: i64 = 4294967295
+priv const MAX_I64_VALUE: i64 = 9223372036854775807
+
 priv fn parse_bind_action(raw: str) -> artery.input.binding.Action {
     let s = raw.trim()
     if s == "close" { return .Close }
@@ -90,17 +96,27 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
         state.lock_power.lid_action = artery.state.lock_power.LidAction.from_str(la)
     }
     if cfg.idle.blank_after is .Some(ba) {
-        state.input.idle.blank_after_ms = ba * 1000
+        let clamped = if ba > MAX_IDLE_SECS_U64 { MAX_IDLE_SECS_U64 } else { ba }
+        state.input.idle.blank_after_ms = clamped * 1000u64
     }
     if cfg.idle.lock_after is .Some(la) {
-        state.input.idle.lock_after_ms = la * 1000
+        let clamped = if la > MAX_IDLE_SECS_U64 { MAX_IDLE_SECS_U64 } else { la }
+        state.input.idle.lock_after_ms = clamped * 1000u64
         state.lock_power.lock_enabled = la > 0
+        if la == 0u64 {
+            state.lock_power.lock_delay_deadline_ms = .None
+        }
     }
     if cfg.idle.lock_delay is .Some(ld) {
-        state.lock_power.lock_delay_ms = ld * 1000
+        let clamped = if ld > MAX_IDLE_SECS_U64 { MAX_IDLE_SECS_U64 } else { ld }
+        state.lock_power.lock_delay_ms = clamped * 1000u64
+        if ld == 0u64 {
+            state.lock_power.lock_delay_deadline_ms = .None
+        }
     }
     if cfg.idle.dim_after is .Some(da) {
-        state.input.idle.dim_after_ms = da * 1000
+        let clamped = if da > MAX_IDLE_SECS_U64 { MAX_IDLE_SECS_U64 } else { da }
+        state.input.idle.dim_after_ms = clamped * 1000u64
     }
     if cfg.idle.dim_floor is .Some(df) {
         state.input.idle.dim_floor = df
@@ -164,15 +180,14 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
         add_or_replace_bind(mut binds, "Mod4+Home", "shell layout.focus first")
         add_or_replace_bind(mut binds, "Mod4+End", "shell layout.focus last")
     }
-    let focus_verb = if is_scrolling { "shell layout.focus" } else { "shell layout.focus" }
-    add_or_replace_bind(mut binds, "Mod4+h", "$focus_verb left")
-    add_or_replace_bind(mut binds, "Mod4+j", "$focus_verb down")
-    add_or_replace_bind(mut binds, "Mod4+k", "$focus_verb up")
-    add_or_replace_bind(mut binds, "Mod4+l", "$focus_verb right")
-    add_or_replace_bind(mut binds, "Mod4+Left", "$focus_verb left")
-    add_or_replace_bind(mut binds, "Mod4+Down", "$focus_verb down")
-    add_or_replace_bind(mut binds, "Mod4+Up", "$focus_verb up")
-    add_or_replace_bind(mut binds, "Mod4+Right", "$focus_verb right")
+    add_or_replace_bind(mut binds, "Mod4+h", "shell layout.focus left")
+    add_or_replace_bind(mut binds, "Mod4+j", "shell layout.focus down")
+    add_or_replace_bind(mut binds, "Mod4+k", "shell layout.focus up")
+    add_or_replace_bind(mut binds, "Mod4+l", "shell layout.focus right")
+    add_or_replace_bind(mut binds, "Mod4+Left", "shell layout.focus left")
+    add_or_replace_bind(mut binds, "Mod4+Down", "shell layout.focus down")
+    add_or_replace_bind(mut binds, "Mod4+Up", "shell layout.focus up")
+    add_or_replace_bind(mut binds, "Mod4+Right", "shell layout.focus right")
     add_or_replace_bind(mut binds, "Mod4+Shift+h", "shell window.move left")
     add_or_replace_bind(mut binds, "Mod4+Shift+j", "shell window.move down")
     add_or_replace_bind(mut binds, "Mod4+Shift+k", "shell window.move up")
@@ -220,12 +235,6 @@ priv struct BindJson {
     pub action: str
 }
 
-@derive(Copy, std.Json)
-priv struct SettingsPatchJson {
-    pub gaps: GapsJson
-    pub border: BorderJson
-}
-
 @derive(std.Json)
 priv struct ConfigSavedMsg {
     @std.Json(rename: "type")
@@ -247,6 +256,22 @@ priv fn send_err(mut state: artery.state.ArteryState, client_id: u64, context: s
     state.ipc.send_to(client_id, std.json.encode(ErrorMsg { context: context.clone(), message: message.clone() }))
 }
 
+/// Read optional integer field `key` and validate `lo <= v <= hi`.
+/// Returns `.Err(true)` when present but non-integer or outside `[lo, hi]` instead of silently dropping it.
+priv fn opt_bounded_i64(cur: std.json.Cursor, key: str, lo: i64, hi: i64) -> Result<Option<i64>, bool> {
+    let field_opt = cur.opt_field(key) catch { std.json.Bad { .. } => return .Err(true) }
+    match field_opt {
+        .None => .Ok(.None)
+        .Some(f) => {
+            let v = f.as_i64() catch { std.json.Bad { .. } => return .Err(true) }
+            if v < lo || v > hi {
+                return .Err(true)
+            }
+            .Ok(.Some(v))
+        }
+    }
+}
+
 priv fn valid_wallpaper_mode(m: str) -> bool {
     m == "fill" || m == "fit" || m == "stretch" || m == "center" || m == "tile"
 }
@@ -255,7 +280,8 @@ priv fn compact_json_single_line(s: str) -> str {
     let b = std.bytes.Bytes.new()
     let in_str = false
     let esc = false
-    for i in 0..s.len() {
+    let i: u64 = 0
+    while i < s.len() {
         let ch = s.byte(i)
         if in_str {
             if esc {
@@ -267,61 +293,104 @@ priv fn compact_json_single_line(s: str) -> str {
             } else if ch == '"' {
                 b.push_byte(ch)
                 in_str = false
+            } else if ch == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0xA8 {
+                b.push_str("\\u2028")
+                i += 3
+                continue
+            } else if ch == 0xE2 && i + 2 < s.len() && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0xA9 {
+                b.push_str("\\u2029")
+                i += 3
+                continue
             } else if ch == '\n' {
                 b.push_str("\\n")
             } else if ch == '\r' {
                 b.push_str("\\r")
+            } else if ch < 0x20u8 {
+                // RFC 8259 forbids unescaped U+0000..U+001F inside strings (covers \t, \b, \f, etc.).
+                b.push_str("\\u00")
+                let n = ch.to_u64()
+                b.push_byte("0123456789abcdef".byte(n / 16u64))
+                b.push_byte("0123456789abcdef".byte(n % 16u64))
             } else {
-                b.push_byte(ch)
+                std.json.push_escape_byte(mut b, ch)
             }
         } else {
             if ch == '"' {
                 b.push_byte(ch)
                 in_str = true
-            } else if ch == '\n' || ch == '\r' || ch == '\t' {
+            } else if ch <= ' ' {
                 // strip formatting whitespace outside strings so NDJSON stays single-line
             } else {
                 b.push_byte(ch)
             }
         }
+        i += 1
     }
     b.to_str() ?? ""
 }
 
+/// True for keys emitted from live compositor state in `format_config_event`,
+/// which override (never duplicate) the same keys in `state.config.raw_json`.
+priv fn live_config_event_key(key: str) -> bool {
+    key == "type"
+        || key == "layout"
+        || key == "corner_radius"
+        || key == "cm_auto_hdr"
+        || key == "adaptive_sync"
+        || key == "gaps"
+        || key == "border"
+        || key == "wallpaper"
+        || key == "wallpaper_mode"
+        || key == "wallpaper_extensions"
+        || key == "binds"
+}
+
 /// Format the full `config` event JSON carried by `config.query` and `view.query`.
 pub fn format_config_event(state: artery.state.ArteryState) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"type\":\"config\"")
-    // Forward all user config.json fields (wallpaper_extension, wallpaper_extensions,
-    // wallpaper_options, bar_items, theme, opacity, etc.) verbatim first so the shell
-    // receives the full bootstrap config, then overlay live compositor state fields.
-    let raw = compact_json_single_line(state.config.raw_json.trim())
-    if raw.len() >= 2 && raw.starts_with("{") && raw.ends_with("}") {
-        let inner = raw[1..raw.len() - 1].trim()
-        if !inner.is_empty() {
-            out.push_byte(',')
-            out.push_str(inner)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "config")
+
+    // Forward user config.json fields that are not overridden by live compositor
+    // state, emitting each key at most once with validated JSON values.
+    let raw = state.config.raw_json.trim()
+    if raw.starts_with("{") && raw.ends_with("}") {
+        let raw_b = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(raw_b.view_of())
+        let seen: Set<str> = Set.new()
+        loop {
+            let nf = root.next_field() catch { std.json.Bad { .. } => .None }
+            match nf {
+                .Some(f) => {
+                    if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) is .Some(key) {
+                        if !live_config_event_key(key) && !seen.contains(key) {
+                            if (try { Option<str>.Some(std.bytes.to_str(f.value.raw()?)?) } catch { std.json.Bad { .. } | std.Malformed { .. } => Option<str>.None }) is .Some(val_text) {
+                                let _ = seen.insert(key.clone())
+                                w.field_raw(key, val_text) catch { std.json.Bad { .. } => {} }
+                            }
+                        }
+                    }
+                }
+                .None => break,
+            }
         }
     }
-    let hdr_str = if state.outputs.cm_auto_hdr { "true" } else { "false" }
-    let vrr_str = if state.outputs.adaptive_sync { "true" } else { "false" }
-    out.push_str(",\"layout\":")
-    std.json.push_str(mut out, state.active_layout)
-    out.push_str(",\"corner_radius\":${state.corner_radius},\"cm_auto_hdr\":$hdr_str,\"adaptive_sync\":$vrr_str,\"gaps\":")
-    out.push_str(std.json.encode(GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart }))
-    out.push_str(",\"border\":")
-    out.push_str(std.json.encode(BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart }))
+
+    w.field_str("layout", state.active_layout)
+    w.field_i64("corner_radius", state.corner_radius.to_i64())
+    w.field_bool("cm_auto_hdr", state.outputs.cm_auto_hdr)
+    w.field_bool("adaptive_sync", state.outputs.adaptive_sync)
+    w.field("gaps", GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart })
+    w.field("border", BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart })
     if state.config.wallpaper is .Some(wp) {
         if !wp.is_empty() {
-            let wp_url = if wp.starts_with("/") { "file://$wp" } else { wp.clone() }
-            out.push_str(",\"wallpaper\":")
-            std.json.push_str(mut out, wp_url)
+            let wp_url = if wp.starts_with("/") { artery_ipc.file_url(wp) } else { wp.clone() }
+            w.field_str("wallpaper", wp_url)
         }
     }
     if state.config.wallpaper_mode is .Some(wm) {
         if !wm.is_empty() {
-            out.push_str(",\"wallpaper_mode\":")
-            std.json.push_str(mut out, wm)
+            w.field_str("wallpaper_mode", wm)
         }
     }
     if !state.config.wallpaper_extensions.is_empty() {
@@ -339,26 +408,97 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
             let full_url = if raw_p.starts_with("file://") || raw_p.starts_with("http://") || raw_p.starts_with("https://") {
                 raw_p.clone()
             } else if raw_p.starts_with("/") {
-                "file://$raw_p"
+                artery_ipc.file_url(raw_p)
             } else if !cfg_dir.is_empty() {
-                "file://$cfg_dir/$raw_p"
+                artery_ipc.file_url(std.path.join(cfg_dir, raw_p))
             } else {
                 raw_p.clone()
             }
             exts.push(WallpaperExtJson { name: pair.0.clone(), url: full_url })
         }
-        out.push_str(",\"wallpaper_extensions\":")
-        out.push_str(std.json.encode(exts))
+        w.field("wallpaper_extensions", exts)
     }
     let binds: Vec<BindJson> = []
     for i in 0..state.config.binds.len() {
         let pair = state.config.binds[i]
         binds.push(BindJson { chord: pair.0.clone(), action: pair.1.clone() })
     }
-    out.push_str(",\"binds\":")
-    out.push_str(std.json.encode(binds))
-    out.push_byte('}')
-    out.to_str() ?? "{\"type\":\"config\"}"
+    w.field("binds", binds)
+    w.end_object()
+    compact_json_single_line(w.finish())
+}
+
+/// Encode the full runtime settings overlay persisted by `config.save` into
+/// `settings.json` (consumed by `settings.parse_overlay` and config JSON readers).
+priv fn encode_settings_overlay_json(state: artery.state.ArteryState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("gaps", GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart })
+    w.field("border", BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart })
+    if state.config.layout is .Some(l) {
+        if !l.is_empty() { w.field_str("layout", l) }
+    } else if !state.active_layout.is_empty() {
+        w.field_str("layout", state.active_layout)
+    }
+    if state.config.wallpaper is .Some(wp) {
+        if !wp.is_empty() { w.field_str("wallpaper", wp) }
+    }
+    if state.config.wallpaper_mode is .Some(wm) {
+        if !wm.is_empty() { w.field_str("wallpaper_mode", wm) }
+    }
+    if state.config.dark_mode is .Some(d) { w.field_bool("dark_mode", d) }
+    w.field_bool("adaptive_sync", state.config.adaptive_sync ?? state.outputs.adaptive_sync)
+    w.field_bool("cm_auto_hdr", state.config.cm_auto_hdr ?? state.outputs.cm_auto_hdr)
+
+    if state.config.cursor_theme is .Some(ct) { w.field_str("cursor_theme", ct) }
+    if state.config.cursor_size is .Some(cs) { w.field_u64("cursor_size", cs.to_u64()) }
+    if state.config.cursor_hide_after_ms is .Some(chm) { w.field_u64("cursor_hide_after_ms", chm) }
+    if !state.config.cursor_theme.is_none() || !state.config.cursor_size.is_none() || !state.config.cursor_hide_after_ms.is_none() {
+        w.key("cursor")
+        w.begin_object()
+        if state.config.cursor_theme is .Some(ct2) { w.field_str("theme", ct2) }
+        if state.config.cursor_size is .Some(cs2) { w.field_u64("size", cs2.to_u64()) }
+        if state.config.cursor_hide_after_ms is .Some(chm2) { w.field_u64("hide_after_ms", chm2) }
+        w.end_object()
+    }
+
+    w.key("idle")
+    w.begin_object()
+    if state.config.idle.blank_after is .Some(v) { w.field_u64("blank_after", v) }
+    if state.config.idle.lock_after is .Some(v) { w.field_u64("lock_after", v) }
+    if state.config.idle.lock_delay is .Some(v) { w.field_u64("lock_delay", v) }
+    if state.config.idle.lock_command is .Some(v) { w.field_str("lock_command", v) }
+    if state.config.idle.dim_after is .Some(v) { w.field_u64("dim_after", v) }
+    if state.config.idle.dim_floor is .Some(v) { w.field_f64("dim_floor", v) }
+    w.end_object()
+
+    w.key("keyboard")
+    w.begin_object()
+    if state.config.keyboard.layout is .Some(v) { w.field_str("layout", v) }
+    if state.config.keyboard.variant is .Some(v) { w.field_str("variant", v) }
+    if state.config.keyboard.options is .Some(v) { w.field_str("options", v) }
+    if state.config.keyboard.rules is .Some(v) { w.field_str("rules", v) }
+    if state.config.keyboard.model is .Some(v) { w.field_str("model", v) }
+    if state.config.keyboard.repeat_rate is .Some(v) { w.field_i64("repeat_rate", v.to_i64()) }
+    if state.config.keyboard.repeat_delay is .Some(v) { w.field_i64("repeat_delay", v.to_i64()) }
+    if state.config.keyboard.numlock_by_default is .Some(v) { w.field_bool("numlock_by_default", v) }
+    w.end_object()
+
+    w.key("motion")
+    w.begin_object()
+    if state.config.motion.enabled is .Some(v) { w.field_bool("enabled", v) }
+    if state.config.motion.duration_ms is .Some(v) { w.field_f64("duration", v) }
+    if state.config.motion.style is .Some(v) { w.field_str("style", v) }
+    if state.config.motion.spring_mass is .Some(v) { w.field_f64("spring_mass", v) }
+    if state.config.motion.spring_stiffness is .Some(v) { w.field_f64("spring_stiffness", v) }
+    if state.config.motion.spring_damping is .Some(v) { w.field_f64("spring_damping", v) }
+    if state.config.motion.fade_dim_ms is .Some(v) { w.field_f64("fade_dim_ms", v) }
+    if state.config.motion.fade_popups_ms is .Some(v) { w.field_f64("fade_popups_ms", v) }
+    w.end_object()
+
+    w.field("opacity", state.config.opacity)
+    w.end_object()
+    w.finish()
 }
 
 pub fn dispatch(
@@ -376,18 +516,24 @@ pub fn dispatch(
             let new_inner = state.config.gaps_inner
             let new_outer = state.config.gaps_outer
             let new_smart = state.config.gaps_smart
-            if (cur.opt_i64("inner") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v < 0 {
-                    send_err(mut state, client_id, "config.gaps", "config.gaps: inner must be non-negative")
+            let inner_v = match opt_bounded_i64(cur, "inner", 0, MAX_I32_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.gaps", "config.gaps: inner must be an integer in 0..=2147483647")
                     return
                 }
+            }
+            let outer_v = match opt_bounded_i64(cur, "outer", 0, MAX_I32_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.gaps", "config.gaps: outer must be an integer in 0..=2147483647")
+                    return
+                }
+            }
+            if inner_v is .Some(v) {
                 new_inner = v.to_i32()
             }
-            if (cur.opt_i64("outer") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v < 0 {
-                    send_err(mut state, client_id, "config.gaps", "config.gaps: outer must be non-negative")
-                    return
-                }
+            if outer_v is .Some(v) {
                 new_outer = v.to_i32()
             }
             if (cur.opt_bool("smart") catch { std.json.Bad { .. } => .None }) is .Some(b) {
@@ -402,18 +548,24 @@ pub fn dispatch(
             let new_rad = state.corner_radius
             let new_w = state.config.border_width
             let new_smart = state.config.border_smart
-            if (cur.opt_i64("radius") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v < 0 {
-                    send_err(mut state, client_id, "config.border", "config.border: radius must be non-negative")
+            let rad_v = match opt_bounded_i64(cur, "radius", 0, MAX_I32_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.border", "config.border: radius must be an integer in 0..=2147483647")
                     return
                 }
+            }
+            let w_v = match opt_bounded_i64(cur, "width", 0, MAX_I32_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.border", "config.border: width must be an integer in 0..=2147483647")
+                    return
+                }
+            }
+            if rad_v is .Some(v) {
                 new_rad = v.to_i32()
             }
-            if (cur.opt_i64("width") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v < 0 {
-                    send_err(mut state, client_id, "config.border", "config.border: width must be non-negative")
-                    return
-                }
+            if w_v is .Some(v) {
                 new_w = v.to_i32()
             }
             if (cur.opt_bool("smart") catch { std.json.Bad { .. } => .None }) is .Some(b) {
@@ -434,8 +586,19 @@ pub fn dispatch(
                 } else if p.starts_with("#") {
                     next_path = .Some(p)
                 } else {
+                    if !p.starts_with("/") {
+                        send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: path must be absolute: $p")
+                        return
+                    }
+                    if p.contains("/../") || p.ends_with("/..") {
+                        send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: path must not contain '..' traversal: $p")
+                        return
+                    }
                     let exists = provide { std.mem.Arena } {
-                        let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => c"" }
+                        let cp = std.ffi.CStr.from_str(p) catch { std.Malformed { .. } => {
+                            send_err(mut state, client_id, "config.wallpaper", "config.wallpaper: invalid path (embedded NUL)")
+                            return
+                        } }
                         artery.sys.ArterySys.file_exists(cp) != 0
                     }
                     if !exists {
@@ -458,30 +621,43 @@ pub fn dispatch(
         }
         "config.save" => {
             let saved_path = ""
+            let wrote_ok = false
             if state.config_path is .Some(cp) {
                 if (try { Option<str>.Some(std.path.parent(cp)?) } catch { NotFound => .None }) is .Some(dir) {
                     if !dir.is_empty() {
                         saved_path = std.path.join(dir, "settings.json")
-                        let body = "${std.json.encode(SettingsPatchJson {
-                            gaps: GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart },
-                            border: BorderJson { radius: state.corner_radius, width: state.config.border_width, smart: state.config.border_smart },
-                        })}\n"
+                        let body = "${encode_settings_overlay_json(state)}\n"
                         let bbytes = std.bytes.of_str(body)
-                        let _ = provide { std.mem.Arena } {
+                        let rc = provide { std.mem.Arena } {
                             let sp = std.ffi.CStr.from_str(saved_path) catch { std.Malformed { .. } => c"" }
                             artery.sys.ArterySys.write_file(sp, bbytes.view_of(), bbytes.len())
                         }
+                        wrote_ok = rc == 0
                     }
                 }
             }
-            state.ipc.send_to(client_id, std.json.encode(ConfigSavedMsg { path: saved_path }))
+            if wrote_ok {
+                state.ipc.send_to(client_id, std.json.encode(ConfigSavedMsg { ok: true, path: saved_path }))
+            } else {
+                state.ipc.send_to(client_id, std.json.encode(ConfigSavedMsg { ok: false }))
+            }
         }
         "config.cursor" => {
-            if (cur.opt_i64("hide_after_ms") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v < 0 {
-                    send_err(mut state, client_id, "config.cursor", "config.cursor: hide_after_ms must be non-negative")
+            let hide_v = match opt_bounded_i64(cur, "hide_after_ms", 0, MAX_I64_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.cursor", "config.cursor: hide_after_ms must be a non-negative integer")
                     return
                 }
+            }
+            let size_v = match opt_bounded_i64(cur, "size", 1, MAX_U32_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.cursor", "config.cursor: size must be an integer in 1..=4294967295")
+                    return
+                }
+            }
+            if hide_v is .Some(v) {
                 state.input.cursor.hide_after_ms = v.to_u64()
                 state.config.cursor_hide_after_ms = .Some(v.to_u64())
                 if v == 0 {
@@ -492,57 +668,344 @@ pub fn dispatch(
                 state.input.cursor.theme = t.clone()
                 state.config.cursor_theme = .Some(t)
             }
-            if (cur.opt_i64("size") catch { std.json.Bad { .. } => .None }) is .Some(sz) {
-                if sz > 0 {
-                    state.input.cursor.size = sz.to_u32()
-                    state.config.cursor_size = .Some(sz.to_u32())
-                }
+            if size_v is .Some(sz) {
+                state.input.cursor.size = sz.to_u32()
+                state.config.cursor_size = .Some(sz.to_u32())
             }
             state.needs_render = true
         }
         "config.idle" => {
-            if (cur.opt_i64("blank_after") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v >= 0 {
-                    state.input.idle.blank_after_ms = v.to_u64() * 1000u64
-                    state.config.idle.blank_after = .Some(v.to_u64())
+            let blank_v = match opt_bounded_i64(cur, "blank_after", 0, MAX_IDLE_SECS_I64) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.idle", "config.idle: blank_after must be in 0..=18446744073709551 seconds")
+                    return
                 }
             }
-            if (cur.opt_i64("lock_after") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v >= 0 {
-                    state.input.idle.lock_after_ms = v.to_u64() * 1000u64
-                    state.lock_power.lock_enabled = v > 0
-                    state.config.idle.lock_after = .Some(v.to_u64())
+            let lock_after_v = match opt_bounded_i64(cur, "lock_after", 0, MAX_IDLE_SECS_I64) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.idle", "config.idle: lock_after must be in 0..=18446744073709551 seconds")
+                    return
                 }
             }
-            if (cur.opt_i64("lock_delay") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v >= 0 {
-                    state.lock_power.lock_delay_ms = v.to_u64() * 1000u64
-                    state.config.idle.lock_delay = .Some(v.to_u64())
+            let lock_delay_v = match opt_bounded_i64(cur, "lock_delay", 0, MAX_IDLE_SECS_I64) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.idle", "config.idle: lock_delay must be in 0..=18446744073709551 seconds")
+                    return
                 }
             }
-            if (cur.opt_i64("dim_after") catch { std.json.Bad { .. } => .None }) is .Some(v) {
-                if v >= 0 {
-                    state.input.idle.dim_after_ms = v.to_u64() * 1000u64
-                    state.config.idle.dim_after = .Some(v.to_u64())
+            let dim_after_v = match opt_bounded_i64(cur, "dim_after", 0, MAX_IDLE_SECS_I64) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.idle", "config.idle: dim_after must be in 0..=18446744073709551 seconds")
+                    return
                 }
             }
-            if (cur.opt_f64("dim_floor") catch { std.json.Bad { .. } => .None }) is .Some(df) {
+            let dim_floor_v = (cur.opt_f64("dim_floor") catch { std.json.Bad { .. } => .None })
+            if dim_floor_v is .Some(df) {
                 if df.is_nan() || df < 0.0 || df > 1.0 {
                     send_err(mut state, client_id, "config.idle", "config.idle: dim_floor must be in 0..=1")
                     return
                 }
+            }
+            if blank_v is .Some(v) {
+                state.input.idle.blank_after_ms = v.to_u64() * 1000u64
+                state.config.idle.blank_after = .Some(v.to_u64())
+            }
+            if lock_after_v is .Some(v) {
+                state.input.idle.lock_after_ms = v.to_u64() * 1000u64
+                state.lock_power.lock_enabled = v > 0
+                if v == 0 {
+                    state.lock_power.lock_delay_deadline_ms = .None
+                }
+                state.config.idle.lock_after = .Some(v.to_u64())
+            }
+            if lock_delay_v is .Some(v) {
+                state.lock_power.lock_delay_ms = v.to_u64() * 1000u64
+                if v == 0 {
+                    state.lock_power.lock_delay_deadline_ms = .None
+                }
+                state.config.idle.lock_delay = .Some(v.to_u64())
+            }
+            if dim_after_v is .Some(v) {
+                state.input.idle.dim_after_ms = v.to_u64() * 1000u64
+                state.config.idle.dim_after = .Some(v.to_u64())
+            }
+            if dim_floor_v is .Some(df) {
                 state.input.idle.dim_floor = df
                 state.config.idle.dim_floor = .Some(df)
             }
         }
         "config.reload" => {
+            // Documented stub: only flags HDR re-check and re-render; no config file re-parse here.
             state.auto_hdr_pending = true
             state.needs_render = true
         }
         "settings.apply" => {
+            // Documented stub: only flags HDR re-check and re-render; patch merging lives elsewhere.
             state.auto_hdr_pending = true
             state.needs_render = true
         }
-        _ => {}
+        _ => {
+            // Explicit error also covers table-exposed but unimplemented config.keyboard /
+            // config.dark_mode / config.extensions instead of silently swallowing them.
+            send_err(mut state, client_id, req_type, "unsupported or unknown config request: $req_type")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ControlEchoJson {
+    pub s: str
+}
+
+priv fn test_config_dispatch(mut state: artery.state.ArteryState, req_type: str, json_body: str) -> str needs { artery.sys.ArterySys } {
+    if state.ipc.clients.is_empty() {
+        state.ipc.clients.push(artery.ipc.server.IpcClient {
+            id: 1,
+            fd: -1,
+            pid: 1001,
+            exe: .Some("/usr/bin/artery"),
+            trusted: true,
+            is_shell: true,
+        })
+    }
+    state.ipc.clients[0].tx_buf = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(json_body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    dispatch(mut state, req_type, cur, 1)
+    state.ipc.clients[0].tx_buf.to_str() ?? ""
+}
+
+test "config.gaps and config.border reject i32 overflow and preserve prior values" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let r1 = test_config_dispatch(mut state, "config.gaps", "{\"inner\":2147483648}")
+        assert r1.contains("\"type\":\"error\"")
+        assert state.config.gaps_inner == 0
+
+        let r2 = test_config_dispatch(mut state, "config.gaps", "{\"outer\":2147483648}")
+        assert r2.contains("\"type\":\"error\"")
+        assert state.config.gaps_outer == 0
+
+        let r3 = test_config_dispatch(mut state, "config.gaps", "{\"inner\":9223372036854775808}")
+        assert r3.contains("\"type\":\"error\"")
+        assert state.config.gaps_inner == 0
+
+        let ok1 = test_config_dispatch(mut state, "config.gaps", "{\"inner\":2147483647,\"outer\":32}")
+        assert !ok1.contains("\"type\":\"error\"")
+        assert state.config.gaps_inner == 2147483647
+        assert state.config.gaps_outer == 32
+
+        let orig_rad = state.corner_radius
+        let orig_bw = state.config.border_width
+        let b1 = test_config_dispatch(mut state, "config.border", "{\"radius\":2147483648}")
+        assert b1.contains("\"type\":\"error\"")
+        assert state.corner_radius == orig_rad
+
+        let b2 = test_config_dispatch(mut state, "config.border", "{\"width\":2147483648}")
+        assert b2.contains("\"type\":\"error\"")
+        assert state.config.border_width == orig_bw
+
+        let bok = test_config_dispatch(mut state, "config.border", "{\"width\":64,\"radius\":12}")
+        assert !bok.contains("\"type\":\"error\"")
+        assert state.config.border_width == 64
+        assert state.corner_radius == 12
+    }
+}
+
+test "config.cursor rejects non-positive or overflowing size" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        let orig_size = state.input.cursor.size
+
+        let s0 = test_config_dispatch(mut state, "config.cursor", "{\"size\":0}")
+        assert s0.contains("\"type\":\"error\"")
+        assert state.input.cursor.size == orig_size
+
+        let sneg = test_config_dispatch(mut state, "config.cursor", "{\"size\":-2}")
+        assert sneg.contains("\"type\":\"error\"")
+        assert state.input.cursor.size == orig_size
+
+        let sover = test_config_dispatch(mut state, "config.cursor", "{\"size\":4294967296}")
+        assert sover.contains("\"type\":\"error\"")
+        assert state.input.cursor.size == orig_size
+
+        let sok = test_config_dispatch(mut state, "config.cursor", "{\"size\":24}")
+        assert !sok.contains("\"type\":\"error\"")
+        assert state.input.cursor.size == 24u32
+    }
+}
+
+test "config.idle and apply_config guard overflow and clear armed lock delay" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        state.lock_power.lock_delay_ms = 5000u64
+        state.lock_power.lock_delay_deadline_ms = .Some(50000u64)
+        state.lock_power.lock_enabled = true
+
+        let l0 = test_config_dispatch(mut state, "config.idle", "{\"lock_after\":0}")
+        assert !l0.contains("\"type\":\"error\"")
+        assert state.lock_power.lock_delay_deadline_ms == .None
+        assert state.lock_power.lock_enabled == false
+
+        state.lock_power.lock_delay_deadline_ms = .Some(50000u64)
+        let d0 = test_config_dispatch(mut state, "config.idle", "{\"lock_delay\":0}")
+        assert !d0.contains("\"type\":\"error\"")
+        assert state.lock_power.lock_delay_deadline_ms == .None
+
+        state.lock_power.lock_delay_deadline_ms = .Some(50000u64)
+        for key in ["blank_after", "lock_after", "lock_delay", "dim_after"] {
+            let neg = test_config_dispatch(mut state, "config.idle", "{\"$key\":-1}")
+            assert neg.contains("\"type\":\"error\"")
+            let over = test_config_dispatch(mut state, "config.idle", "{\"$key\":18446744073709552}")
+            assert over.contains("\"type\":\"error\"")
+            let huge = test_config_dispatch(mut state, "config.idle", "{\"$key\":99999999999999999999}")
+            assert huge.contains("\"type\":\"error\"")
+        }
+        assert state.lock_power.lock_delay_deadline_ms == .Some(50000u64)
+        assert state.input.idle.blank_after_ms == 0u64
+
+        let edge = test_config_dispatch(mut state, "config.idle", "{\"blank_after\":18446744073709551}")
+        assert !edge.contains("\"type\":\"error\"")
+        assert state.input.idle.blank_after_ms == 18446744073709551000u64
+
+        state.lock_power.lock_delay_deadline_ms = .Some(777u64)
+        let cfg = artery.config.ConfigFile {
+            idle: artery.config.IdleConfig {
+                blank_after: .Some(18446744073709551615u64),
+                lock_after: .Some(0u64),
+                lock_delay: .Some(18446744073709551615u64),
+                dim_after: .Some(18446744073709551615u64),
+            },
+        }
+        apply_config(mut state, cfg)
+        assert state.input.idle.blank_after_ms == 18446744073709551000u64
+        assert state.lock_power.lock_delay_ms == 18446744073709551000u64
+        assert state.input.idle.dim_after_ms == 18446744073709551000u64
+        assert state.lock_power.lock_delay_deadline_ms == .None
+    }
+}
+
+test "compact_json_single_line escapes ASCII control bytes as RFC 8259 JSON" {
+    let raw_b = std.bytes.Bytes.new()
+    raw_b.push_str("{\"s\":\"a")
+    raw_b.push_byte(9u8)
+    raw_b.push_byte(8u8)
+    raw_b.push_byte(12u8)
+    raw_b.push_byte(1u8)
+    raw_b.push_byte(31u8)
+    raw_b.push_byte(11u8)
+    raw_b.push_str("b")
+    raw_b.push_byte(92u8)
+    raw_b.push_byte(34u8)
+    raw_b.push_str("c\"}")
+    let raw_s = raw_b.to_str() ?? ""
+    let compact = compact_json_single_line(raw_s)
+
+    for i in 0..compact.len() {
+        assert compact.byte(i) >= 32u8
+    }
+    assert compact.contains("\\u0009")
+    assert compact.contains("\\u0008")
+    assert compact.contains("\\u000c")
+    assert compact.contains("\\u0001")
+    assert compact.contains("\\u001f")
+    assert compact.contains("\\u000b")
+
+    let decoded = std.json.decode<ControlEchoJson>(compact) catch { std.json.Bad { .. } => ControlEchoJson { s: "DECODE_FAILED" } }
+    let exp_b = std.bytes.Bytes.new()
+    exp_b.push_str("a")
+    exp_b.push_byte(9u8)
+    exp_b.push_byte(8u8)
+    exp_b.push_byte(12u8)
+    exp_b.push_byte(1u8)
+    exp_b.push_byte(31u8)
+    exp_b.push_byte(11u8)
+    exp_b.push_str("b\"c")
+    let expected = exp_b.to_str() ?? ""
+    assert decoded.s == expected
+}
+
+test "unhandled and unknown config requests return error JSON" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        for req in ["config.keyboard", "config.dark_mode", "config.extensions", "config.does_not_exist"] {
+            let reply = test_config_dispatch(mut state, req, "{}")
+            assert reply.contains("\"type\":\"error\"")
+        }
+    }
+}
+
+priv fn test_wallpaper_dispatch(mut state: artery.state.ArteryState, json_body: str) -> str needs { artery.sys.ArterySys } {
+    if state.ipc.clients.is_empty() {
+        state.ipc.clients.push(artery.ipc.server.IpcClient {
+            id: 1,
+            fd: -1,
+            pid: 1001,
+            exe: .Some("/usr/bin/artery"),
+            trusted: true,
+            is_shell: true,
+        })
+    }
+    state.ipc.clients[0].tx_buf = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(json_body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    dispatch(mut state, "config.wallpaper", cur, 1)
+    state.ipc.clients[0].tx_buf.to_str() ?? ""
+}
+
+test "config.wallpaper rejects embedded NUL before file_exists and rejects relative or traversal paths" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let nul_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"/tmp/wall\\u0000.png\",\"mode\":\"fill\"}")
+        assert nul_reply.contains("\"type\":\"error\"")
+        assert nul_reply.contains("\"context\":\"config.wallpaper\"")
+        assert nul_reply.contains("embedded NUL")
+        assert !nul_reply.contains("file not found")
+        assert state.config.wallpaper == .None
+        assert state.config.wallpaper_mode == .None
+
+        let rel_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"wall.png\"}")
+        assert rel_reply.contains("\"type\":\"error\"")
+        assert rel_reply.contains("must be absolute")
+        assert state.config.wallpaper == .None
+
+        let trav_rel = test_wallpaper_dispatch(mut state, "{\"path\":\"../wall.png\"}")
+        assert trav_rel.contains("\"type\":\"error\"")
+        assert state.config.wallpaper == .None
+
+        let trav_mid = test_wallpaper_dispatch(mut state, "{\"path\":\"/etc/../passwd\"}")
+        assert trav_mid.contains("\"type\":\"error\"")
+        assert trav_mid.contains("traversal")
+        assert state.config.wallpaper == .None
+
+        let trav_end = test_wallpaper_dispatch(mut state, "{\"path\":\"/tmp/..\"}")
+        assert trav_end.contains("\"type\":\"error\"")
+        assert state.config.wallpaper == .None
+    }
+}
+
+test "config.wallpaper accepts hex colors, mode, and existing absolute paths" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+
+        let color_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"#1a2b3c\",\"mode\":\"fit\"}")
+        assert color_reply.is_empty()
+        assert state.config.wallpaper == .Some("#1a2b3c")
+        assert state.config.wallpaper_mode == .Some("fit")
+
+        let abs_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"/etc/passwd\"}")
+        assert abs_reply.is_empty()
+        assert state.config.wallpaper == .Some("/etc/passwd")
+
+        let missing_reply = test_wallpaper_dispatch(mut state, "{\"path\":\"/nonexistent-artery-wallpaper.png\"}")
+        assert missing_reply.contains("\"type\":\"error\"")
+        assert missing_reply.contains("file not found")
+        assert state.config.wallpaper == .Some("/etc/passwd")
     }
 }

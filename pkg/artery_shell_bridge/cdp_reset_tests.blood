@@ -1,0 +1,145 @@
+/// SPDX-License-Identifier: MIT
+///
+/// Regression tests for `CdpSession` disconnect reset, disallowed-navigation queue drop,
+/// and drop-warning re-arming on origin/context recovery.
+namespace artery.bridge;
+
+priv fn attach_test_session(mut sess: CdpSession, mut acts: CdpActions) {
+    sess.handle_cdp(mut acts, "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"T1\",\"type\":\"page\"}}}")
+    let attach_id: i64 = match sess.attach {
+        .Some(att) => att.id
+        .None => 0
+    }
+    sess.handle_cdp(mut acts, "{\"id\":$attach_id,\"result\":{\"sessionId\":\"S1\"}}")
+    assert sess.session_id() == .Some("S1")
+}
+
+priv fn count_warnings_with(acts: CdpActions, needle: str) -> u64 {
+    let n: u64 = 0
+    for w in acts.warnings {
+        if w.contains(needle) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+test "handle_disconnect clears stale guard contexts refused and warning latches" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    attach_test_session(mut sess, mut acts)
+
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":42,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":43,\"auxData\":{\"isDefault\":true,\"frameId\":\"sub\"}}}}")
+    assert sess.doc.guard.context_allows(.Some(42))
+    assert sess.doc.guard.main_context == .Some(42)
+
+    // Latch page-drop warning and populate refused dedup list.
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"bad\\\":1}\",\"executionContextId\":99}}")
+    assert sess.warned_page_drop
+    // Page.enable is the first command sent by install_bridge after the attach id.
+    let page_enable_id = match sess.attach {
+        .Some(att) => att.id + 1
+        .None => {
+            let found: i64 = 0
+            for c in sess.commands.unanswered {
+                if c.method == "Page.enable" && found == 0 {
+                    found = c.id
+                }
+            }
+            found
+        }
+    }
+    sess.handle_cdp(mut acts, "{\"id\":$page_enable_id,\"error\":{\"code\":-32000,\"message\":\"refused\"}}")
+    assert sess.refused.len() == 1
+
+    // Latch event-drop warning on disallowed origin.
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"parentId\":null,\"url\":\"https://evil.example/\"}}}")
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":1}")
+    assert sess.warned_event_drop
+
+    sess.handle_disconnect()
+    assert sess.session_id() == .None
+    assert !sess.is_ready()
+    assert sess.doc.guard.main_url == .None
+    assert sess.doc.guard.main_frame == .None
+    assert sess.doc.guard.main_context == .None
+    assert !sess.doc.guard.context_allows(.Some(42))
+    assert !sess.warned_event_drop
+    assert !sess.warned_page_drop
+    assert sess.refused.is_empty()
+
+    // Reconnect with the same frame id and URL: stale context 42 must not be resurrected.
+    attach_test_session(mut sess, mut acts)
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    assert sess.doc.guard.main_context == .None
+    assert !sess.doc.guard.context_allows(.Some(42))
+    let before_out = acts.outbound.len()
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"stale\\\":true}\",\"executionContextId\":42}}")
+    assert acts.outbound.len() == before_out
+}
+
+test "disallowed top-frame navigation drops queued events before loadEventFired" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    attach_test_session(mut sess, mut acts)
+
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":1}")
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":2}")
+    assert sess.queued_len() == 2
+    assert !sess.is_ready()
+
+    // Top-frame navigation to a disallowed origin, with no loadEventFired.
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"parentId\":null,\"url\":\"https://evil.example/\"}}}")
+    assert sess.queued_len() == 0
+    assert !sess.is_ready()
+    assert count_warnings_with(acts, "queued compositor event(s): shell left allowed origin") == 1
+
+    // Subframe navigation must not clear queue for an allowed main frame.
+    let sess2 = CdpSession.new()
+    let acts2 = CdpActions.new()
+    attach_test_session(mut sess2, mut acts2)
+    sess2.handle_cdp(mut acts2, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess2.handle_compositor_event(mut acts2, "{\"type\":\"view.added\",\"id\":3}")
+    assert sess2.queued_len() == 1
+    sess2.handle_cdp(mut acts2, "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"sub\",\"parentId\":\"main\",\"url\":\"https://evil.example/\"}}}")
+    assert sess2.queued_len() == 1
+}
+
+test "event and page drop warnings re-arm after returning to allowed origin and context" {
+    let sess = CdpSession.new()
+    let acts = CdpActions.new()
+    attach_test_session(mut sess, mut acts)
+    sess.handle_cdp(mut acts, "{\"result\":{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":7,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.loadEventFired\"}")
+    assert sess.is_ready()
+
+    // Event-drop warning latches once per disallowed excursion, then re-arms on recovery.
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"url\":\"https://evil.example/\"}}}")
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":1}")
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":2}")
+    assert count_warnings_with(acts, "dropping compositor event: shell left allowed origin") == 1
+
+    // Return to allowed origin (no compositor event needed to re-arm).
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}")
+    assert !sess.warned_event_drop
+
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"url\":\"https://evil.example/\"}}}")
+    sess.handle_compositor_event(mut acts, "{\"type\":\"view.added\",\"id\":3}")
+    assert count_warnings_with(acts, "dropping compositor event: shell left allowed origin") == 2
+
+    // Page-drop warning latches on wrong context, then re-arms once an allowed context speaks.
+    sess.handle_cdp(mut acts, "{\"method\":\"Page.frameNavigated\",\"params\":{\"frame\":{\"id\":\"main\",\"url\":\"file:///shell/index.html\"}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.executionContextCreated\",\"params\":{\"context\":{\"id\":70,\"auxData\":{\"isDefault\":true,\"frameId\":\"main\"}}}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"a\\\":1}\",\"executionContextId\":99}}")
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"a\\\":2}\",\"executionContextId\":99}}")
+    assert count_warnings_with(acts, "dropping page message") == 1
+
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"ok\\\":1}\",\"executionContextId\":70}}")
+    assert !sess.warned_page_drop
+
+    sess.handle_cdp(mut acts, "{\"method\":\"Runtime.bindingCalled\",\"params\":{\"name\":\"__viewport_send\",\"payload\":\"{\\\"b\\\":1}\",\"executionContextId\":99}}")
+    assert count_warnings_with(acts, "dropping page message") == 2
+}

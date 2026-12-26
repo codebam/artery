@@ -1,0 +1,404 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated ScreenCast / RemoteDesktop portal hardening tests:
+/// Notify* validation edge cases, device names, cursor-mode fallback,
+/// clipboard/EIS/closing authz, remembered-source eviction and restore-token
+/// caps, and ScreencastStream / EIS fd reply input bounds.
+namespace artery.tests
+
+priv fn source_token(app_id: str, target_name: str, source_type: u32) -> artery.services.RememberedSource {
+    artery.services.RememberedSource {
+        vendor: artery.services.RESTORE_VENDOR,
+        version: artery.services.RESTORE_VERSION,
+        app_id: app_id.clone(),
+        source_type,
+        target_name: target_name.clone(),
+    }
+}
+
+priv fn stream_handle(width: u32, height: u32) -> artery.services.ScreencastStream {
+    artery.services.ScreencastStream {
+        handle: artery.services.PwVideoHandle.null(),
+        node_id: 0u32,
+        width,
+        height,
+        last_push_ns: 0u64,
+    }
+}
+
+priv fn started_remote_portal(devices: u32) -> artery.services.ScreencastPortal {
+    let p = artery.services.ScreencastPortal.new(true)
+    assert p.create_session("/rd/main", "org.example.rd", ":1.20", true) is .Ok(())
+    assert p.select_devices("/rd/main", devices) is .Ok(())
+    assert p.request_start("/req/main", "/rd/main", "org.example.rd") is .Ok(_)
+    let res = p.resolve_remote_consent("/req/main", true, artery.services.ALL_DEVICES, true, 77u32)
+    assert res is .Ok(_)
+    p
+}
+
+test "screencast portal validate_notify edge cases for all ten methods" {
+    let p = started_remote_portal(artery.services.ALL_DEVICES)
+    let sess = "/rd/main"
+
+    // Pointer motion: finite relative deltas pass (negative is valid), NaN fails.
+    assert p.validate_notify_pointer_motion(sess, 5.0, -2.0) is .Ok(())
+    assert p.validate_notify_pointer_motion(sess, 0.0 / 0.0, 0.0) is .Err(_)
+    assert p.validate_notify_pointer_motion(sess, 0.0, 0.0 / 0.0) is .Err(_)
+
+    // Absolute pointer motion: finite non-negative coordinates pass.
+    assert p.validate_notify_pointer_motion_absolute(sess, 1u32, 0.0, 0.0) is .Ok(())
+    assert p.validate_notify_pointer_motion_absolute(sess, 1u32, -1.0, 200.0) is .Err(_)
+    assert p.validate_notify_pointer_motion_absolute(sess, 1u32, 200.0, -1.0) is .Err(_)
+    assert p.validate_notify_pointer_motion_absolute(sess, 1u32, 0.0 / 0.0, 0.0) is .Err(_)
+
+    // Pointer button: non-negative bounded buttons and state 0/1 pass.
+    assert p.validate_notify_pointer_button(sess, 272i32, 1u32) is .Ok(())
+    assert p.validate_notify_pointer_button(sess, 0i32, 0u32) is .Ok(())
+    assert p.validate_notify_pointer_button(sess, -1i32, 1u32) is .Err(_)
+    assert p.validate_notify_pointer_button(sess, 0x10000i32, 1u32) is .Err(_)
+    assert p.validate_notify_pointer_button(sess, 272i32, 2u32) is .Err(_)
+
+    // Pointer axis: finite deltas pass, NaN fails.
+    assert p.validate_notify_pointer_axis(sess, 0.0, 10.0) is .Ok(())
+    assert p.validate_notify_pointer_axis(sess, -3.5, -12.25) is .Ok(())
+    assert p.validate_notify_pointer_axis(sess, 0.0 / 0.0, 1.0) is .Err(_)
+
+    // Discrete axis: axes 0/1 and bounded steps pass, extremes fail.
+    assert p.validate_notify_pointer_axis_discrete(sess, 0u32, 1i32) is .Ok(())
+    assert p.validate_notify_pointer_axis_discrete(sess, 1u32, -120i32) is .Ok(())
+    assert p.validate_notify_pointer_axis_discrete(sess, 0u32, 10_000i32) is .Ok(())
+    assert p.validate_notify_pointer_axis_discrete(sess, 0u32, 10_001i32) is .Err(_)
+    assert p.validate_notify_pointer_axis_discrete(sess, 1u32, -10_001i32) is .Err(_)
+    assert p.validate_notify_pointer_axis_discrete(sess, 0u32, 2_147_483_647i32) is .Err(_)
+    assert p.validate_notify_pointer_axis_discrete(sess, 2u32, 1i32) is .Err(_)
+
+    // Keycode: bounded evdev range and state 0/1 pass, negative/extreme fail.
+    assert p.validate_notify_keyboard_keycode(sess, 30i32, 1u32) is .Ok(())
+    assert p.validate_notify_keyboard_keycode(sess, 0i32, 0u32) is .Ok(())
+    assert p.validate_notify_keyboard_keycode(sess, 767i32, 0u32) is .Ok(())
+    assert p.validate_notify_keyboard_keycode(sess, -1i32, 1u32) is .Err(_)
+    assert p.validate_notify_keyboard_keycode(sess, 768i32, 1u32) is .Err(_)
+    assert p.validate_notify_keyboard_keycode(sess, 100_000i32, 1u32) is .Err(_)
+    assert p.validate_notify_keyboard_keycode(sess, 30i32, 2u32) is .Err(_)
+
+    // Keysym: non-negative bounded keysyms pass, negative/extreme fail.
+    assert p.validate_notify_keyboard_keysym(sess, 0x61i32, 1u32) is .Ok(())
+    assert p.validate_notify_keyboard_keysym(sess, 0i32, 0u32) is .Ok(())
+    assert p.validate_notify_keyboard_keysym(sess, -1i32, 1u32) is .Err(_)
+    assert p.validate_notify_keyboard_keysym(sess, 0x2000_0000i32, 1u32) is .Err(_)
+    assert p.validate_notify_keyboard_keysym(sess, 0x61i32, 2u32) is .Err(_)
+
+    // Touch events: finite non-negative coordinates pass, negative/NaN fail.
+    assert p.validate_notify_touch_down(sess, 1u32, 0u32, 0.0, 0.0) is .Ok(())
+    assert p.validate_notify_touch_down(sess, 1u32, 0u32, -1.0, 10.0) is .Err(_)
+    assert p.validate_notify_touch_down(sess, 1u32, 0u32, 0.0 / 0.0, 10.0) is .Err(_)
+    assert p.validate_notify_touch_motion(sess, 1u32, 0u32, 10.0, 20.0) is .Ok(())
+    assert p.validate_notify_touch_motion(sess, 1u32, 0u32, 10.0, -1.0) is .Err(_)
+    assert p.validate_notify_touch_motion(sess, 1u32, 0u32, 10.0, 0.0 / 0.0) is .Err(_)
+    assert p.validate_notify_touch_up(sess, 0u32) is .Ok(())
+
+    // Capability gating: pointer-only session refuses keyboard/touch and unknown paths.
+    let ptr_only = started_remote_portal(artery.services.DEVICE_POINTER)
+    assert ptr_only.validate_notify_pointer_button("/rd/main", 272i32, 1u32) is .Ok(())
+    assert ptr_only.validate_notify_keyboard_keycode("/rd/main", 30i32, 1u32) is .Err(_)
+    assert ptr_only.validate_notify_keyboard_keysym("/rd/main", 0x61i32, 1u32) is .Err(_)
+    assert ptr_only.validate_notify_touch_up("/rd/main", 0u32) is .Err(_)
+    assert ptr_only.validate_notify_pointer_button("/rd/missing", 272i32, 1u32) is .Err(_)
+
+    // Locked portal refuses all injection.
+    ptr_only.set_locked(true)
+    assert ptr_only.validate_notify_pointer_motion("/rd/main", 1.0, 1.0) is .Err(_)
+    ptr_only.set_locked(false)
+
+    // Unstarted session refuses injection.
+    let unstarted = artery.services.ScreencastPortal.new(true)
+    assert unstarted.create_session("/rd/idle", "app", ":1.3", true) is .Ok(())
+    assert unstarted.validate_notify_pointer_motion("/rd/idle", 1.0, 1.0) is .Err(_)
+}
+
+test "screencast portal device names order and cursor mode fallback" {
+    assert artery.services.device_names(0u32).is_empty()
+    let all_names = artery.services.device_names(artery.services.ALL_DEVICES)
+    assert all_names.len() == 3u64
+    assert all_names[0] == "keyboard"
+    assert all_names[1] == "mouse"
+    assert all_names[2] == "touchscreen"
+
+    let touch_kbd = artery.services.device_names(
+        artery.services.DEVICE_TOUCHSCREEN | artery.services.DEVICE_KEYBOARD
+    )
+    assert touch_kbd.len() == 2u64
+    assert touch_kbd[0] == "keyboard"
+    assert touch_kbd[1] == "touchscreen"
+
+    let pointer_only = artery.services.device_names(0x80u32 | artery.services.DEVICE_POINTER)
+    assert pointer_only.len() == 1u64 && pointer_only[0] == "mouse"
+    assert artery.services.device_names(0x80u32).is_empty()
+
+    let p = artery.services.ScreencastPortal.new(true)
+    assert p.create_session("/sc/hidden", "obs", ":1.1", false) is .Ok(())
+    assert p.select_sources_with_options(
+        "/sc/hidden",
+        artery.services.ALL_SOURCES | 8u32 | 0x100u32,
+        artery.services.CURSOR_MODE_HIDDEN,
+        0u32,
+        "",
+    ) is .Ok(())
+    let .Some(hidden_sess) = p.sessions.get_cloned("/sc/hidden") else { assert false; return }
+    assert hidden_sess.cursor_mode == artery.services.CURSOR_MODE_HIDDEN
+    assert hidden_sess.source_types == artery.services.ALL_SOURCES
+    assert hidden_sess.sources_selected
+
+    assert p.create_session("/sc/meta", "obs", ":1.1", false) is .Ok(())
+    assert p.select_sources_with_options(
+        "/sc/meta",
+        artery.services.SOURCE_WINDOW,
+        artery.services.CURSOR_MODE_METADATA,
+        1u32,
+        "tok-meta",
+    ) is .Ok(())
+    let .Some(meta_sess) = p.sessions.get_cloned("/sc/meta") else { assert false; return }
+    assert meta_sess.cursor_mode == artery.services.CURSOR_MODE_METADATA
+    assert meta_sess.source_types == artery.services.SOURCE_WINDOW
+    assert meta_sess.persist_mode == 1u32
+    assert meta_sess.restore_token == "tok-meta"
+
+    // Unknown cursor modes fall back to embedded rather than being stored.
+    let modes: Vec<u32> = [0u32, 3u32, 255u32]
+    for i in 0..modes.len() {
+        let path = "/sc/fallback-$i"
+        assert p.create_session(path, "obs", ":1.1", false) is .Ok(())
+        assert p.select_sources_with_options(
+            path,
+            artery.services.SOURCE_VIRTUAL,
+            modes[i],
+            0u32,
+            "",
+        ) is .Ok(())
+        let .Some(sess) = p.sessions.get_cloned(path) else { assert false; return }
+        assert sess.cursor_mode == artery.services.CURSOR_MODE_EMBEDDED
+        assert sess.source_types == artery.services.SOURCE_VIRTUAL
+    }
+
+    // Oversized restore token is refused without mutating the session.
+    let huge_token = std.text.repeat("t", artery.services.MAX_RESTORE_TOKEN_BYTES + 1u64)
+    assert p.create_session("/sc/bigtok", "obs", ":1.1", false) is .Ok(())
+    assert p.select_sources_with_options(
+        "/sc/bigtok",
+        artery.services.SOURCE_MONITOR,
+        artery.services.CURSOR_MODE_EMBEDDED,
+        0u32,
+        huge_token,
+    ) is .Err(_)
+    let .Some(big_sess) = p.sessions.get_cloned("/sc/bigtok") else { assert false; return }
+    assert !big_sess.sources_selected
+    assert big_sess.source_types == 0u32
+    assert big_sess.restore_token.is_empty()
+}
+
+test "screencast portal remember_source dedupe eviction and restore token caps" {
+    let p = artery.services.ScreencastPortal.new(true)
+    let good = source_token("obs", "DP-1", artery.services.SOURCE_MONITOR)
+    assert artery.services.valid_restore_token(good)
+    assert p.remember_source(good)
+    assert p.remembered.len() == 1u64
+
+    // Same (app_id, target_name, source_type) replaces instead of duplicating.
+    assert p.remember_source(source_token("obs", "DP-1", artery.services.SOURCE_MONITOR))
+    assert p.remembered.len() == 1u64
+    // Different source_type is a distinct remembered source.
+    assert p.remember_source(source_token("obs", "DP-1", artery.services.SOURCE_WINDOW))
+    assert p.remembered.len() == 2u64
+
+    // Invalid vendor/version/empty target and oversized fields are rejected.
+    assert !p.remember_source(artery.services.RememberedSource {
+        vendor: "evil", version: artery.services.RESTORE_VERSION, app_id: "obs",
+        source_type: artery.services.SOURCE_MONITOR, target_name: "DP-9",
+    })
+    assert !p.remember_source(artery.services.RememberedSource {
+        vendor: artery.services.RESTORE_VENDOR, version: 1u32, app_id: "obs",
+        source_type: artery.services.SOURCE_MONITOR, target_name: "DP-9",
+    })
+    assert !p.remember_source(source_token("obs", "", artery.services.SOURCE_MONITOR))
+    let huge_app = std.text.repeat("a", artery.services.MAX_SOURCE_APP_ID + 1u64)
+    let huge_target = std.text.repeat("b", artery.services.MAX_SOURCE_TARGET_NAME + 1u64)
+    assert !p.remember_source(source_token(huge_app, "DP-9", artery.services.SOURCE_MONITOR))
+    assert !p.remember_source(source_token("obs", huge_target, artery.services.SOURCE_MONITOR))
+    assert p.remembered.len() == 2u64
+
+    // Eviction keeps the newest REMEMBERED_LIMIT entries.
+    let fill = artery.services.ScreencastPortal.new(true)
+    for i in 0..(artery.services.REMEMBERED_LIMIT + 2u64) {
+        assert fill.remember_source(source_token("app-$i", "DP-$i", artery.services.SOURCE_MONITOR))
+    }
+    assert fill.remembered.len() == artery.services.REMEMBERED_LIMIT
+    assert fill.remembered[0].target_name == "DP-2"
+    assert fill.remembered[artery.services.REMEMBERED_LIMIT - 1u64].target_name == "DP-33"
+    let has_dp0 = false
+    let has_dp1 = false
+    for r in fill.remembered {
+        if r.target_name == "DP-0" { has_dp0 = true }
+        if r.target_name == "DP-1" { has_dp1 = true }
+    }
+    assert !has_dp0
+    assert !has_dp1
+
+    // serialize keeps only the last REMEMBERED_LIMIT valid tokens (single pass).
+    let many: Vec<artery.services.RememberedSource> = []
+    for i in 0..35u64 {
+        many.push(source_token("app-$i", "DP-$i", artery.services.SOURCE_MONITOR))
+        if i == 5u64 {
+            many.push(artery.services.RememberedSource {
+                vendor: "evil", version: artery.services.RESTORE_VERSION,
+                app_id: "bad", source_type: artery.services.SOURCE_MONITOR,
+                target_name: "BAD-$i",
+            })
+        }
+    }
+    let encoded = artery.services.serialize_restore_tokens_json(many.view_of())
+    let decoded = artery.services.parse_restore_tokens_json(encoded)
+    assert decoded.len() == artery.services.REMEMBERED_LIMIT
+    assert decoded[0].target_name == "DP-3"
+    assert decoded[decoded.len() - 1u64].target_name == "DP-34"
+
+    // parse caps valid entries at REMEMBERED_LIMIT as well (keeps first entries).
+    let raw_many = std.json.encode(many)
+    let parsed_many = artery.services.parse_restore_tokens_json(raw_many)
+    assert parsed_many.len() == artery.services.REMEMBERED_LIMIT
+    assert parsed_many[0].target_name == "DP-0"
+    assert parsed_many[parsed_many.len() - 1u64].target_name == "DP-31"
+
+    // Raw JSON larger than MAX_RESTORE_JSON_BYTES is rejected before decoding.
+    let one: Vec<artery.services.RememberedSource> = [
+        source_token("obs", "DP-1", artery.services.SOURCE_MONITOR),
+    ]
+    let one_json = std.json.encode(one)
+    let pad = std.text.repeat(" ", artery.services.MAX_RESTORE_JSON_BYTES + 1u64 - one_json.len())
+    let oversized_raw = "${one_json}${pad}"
+    assert oversized_raw.len() > artery.services.MAX_RESTORE_JSON_BYTES
+    assert artery.services.parse_restore_tokens_json(oversized_raw).is_empty()
+
+    // Oversized fields inside otherwise small JSON are filtered out.
+    let oversized_fields: Vec<artery.services.RememberedSource> = [
+        source_token(huge_app, "DP-1", artery.services.SOURCE_MONITOR),
+        source_token("obs", huge_target, artery.services.SOURCE_MONITOR),
+    ]
+    let bad_fields_raw = std.json.encode(oversized_fields)
+    assert artery.services.parse_restore_tokens_json(bad_fields_raw).is_empty()
+    assert artery.services.parse_restore_tokens_json("not-json").is_empty()
+}
+
+test "screencast portal clipboard refusal EIS disconnect and close authz" {
+    let p = artery.services.ScreencastPortal.new(true)
+    assert p.create_session("/rd/clip", "org.example.rd", ":1.30", true) is .Ok(())
+    assert p.select_devices("/rd/clip", artery.services.DEVICE_POINTER) is .Ok(())
+    assert p.request_start("/req/clip", "/rd/clip", "org.example.rd") is .Ok(_)
+    // Clipboard cannot be requested while consent is pending.
+    assert !p.request_clipboard("/rd/clip")
+    let resolved = p.resolve_remote_consent("/req/clip", true, artery.services.ALL_DEVICES, true, 5u32)
+    assert resolved is .Ok(_)
+    // ... nor after the session has started.
+    assert !p.request_clipboard("/rd/clip")
+    assert !p.request_clipboard("/rd/missing")
+
+    // ScreenCast-only session refuses clipboard requests.
+    let sc = artery.services.ScreencastPortal.new(true)
+    assert sc.create_session("/sc/clip", "obs", ":1.31", false) is .Ok(())
+    assert !sc.request_clipboard("/sc/clip")
+
+    // EIS disconnect only succeeds for an active connection.
+    assert !p.disconnect_eis("/rd/clip")
+    assert !p.disconnect_eis("/rd/missing")
+    assert p.connect_to_eis("/rd/clip") is .Ok(artery.services.DEVICE_POINTER)
+    assert p.connect_to_eis("/rd/clip") is .Err(_)
+    assert p.disconnect_eis("/rd/clip")
+    assert !p.disconnect_eis("/rd/clip")
+    assert p.connect_to_eis("/rd/clip") is .Ok(artery.services.DEVICE_POINTER)
+
+    // Close authz: cross-sender and empty-owner non-frontend closes fail closed.
+    let a = artery.services.ScreencastPortal.new(true)
+    a.frontend_owner = ":1.frontend"
+    assert a.create_session("/sc/own", "obs", ":1.42", false) is .Ok(())
+    assert a.close_session("/sc/own", ":1.99") is .Err(_)
+    assert a.sessions.contains_str("/sc/own")
+    assert a.close_session("/sc/own", ":1.frontend") is .Ok(true)
+    assert !a.sessions.contains_str("/sc/own")
+    assert a.close_session("/sc/own", ":1.42") is .Ok(false)
+    assert a.create_session("/sc/empty", "obs", "", false) is .Ok(())
+    assert a.close_session("/sc/empty", ":1.99") is .Err(_)
+    assert a.close_session("/sc/empty", "") is .Err(_)
+    assert a.sessions.contains_str("/sc/empty")
+    assert a.close_session("/sc/empty", ":1.frontend") is .Ok(true)
+
+    let no_frontend = artery.services.ScreencastPortal.new(true)
+    assert no_frontend.create_session("/sc/empty2", "obs", "", true) is .Ok(())
+    assert no_frontend.close_session("/sc/empty2", "") is .Err(_)
+    assert no_frontend.close_session("/sc/empty2", ":1.1") is .Err(_)
+    assert no_frontend.close_session("/sc/missing", ":1.1") is .Ok(false)
+}
+
+test "screencast stream bounds and EIS fd reply guard" {
+    provide { artery.services.ArteryPwSys, std.mem.Arena } {
+        let zero_w = try {
+            artery.services.ScreencastStream.create("x", 0u32, 1080u32, 60u32, false)?
+        } catch { std.Malformed { .. } => .None }
+        assert zero_w is .None
+        let zero_h = try {
+            artery.services.ScreencastStream.create("x", 1920u32, 0u32, 60u32, false)?
+        } catch { std.Malformed { .. } => .None }
+        assert zero_h is .None
+        let wide = try {
+            artery.services.ScreencastStream.create(
+                "x", artery.services.MAX_STREAM_DIMENSION + 1u32, 1080u32, 60u32, false
+            )?
+        } catch { std.Malformed { .. } => .None }
+        assert wide is .None
+        let tall = try {
+            artery.services.ScreencastStream.create(
+                "x", 1920u32, artery.services.MAX_STREAM_DIMENSION + 1u32, 60u32, false
+            )?
+        } catch { std.Malformed { .. } => .None }
+        assert tall is .None
+        let zero_fps = try {
+            artery.services.ScreencastStream.create("x", 1920u32, 1080u32, 0u32, false)?
+        } catch { std.Malformed { .. } => .None }
+        assert zero_fps is .None
+        let fast_fps = try {
+            artery.services.ScreencastStream.create(
+                "x", 1920u32, 1080u32, artery.services.MAX_STREAM_FPS + 1u32, false
+            )?
+        } catch { std.Malformed { .. } => .None }
+        assert fast_fps is .None
+    }
+
+    let empty_dmg: Vec<artery.services.PwDamageRaw> = []
+    let pixels_ok: Vec<u8> = std.Vec.filled(32u64, 0u8)
+    let short_px: Vec<u8> = std.Vec.filled(31u64, 0u8)
+    provide { artery.services.ArteryPwSys } {
+        let st = stream_handle(4u32, 2u32)
+        assert st.push_shm(pixels_ok.view_of(), 15u32, empty_dmg.view_of(), 0u64) == -1i32
+        assert st.push_shm(short_px.view_of(), 16u32, empty_dmg.view_of(), 0u64) == -1i32
+        let zero_w = stream_handle(0u32, 2u32)
+        assert zero_w.push_shm(pixels_ok.view_of(), 16u32, empty_dmg.view_of(), 0u64) == -1i32
+        let huge = stream_handle(16385u32, 2u32)
+        assert huge.push_shm(pixels_ok.view_of(), 65_540u32, empty_dmg.view_of(), 0u64) == -1i32
+
+        let st2 = stream_handle(4u32, 8u32)
+        assert st2.push_dmabuf(-1i32, 0u32, 16u32, empty_dmg.view_of(), 0u64) == -1i32
+        assert st2.push_dmabuf(3i32, 0u32, 15u32, empty_dmg.view_of(), 0u64) == -1i32
+        assert st2.push_dmabuf(3i32, 0xFFFF_FF90u32, 16u32, empty_dmg.view_of(), 0u64) == -1i32
+        let st3 = stream_handle(1u32, 16384u32)
+        assert st3.push_dmabuf(3i32, 0u32, 0x40000u32, empty_dmg.view_of(), 0u64) == -1i32
+        let st4 = stream_handle(4u32, 16385u32)
+        assert st4.push_dmabuf(3i32, 0u32, 16u32, empty_dmg.view_of(), 0u64) == -1i32
+    }
+
+    let good = artery.services.encode_eis_fd_reply(7i32)
+    assert good.arg_count == 1u32
+    assert good.fds.len() == 1u64 && good.fds[0] == 7i32
+    let negative = artery.services.encode_eis_fd_reply(-1i32)
+    assert negative.arg_count == 0u32
+    assert negative.fds.is_empty()
+    let zero_fd = artery.services.encode_eis_fd_reply(0i32)
+    assert zero_fd.arg_count == 1u32
+    assert zero_fd.fds.len() == 1u64 && zero_fd.fds[0] == 0i32
+}

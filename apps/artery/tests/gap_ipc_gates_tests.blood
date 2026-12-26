@@ -1,0 +1,389 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Exhaustive trust + lock authorization matrix tests for `artery.ipc.gates`.
+namespace artery.tests
+
+/// Pure specification oracle for `authorize_request` written independently from
+/// the documented fail-closed policy rules without calling any gate function.
+fn gap_spec_authorize(
+    req_type: str,
+    client_id: u64,
+    client_trusted: bool,
+    client_is_shell: bool,
+    locked: bool,
+    lock_owned_by_shell: bool,
+    lock_screen_drawing: bool
+) -> artery.ipc.gates.GateVerdict {
+    let read_only = match req_type {
+        "view.query" | "session.query" | "session.lock.query"
+        | "launcher.query" | "output.query" | "extensions.query" => true,
+        _ => false,
+    }
+    let focus_move = match req_type {
+        "view.focus" | "background.focus" | "shell.focus" | "shell.overview" => true,
+        _ => false,
+    }
+    let lock_safe = match req_type {
+        "session.lock" | "session.lock.query" | "session.lock.drawn" | "session.unlock"
+        | "osk.key" | "view.query" | "output.query" | "session.query" | "power.action"
+        | "status.refresh" | "quit" => true,
+        _ => false,
+    }
+    let synth_input = match req_type {
+        "input.key" | "input.button" | "input.pointer" | "input.scroll" => true,
+        _ => false,
+    }
+
+    if client_id != 0u64 && !read_only && !client_trusted {
+        return .RejectUntrusted
+    }
+    if locked {
+        if focus_move {
+            return .DropLocked
+        }
+        if !lock_safe {
+            if synth_input {
+                return .RejectLockedInput
+            }
+            return .DropLocked
+        }
+        if req_type == "osk.key" {
+            let from_shell = (client_id == 0u64) || client_is_shell
+            if !(from_shell && lock_owned_by_shell && lock_screen_drawing) {
+                return .RejectLockedOsk
+            }
+        }
+    }
+    .Allow
+}
+
+fn gap_expect_locked_input_ctx(req_type: str, expected: str) {
+    match artery.ipc.gates.locked_input_context(req_type) {
+        .Some(ctx) => assert ctx == expected,
+        .None => assert false,
+    }
+}
+
+fn gap_expect_no_locked_input_ctx(req_type: str) {
+    match artery.ipc.gates.locked_input_context(req_type) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+}
+
+test "gates reads_only exact membership and strict string matching" {
+    let positives: Vec<str> = [
+        "view.query",
+        "session.query",
+        "session.lock.query",
+        "launcher.query",
+        "output.query",
+        "extensions.query",
+    ]
+    assert positives.len() == 6u64
+    for req in positives {
+        assert artery.ipc.gates.reads_only(req)
+        assert artery_ipc.wire_type_reads_only(req)
+        assert !artery.ipc.gates.moves_focus(req)
+    }
+    let negatives: Vec<str> = [
+        "clipboard.query",
+        "notification.list",
+        "config.query",
+        "view.focus",
+        "shell.exec",
+        "input.key",
+        "power.action",
+        "osk.key",
+        "quit",
+        "session.lock",
+        "session.unlock",
+        "view.query.extra",
+        "VIEW.QUERY",
+        " view.query",
+        "view.query ",
+        "output.quer",
+        "",
+        "unknown.custom",
+    ]
+    for req in negatives {
+        assert !artery.ipc.gates.reads_only(req)
+    }
+}
+
+test "gates moves_focus exact membership and negatives" {
+    let positives: Vec<str> = [
+        "view.focus",
+        "background.focus",
+        "shell.focus",
+        "shell.overview",
+    ]
+    for req in positives {
+        assert artery.ipc.gates.moves_focus(req)
+        assert artery_ipc.wire_type_moves_focus(req)
+        assert !artery.ipc.gates.reads_only(req)
+        assert !artery.ipc.gates.permitted_while_locked(req)
+    }
+    let negatives: Vec<str> = [
+        "view.query",
+        "output.query",
+        "shell.exec",
+        "input.key",
+        "power.action",
+        "osk.key",
+        "view.focused",
+        "view.",
+        "SHELL.FOCUS",
+        "shell.overview ",
+        "",
+    ]
+    for req in negatives {
+        assert !artery.ipc.gates.moves_focus(req)
+    }
+}
+
+test "gates permitted_while_locked positive set and fail-closed exclusions" {
+    let positives: Vec<str> = [
+        "session.lock",
+        "session.lock.query",
+        "session.lock.drawn",
+        "session.unlock",
+        "osk.key",
+        "view.query",
+        "output.query",
+        "session.query",
+        "power.action",
+        "status.refresh",
+        "quit",
+    ]
+    assert positives.len() == 11u64
+    for req in positives {
+        assert artery.ipc.gates.permitted_while_locked(req)
+        assert artery_ipc.wire_type_permitted_while_locked(req)
+        assert !artery.ipc.gates.moves_focus(req)
+    }
+    // Non-lock-safe requests (including shell.exec, config.query, and synthetic input)
+    // must fail closed even though they are not focus-moving.
+    let negatives: Vec<str> = [
+        "shell.exec",
+        "config.query",
+        "notification.list",
+        "clipboard.query",
+        "launcher.query",
+        "extensions.query",
+        "bind.add",
+        "view.close",
+        "input.key",
+        "input.button",
+        "input.pointer",
+        "input.scroll",
+        "clipboard.paste",
+        "power.off",
+        "shell.exec ",
+        "SHELL.EXEC",
+        "",
+        "unknown.custom",
+    ]
+    for req in negatives {
+        assert !artery.ipc.gates.permitted_while_locked(req)
+        assert !artery_ipc.wire_type_permitted_while_locked(req)
+    }
+}
+
+test "gates locked_input_context maps only the four synthetic input verbs" {
+    gap_expect_locked_input_ctx("input.key", "input.key")
+    gap_expect_locked_input_ctx("input.button", "input.button")
+    gap_expect_locked_input_ctx("input.pointer", "input.pointer")
+    gap_expect_locked_input_ctx("input.scroll", "input.scroll")
+
+    let none_cases: Vec<str> = [
+        "input",
+        "input.",
+        "input.other",
+        "input.key_extra",
+        "INPUT.KEY",
+        "input.touch",
+        "osk.key",
+        "shell.exec",
+        "view.focus",
+        "view.query",
+        "power.action",
+        "",
+    ]
+    for req in none_cases {
+        gap_expect_no_locked_input_ctx(req)
+    }
+}
+
+test "authorize_request client_id zero bypasses only the untrusted trust gate" {
+    // client_id == 0 bypasses RejectUntrusted even with client_trusted == false,
+    // but non-lock-safe verbs still hit the lock gate.
+    assert artery.ipc.gates.authorize_request("shell.exec", 0, false, false, false, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("shell.exec", 0, false, false, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("input.key", 0, false, false, true, true, true) == .RejectLockedInput
+    assert artery.ipc.gates.authorize_request("view.focus", 0, false, false, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("osk.key", 0, false, false, true, true, true) == .Allow
+    assert artery.ipc.gates.authorize_request("osk.key", 0, false, false, true, false, true) == .RejectLockedOsk
+    assert artery.ipc.gates.authorize_request("osk.key", 0, false, false, true, true, false) == .RejectLockedOsk
+
+    // Non-zero untrusted clients are rejected on non-read-only verbs, before lock gates.
+    assert artery.ipc.gates.authorize_request("shell.exec", 1, false, false, false, false, false) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("shell.exec", 999999, false, true, false, false, false) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("power.action", 7, false, false, false, false, false) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("osk.key", 7, false, true, false, true, true) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("config.query", 7, false, true, false, true, true) == .RejectUntrusted
+
+    // Read-only requests bypass RejectUntrusted for non-zero clients, but non-lock-safe
+    // read-only queries (extensions.query) are still dropped when locked.
+    assert artery.ipc.gates.authorize_request("view.query", 42, false, false, false, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("view.query", 42, false, false, true, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("session.lock.query", 42, false, false, true, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("extensions.query", 42, false, false, true, false, false) == .DropLocked
+    // Sensitive notification.list is never untrusted-readable and is dropped for trusted clients while locked.
+    assert artery.ipc.gates.authorize_request("notification.list", 42, false, false, false, false, false) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("notification.list", 42, false, false, true, false, false) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("notification.list", 1, true, false, true, true, true) == .DropLocked
+}
+
+test "authorize_request lock precedence and power.action behavior" {
+    // RejectUntrusted takes precedence over every lock verdict for non-zero untrusted clients.
+    assert artery.ipc.gates.authorize_request("view.focus", 5, false, false, true, true, true) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("input.key", 5, false, false, true, true, true) == .RejectUntrusted
+    assert artery.ipc.gates.authorize_request("osk.key", 5, false, false, true, true, true) == .RejectUntrusted
+
+    // Focus-moving verbs drop while locked regardless of shell status.
+    assert artery.ipc.gates.authorize_request("view.focus", 9, true, false, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("shell.focus", 1, true, true, true, true, true) == .DropLocked
+
+    // Synthetic input returns RejectLockedInput only while locked and trusted (or client_id 0).
+    let inputs: Vec<str> = ["input.key", "input.button", "input.pointer", "input.scroll"]
+    for req in inputs {
+        assert artery.ipc.gates.authorize_request(req, 1, true, true, true, true, true) == .RejectLockedInput
+        assert artery.ipc.gates.authorize_request(req, 0, false, false, true, false, false) == .RejectLockedInput
+        assert artery.ipc.gates.authorize_request(req, 1, true, true, false, false, false) == .Allow
+        assert artery.ipc.gates.authorize_request(req, 1, false, true, true, true, true) == .RejectUntrusted
+    }
+
+    // power.action is lock-safe: trusted & client_id==0 are allowed while locked; untrusted non-zero rejected.
+    assert artery.ipc.gates.authorize_request("power.action", 1, true, false, true, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("power.action", 0, false, false, true, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("power.action", 1, false, true, true, true, true) == .RejectUntrusted
+
+    // Unclassified requests and non-lock-safe actions fail closed to DropLocked when locked.
+    assert artery.ipc.gates.authorize_request("unknown.custom", 1, true, false, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("shell.exec", 1, true, false, true, true, true) == .DropLocked
+    assert artery.ipc.gates.authorize_request("config.query", 1, true, false, true, false, false) == .DropLocked
+    assert artery.ipc.gates.authorize_request("", 0, false, false, true, false, false) == .DropLocked
+}
+
+test "authorize_request osk.key requires shell plus lock ownership plus drawing while locked" {
+    // Unlocked: osk.key needs no shell/lock conditions once trust passes.
+    assert artery.ipc.gates.authorize_request("osk.key", 3, true, false, false, false, false) == .Allow
+    assert artery.ipc.gates.authorize_request("osk.key", 3, true, false, false, true, true) == .Allow
+
+    // Locked: enumerate client_is_shell x lock_owned_by_shell x lock_screen_drawing for a trusted non-zero client.
+    for s in 0..2 {
+        for o in 0..2 {
+            for d in 0..2 {
+                let is_shell = s == 1
+                let owned = o == 1
+                let drawing = d == 1
+                let got = artery.ipc.gates.authorize_request("osk.key", 3, true, is_shell, true, owned, drawing)
+                if is_shell && owned && drawing {
+                    assert got == .Allow
+                } else {
+                    assert got == .RejectLockedOsk
+                }
+            }
+        }
+    }
+    // A non-shell non-zero client cannot draw keys even with ownership+drawing.
+    assert artery.ipc.gates.authorize_request("osk.key", 3, true, false, true, true, true) == .RejectLockedOsk
+}
+
+test "authorize_request full Cartesian truth table against independent oracle" {
+    let reqs: Vec<str> = [
+        // read-only + lock-safe overlap
+        "view.query",
+        "output.query",
+        "session.query",
+        "session.lock.query",
+        // read-only but NOT lock-safe
+        "launcher.query",
+        "extensions.query",
+        // non-read-only (trusted-only) and NOT lock-safe
+        "notification.list",
+        "clipboard.query",
+        // focus-moving
+        "view.focus",
+        "background.focus",
+        "shell.focus",
+        "shell.overview",
+        // lock-safe non-read-only
+        "session.lock",
+        "session.lock.drawn",
+        "session.unlock",
+        "power.action",
+        "status.refresh",
+        "quit",
+        // osk.key special case
+        "osk.key",
+        // synthetic locked input
+        "input.key",
+        "input.button",
+        "input.pointer",
+        "input.scroll",
+        // non-lock-safe non-input actions
+        "shell.exec",
+        "config.query",
+        "view.close",
+        "unknown.custom",
+        "",
+    ]
+
+    let checked = 0u64
+    let seen_mask = 0u32
+    let ids: Vec<u64> = [0u64, 1u64, 77u64]
+    for req in reqs {
+        for cid in ids {
+            for t in 0..2 {
+                for sh in 0..2 {
+                    for l in 0..2 {
+                        for o in 0..2 {
+                            for d in 0..2 {
+                                let trusted = t == 1
+                                let is_shell = sh == 1
+                                let locked = l == 1
+                                let owned = o == 1
+                                let drawing = d == 1
+                                let got = artery.ipc.gates.authorize_request(
+                                    req, cid, trusted, is_shell, locked, owned, drawing
+                                )
+                                let want = gap_spec_authorize(
+                                    req, cid, trusted, is_shell, locked, owned, drawing
+                                )
+                                assert got == want
+                                // Cross-check canonical wire allowlists.
+                                assert artery.ipc.gates.reads_only(req) == artery_ipc.wire_type_reads_only(req)
+                                assert artery.ipc.gates.moves_focus(req) == artery_ipc.wire_type_moves_focus(req)
+                                assert artery.ipc.gates.permitted_while_locked(req) == artery_ipc.wire_type_permitted_while_locked(req)
+                                checked = checked + 1u64
+                                match got {
+                                    .Allow => seen_mask = seen_mask | 1u32,
+                                    .DropLocked => seen_mask = seen_mask | 2u32,
+                                    .RejectUntrusted => seen_mask = seen_mask | 4u32,
+                                    .RejectLockedInput => seen_mask = seen_mask | 8u32,
+                                    .RejectLockedOsk => seen_mask = seen_mask | 16u32,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 28 request types x 3 client_ids x 32 boolean combinations = 2688 cases,
+    // and every GateVerdict variant must be exercised.
+    assert reqs.len() == 28u64
+    assert checked == 2688u64
+    assert seen_mask == 31u32
+}

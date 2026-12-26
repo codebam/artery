@@ -27,6 +27,57 @@ test "build_chromium_args enables --in-process-gpu by default" {
     assert args_gpu.contains("--force-renderer-accessibility")
 }
 
+test "build_chromium_args rejects dangerous extra flags unless debug opted in" {
+    let opts = artery.bridge.Options {
+        url: "file:///shell/index.html"
+        socket: "/tmp/s.sock"
+        inspector: false
+    }
+    let extra: Vec<str> = [
+        "--remote-debugging-port"
+        "--remote-debugging-port=9222"
+        "--remote-debugging-address"
+        "--remote-debugging-address=0.0.0.0"
+        "--disable-web-security"
+        "--disable-web-security=true"
+        "--allow-file-access-from-files"
+        "--allow-file-access-from-files=1"
+        "--ignore-certificate-errors"
+        "--ignore-certificate-errors=1"
+        "--host-resolver-rules"
+        "--host-resolver-rules=MAP * 127.0.0.1"
+        "--force-renderer-accessibility"
+    ]
+    for flag in extra.view_of() {
+        if flag != "--force-renderer-accessibility" {
+            assert is_dangerous_extra_flag(flag)
+        }
+    }
+    assert !is_dangerous_extra_flag("--remote-debugging-pipe")
+    assert !is_dangerous_extra_flag("--force-renderer-accessibility")
+
+    let filtered = build_chromium_args(opts, "/tmp/prof", false, extra.view_of())
+    assert filtered.contains("--remote-debugging-pipe")
+    for flag in extra.view_of() {
+        if flag == "--force-renderer-accessibility" {
+            assert filtered.contains(flag)
+        } else {
+            assert !filtered.contains(flag)
+        }
+    }
+
+    let debug_args = build_chromium_args(opts, "/tmp/prof", false, extra.view_of(), true)
+    for flag in extra.view_of() {
+        assert debug_args.contains(flag)
+    }
+}
+
+test "chromium_binary defaults to chromium" {
+    provide { std.sys.Env.Empty } {
+        assert chromium_binary() == "chromium"
+    }
+}
+
 test "backoff doubles up to cap and resets" {
     assert delay_for_ms(0) == 250
     assert delay_for_ms(1) == 500
@@ -45,16 +96,101 @@ test "backoff doubles up to cap and resets" {
 }
 
 test "cdp nul reader frames messages and recovers from overrun" {
-    let r = CdpNulReader.new(7, 16)
-    let bytes = std.bytes.of_str("{\"id\":1}\0{\"id\":2}\0")
-    let msgs = r.feed(bytes.view_of())
-    assert msgs.len() == 2
-    assert msgs[0] == "{\"id\":1}"
-    assert msgs[1] == "{\"id\":2}"
+    provide { std.sys.Stdio.Null } {
+        let r = CdpNulReader.new(7, 16)
+        let bytes = std.bytes.of_str("{\"id\":1}\0{\"id\":2}\0")
+        let msgs = r.feed(bytes.view_of())
+        assert msgs.len() == 2
+        assert msgs[0] == "{\"id\":1}"
+        assert msgs[1] == "{\"id\":2}"
 
-    let big = std.bytes.of_str("0123456789abcdefghijklmnopqrstuvwxyz\0{\"ok\":true}\0")
-    let recovered = r.feed(big.view_of())
-    assert r.frame_state_lost
-    assert recovered.len() == 1
-    assert recovered[0] == "{\"ok\":true}"
+        let big = std.bytes.of_str("0123456789abcdefghijklmnopqrstuvwxyz\0{\"ok\":true}\0")
+        let recovered = r.feed(big.view_of())
+        assert r.frame_state_lost
+        assert recovered.len() == 1
+        assert recovered[0] == "{\"ok\":true}"
+    }
+}
+
+test "cdp nul reader flags frame_state_lost on invalid utf-8" {
+    provide { std.sys.Stdio.Null } {
+        let r = CdpNulReader.new(9, 64)
+        let bad: Vec<u8> = [0xffu8, 0xfeu8, 0u8]
+        let dropped = r.feed(bad.view_of())
+        assert r.frame_state_lost
+        assert dropped.len() == 0
+
+        r.frame_state_lost = false
+        let good = std.bytes.of_str("{\"ok\":true}\0")
+        let recovered = r.feed(good.view_of())
+        assert !r.frame_state_lost
+        assert recovered.len() == 1
+        assert recovered[0] == "{\"ok\":true}"
+    }
+}
+
+test "cdp read errors retry only EAGAIN and EINTR" {
+    assert cdp_read_is_transient(-11i64)
+    assert cdp_read_is_transient(-4i64)
+    assert !cdp_read_is_transient(-5i64)
+    assert !cdp_read_is_transient(-9i64)
+    assert !cdp_read_is_transient(0i64)
+}
+
+test "outbound pump frames lines and flushes to socket" {
+    provide { artery.bridge.BridgeSys, std.sys.Stdio.Null } {
+        let (a, b) = artery.bridge.socketpair() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer artery.bridge.close_fd(a)
+        defer artery.bridge.close_fd(b)
+        let pump = OutboundPump.new()
+        let lines: Vec<str> = ["{\"type\":\"a\"}", "{\"type\":\"b\"}"]
+        assert pump.enqueue_all(lines.view_of())
+        assert pump.flush(a) == .Drained
+        assert pump.pending_bytes() == 0
+        assert pump.queued_len() == 0
+
+        let reader = artery.bridge.LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(256u64, 0u8)
+        let got = std.ffi.CSize.from_u64(0u64)
+        let rc = artery.bridge.read_fd_chunk(b, mut buf, mut got)
+        assert rc == artery.bridge.LINE_OK
+        let _ = reader.feed(buf[0..got.to_u64()])
+        assert reader.next_line(false) == .Line("{\"type\":\"a\"}")
+        assert reader.next_line(false) == .Line("{\"type\":\"b\"}")
+    }
+}
+
+test "cdp write queue frames commands with NUL and drains incrementally" {
+    let q = CdpWriteQueue.new()
+    assert q.is_empty()
+    assert q.pending() == 0
+    q.enqueue_frame("{\"id\":1}")
+    q.enqueue_frame("{\"id\":2}")
+    assert !q.is_empty()
+    assert q.pending() == 18
+    let all = q.bytes()
+    assert all.len() == 18
+    assert all[8] == 0u8
+    assert all[17] == 0u8
+
+    // Simulate a stalled fd 3: partial write advances the queue without dropping bytes.
+    q.consume(5)
+    assert q.pending() == 13
+    let after_partial = q.bytes()
+    assert after_partial.len() == 13
+    assert after_partial[0] == ':'
+    q.consume(4)
+    assert q.pending() == 9
+    let last = q.bytes()
+    assert last[0] == '{'
+    assert last[8] == 0u8
+    q.consume(999)
+    assert q.is_empty()
+    assert q.pending() == 0
+    assert q.bytes().len() == 0
 }

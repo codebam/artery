@@ -25,11 +25,15 @@ for binary in "$VIEWPORT" "$VIRTUAL_KEYBOARD_CLIENT"; do
 	fi
 done
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 
 cleanup() {
+	if [ -n "${cleanup_done:-}" ]; then
+		return
+	fi
+	cleanup_done=1
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
 		for _ in $(seq 20); do
@@ -40,7 +44,7 @@ cleanup() {
 	fi
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # Off whatever session is already running: this starts its own compositor and
 # must not join, or be joined to, the developer's own session or config.
@@ -56,7 +60,7 @@ chmod 700 "$XDG_RUNTIME_DIR"
 # caller does not override VIEWPORT_LOG.
 export VIEWPORT_LOG="${VIEWPORT_LOG:-viewport=debug,smithay=warn}"
 
-printf '{ "layout": "tiling", "tray": false, "idle": {} }\n' >"$WORK/config.json"
+printf '{ "layout": "scrolling", "tray": false, "idle": {} }\n' >"$WORK/config.json"
 
 "$VIEWPORT" --headless --config "$WORK/config.json" >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!

@@ -1,0 +1,576 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for runtime_lock_clip media + clipboard history helpers:
+/// horizontal box blur (runtime_lock_clip.blood), clipboard history JSON,
+/// paste/forget history state, and nonblocking clipboard pipe servicing.
+namespace artery.tests
+
+priv fn lcm_buf_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lcm_varied_4x4() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            buf.push((x * 10u64 + 1u64).to_u8())
+            buf.push((y * 10u64 + 2u64).to_u8())
+            buf.push((x + y + 3u64).to_u8())
+            buf.push(0x80u8)
+        }
+    }
+    buf
+}
+
+priv fn lcm_write_pipe(fd: i32, s: str) needs { artery.sys.ArterySys } {
+    let b = std.bytes.of_str(s)
+    let _ = artery.sys.ArterySys.fd_write_all(fd, b.view_of(), b.len())
+}
+
+priv fn lcm_drain_pipe(fd: i32) -> str needs { artery.sys.ArterySys } {
+    let out = std.bytes.Bytes.new()
+    let scratch: [u8; 256] = [0; 256]
+    while true {
+        let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 256u64)
+        if n <= 0i64 {
+            break
+        }
+        for i in 0..n.to_u64() {
+            out.push_byte(scratch[i])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn lcm_fd_closed(fd: i32) -> bool needs { artery.sys.ArterySys } {
+    let scratch: [u8; 1] = [0; 1]
+    artery.sys.ArterySys.fd_read(fd, mut scratch, 1u64) == -9i64
+}
+
+test "apply_box_blur_rgba clamps out-of-bounds rect and no-ops empty or inverted rect" {
+    let orig = lcm_varied_4x4()
+
+    // Out-of-bounds rect clamps to the full 4x4 frame, matching an explicit in-bounds rect.
+    let full = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut full, 4i32, 4i32, 0i32, 0i32, 0i32, 0i32, 4i32, 4i32, .None
+    )
+    let oob = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut oob, 4i32, 4i32, 0i32, 0i32, -5i32, -7i32, 100i32, 200i32, .None
+    )
+    assert lcm_buf_eq(full.view_of(), oob.view_of())
+    for i in 0..16u64 {
+        assert full[(i * 4u64) + 3u64] == 0xffu8
+    }
+
+    // Partially out-of-bounds rect clamps to [0,2) x [0,2) and leaves exterior pixels untouched.
+    let clamped = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut clamped, 4i32, 4i32, 0i32, 0i32, 0i32, 0i32, 2i32, 2i32, .None
+    )
+    let partial = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut partial, 4i32, 4i32, 0i32, 0i32, -3i32, -2i32, 2i32, 2i32, .None
+    )
+    assert lcm_buf_eq(clamped.view_of(), partial.view_of())
+    let ext = (2u64 * 4u64 + 2u64) * 4u64
+    assert partial[ext + 3u64] == 0x80u8
+    assert partial[ext] == orig[ext]
+
+    // Empty, inverted, fully-outside, and zero-size frames are no-ops.
+    let empty_w = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut empty_w, 4i32, 4i32, 0i32, 0i32, 2i32, 1i32, 2i32, 3i32, .None
+    )
+    assert lcm_buf_eq(empty_w.view_of(), orig.view_of())
+
+    let inverted = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut inverted, 4i32, 4i32, 0i32, 0i32, 3i32, 3i32, 1i32, 1i32, .None
+    )
+    assert lcm_buf_eq(inverted.view_of(), orig.view_of())
+
+    let outside = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut outside, 4i32, 4i32, 0i32, 0i32, -9i32, -9i32, -1i32, -1i32, .None
+    )
+    assert lcm_buf_eq(outside.view_of(), orig.view_of())
+
+    let zero_frame = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut zero_frame, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 4i32, 4i32, .None
+    )
+    assert lcm_buf_eq(zero_frame.view_of(), orig.view_of())
+}
+
+test "apply_box_blur_rgba preserves solid color and averages horizontal neighbors on a step edge" {
+    // Solid color buffer is unchanged by the horizontal box blur.
+    let solid: Vec<u8> = []
+    for _ in 0..16u64 {
+        solid.push(37u8)
+        solid.push(91u8)
+        solid.push(200u8)
+        solid.push(0xffu8)
+    }
+    let solid_orig = solid.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut solid, 4i32, 4i32, 0i32, 0i32, 0i32, 0i32, 4i32, 4i32, .None
+    )
+    assert lcm_buf_eq(solid.view_of(), solid_orig.view_of())
+
+    // Step edge at x=20: pixel 20 averages 4 black samples + 5 white(200) samples = 111.
+    let step: Vec<u8> = []
+    for x in 0u64..64u64 {
+        let v = if x < 20u64 { 0u8 } else { 200u8 }
+        step.push(v)
+        step.push(v)
+        step.push(v)
+        step.push(0xffu8)
+    }
+    let off20 = 20u64 * 4u64
+    step[off20 + 3u64] = 0x11u8
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut step, 64i32, 1i32, 0i32, 0i32, 20i32, 0i32, 21i32, 1i32, .None
+    )
+    assert step[off20] == 111u8
+    assert step[off20 + 1u64] == 111u8
+    assert step[off20 + 2u64] == 111u8
+    assert step[off20 + 3u64] == 0xffu8
+    // Pixels outside the blurred rect keep their original values.
+    assert step[19u64 * 4u64] == 0u8
+    assert step[19u64 * 4u64 + 3u64] == 0xffu8
+    assert step[21u64 * 4u64] == 200u8
+}
+
+test "apply_box_blur_rgba masks pixels through WlRegion with origin offset" {
+    let orig = lcm_varied_4x4()
+
+    // Region covers only [1,3) x [1,3) in surface-local coords (origin at 0,0).
+    let reg = vein.compositor.WlRegion.new()
+    reg.add(1i32, 1i32, 2i32, 2i32)
+    let masked = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut masked, 4i32, 4i32, 0i32, 0i32, 0i32, 0i32, 4i32, 4i32, .Some(reg)
+    )
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            let off = (y * 4u64 + x) * 4u64
+            let inside = x >= 1u64 && x < 3u64 && y >= 1u64 && y < 3u64
+            if inside {
+                assert masked[off + 3u64] == 0xffu8
+            } else {
+                for c in 0..4u64 {
+                    assert masked[off + c] == orig[off + c]
+                }
+            }
+        }
+    }
+
+    // Origin offset (-5,-7) maps buffer pixel (0,0) to region-local point (5,7).
+    let reg_off = vein.compositor.WlRegion.new()
+    reg_off.add(5i32, 7i32, 1i32, 1i32)
+    let offset = orig.clone()
+    artery.runtime_lock_clip.apply_box_blur_rgba(
+        mut offset, 4i32, 4i32, -5i32, -7i32, 0i32, 0i32, 4i32, 4i32, .Some(reg_off)
+    )
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            let off = (y * 4u64 + x) * 4u64
+            if x == 0u64 && y == 0u64 {
+                assert offset[off + 3u64] == 0xffu8
+            } else {
+                for c in 0..4u64 {
+                    assert offset[off + c] == orig[off + c]
+                }
+            }
+        }
+    }
+}
+
+test "format_clipboard_history emits empty JSON and escapes quotes backslashes newlines tabs" {
+    let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+    assert artery.runtime_lock_clip.format_clipboard_history(lc)
+        == "{\"type\":\"clipboard.history\",\"entries\":[]}"
+
+    lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+        id: 1u64,
+        text: "a\"b\\c\nd\te\rf",
+        mimes: ["text/plain"],
+    })
+    lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+        id: 7u64,
+        text: "plain",
+        mimes: [],
+        truncated: true,
+    })
+    let esc = "a\\\"b\\\\c\\nd\\te\\rf"
+    let expected = "{\"type\":\"clipboard.history\",\"entries\":[{\"id\":1,\"text\":\"$esc\",\"truncated\":false},{\"id\":7,\"text\":\"plain\",\"truncated\":true}]}"
+    assert artery.runtime_lock_clip.format_clipboard_history(lc) == expected
+}
+
+test "paste_history_entry moves selected id to front and activates internal clipboard" {
+    provide { vein.VeinSys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+            id: 1u64,
+            text: "one",
+            mimes: ["text/plain"],
+        })
+        lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+            id: 2u64,
+            text: "two",
+            mimes: ["text/plain;charset=utf-8", "image/png"],
+        })
+        lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+            id: 3u64,
+            text: "three",
+            mimes: [],
+        })
+        let sel = vein.handlers.SelectionState.new()
+
+        assert artery.runtime_lock_clip.paste_history_entry(mut lc, mut sel, 2u64)
+        assert lc.clip_history.len() == 3u64
+        assert lc.clip_history[0].id == 2u64 && lc.clip_history[0].text == "two"
+        assert lc.clip_history[1].id == 1u64
+        assert lc.clip_history[2].id == 3u64
+        assert std.text.from_utf8_lossy(lc.internal_clip_bytes.view_of()) == "two"
+        assert lc.internal_clip_mimes.len() == 2u64
+        assert lc.internal_clip_mimes[0] == "text/plain;charset=utf-8"
+        assert lc.internal_clip_mimes[1] == "image/png"
+        assert sel.clipboard_internal
+        assert sel.clipboard_internal_mimes.len() == 2u64
+        assert sel.clipboard_internal_mimes[0] == "text/plain;charset=utf-8"
+        assert sel.clipboard_internal_mimes[1] == "image/png"
+
+        // Entry with no recorded mimes falls back to the default text MIME pair.
+        assert artery.runtime_lock_clip.paste_history_entry(mut lc, mut sel, 3u64)
+        assert lc.clip_history[0].id == 3u64
+        assert lc.clip_history[1].id == 2u64
+        assert lc.clip_history[2].id == 1u64
+        assert std.text.from_utf8_lossy(lc.internal_clip_bytes.view_of()) == "three"
+        assert lc.internal_clip_mimes.len() == 2u64
+        assert lc.internal_clip_mimes[0] == "text/plain;charset=utf-8"
+        assert lc.internal_clip_mimes[1] == "text/plain"
+        assert sel.clipboard_internal_mimes[0] == "text/plain;charset=utf-8"
+        assert sel.clipboard_internal_mimes[1] == "text/plain"
+    }
+}
+
+test "paste_history_entry returns false on unknown id and deduplicates duplicate ids" {
+    provide { vein.VeinSys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+            id: 1u64,
+            text: "one",
+            mimes: ["text/plain"],
+        })
+        lc.internal_clip_bytes = std.bytes.of_str("keep").view_of().to_vec()
+        lc.internal_clip_mimes = ["text/plain"]
+        let sel = vein.handlers.SelectionState.new()
+
+        assert !artery.runtime_lock_clip.paste_history_entry(mut lc, mut sel, 42u64)
+        assert lc.clip_history.len() == 1u64
+        assert lc.clip_history[0].id == 1u64 && lc.clip_history[0].text == "one"
+        assert std.text.from_utf8_lossy(lc.internal_clip_bytes.view_of()) == "keep"
+        assert lc.internal_clip_mimes.len() == 1u64
+        assert lc.internal_clip_mimes[0] == "text/plain"
+        assert !sel.clipboard_internal
+        assert sel.clipboard_internal_mimes.is_empty()
+
+        // Duplicate ids collapse to a single moved entry; the last matching entry wins.
+        lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+            id: 2u64,
+            text: "two-a",
+            mimes: ["text/plain"],
+        })
+        lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+            id: 2u64,
+            text: "two-b",
+            mimes: ["UTF8_STRING"],
+        })
+        assert artery.runtime_lock_clip.paste_history_entry(mut lc, mut sel, 2u64)
+        assert lc.clip_history.len() == 2u64
+        assert lc.clip_history[0].id == 2u64 && lc.clip_history[0].text == "two-b"
+        assert lc.clip_history[1].id == 1u64
+        assert std.text.from_utf8_lossy(lc.internal_clip_bytes.view_of()) == "two-b"
+        assert lc.internal_clip_mimes.len() == 1u64
+        assert lc.internal_clip_mimes[0] == "UTF8_STRING"
+        assert sel.clipboard_internal
+    }
+}
+
+test "forget_clipboard clears history internal bytes mimes and closes active pipes" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        lc.clip_history.push(artery.runtime_lock_clip.ClipHistoryEntry {
+            id: 1u64,
+            text: "secret",
+            mimes: ["text/plain"],
+        })
+        lc.internal_clip_bytes = std.bytes.of_str("secret").view_of().to_vec()
+        lc.internal_clip_mimes = ["text/plain"]
+
+        let p = artery.sys.create_pipe()
+        assert p is .Ok(_)
+        let .Ok(fds) = p else { return }
+        lc.active_clip_pipes.push(artery.runtime_lock_clip.ActiveClipPipe {
+            fd: fds.a,
+            buf: [1u8, 2u8],
+            mimes: ["text/plain"],
+            started_ms: 5u64,
+        })
+        let sel = vein.handlers.SelectionState.new()
+        sel.clipboard_internal = true
+        sel.clipboard_internal_mimes = ["text/plain"]
+
+        artery.runtime_lock_clip.forget_clipboard(mut lc, mut sel)
+        assert lc.clip_history.is_empty()
+        assert lc.internal_clip_bytes.is_empty()
+        assert lc.internal_clip_mimes.is_empty()
+        assert lc.active_clip_pipes.is_empty()
+        assert !sel.clipboard_internal
+        assert sel.clipboard_internal_mimes.is_empty()
+        assert lcm_fd_closed(fds.a)
+        let _ = artery.sys.ArterySys.fd_close(fds.b)
+    }
+}
+
+test "service_clipboard_pipes writes internal clipboard, closes pending fds, and skips invalid fds" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        lc.internal_clip_bytes = std.bytes.of_str("payload").view_of().to_vec()
+        let sel = vein.handlers.SelectionState.new()
+
+        let p_write = artery.sys.create_pipe()
+        assert p_write is .Ok(_)
+        let .Ok(fds_write) = p_write else { return }
+        let p_primary = artery.sys.create_pipe()
+        assert p_primary is .Ok(_)
+        let .Ok(fds_primary) = p_primary else {
+            let _ = artery.sys.ArterySys.fd_close(fds_write.a)
+            let _ = artery.sys.ArterySys.fd_close(fds_write.b)
+            return
+        }
+        let p_orphan = artery.sys.create_pipe()
+        assert p_orphan is .Ok(_)
+        let .Ok(fds_orphan) = p_orphan else {
+            let _ = artery.sys.ArterySys.fd_close(fds_write.a)
+            let _ = artery.sys.ArterySys.fd_close(fds_write.b)
+            let _ = artery.sys.ArterySys.fd_close(fds_primary.a)
+            let _ = artery.sys.ArterySys.fd_close(fds_primary.b)
+            return
+        }
+
+        // Invalid fd is skipped before any service call.
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: 1u64,
+            source_id: 0u64,
+            is_internal: true,
+            is_primary: false,
+            mime: "text/plain",
+            fd: -1i32,
+        })
+        // Internal clipboard receive writes the payload then closes the client fd.
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: 1u64,
+            source_id: 0u64,
+            is_internal: true,
+            is_primary: false,
+            mime: "text/plain",
+            fd: fds_write.b,
+        })
+        // Primary internal receive closes the fd without writing clipboard bytes.
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: 1u64,
+            source_id: 0u64,
+            is_internal: true,
+            is_primary: true,
+            mime: "text/plain",
+            fd: fds_primary.b,
+        })
+        // Orphan non-internal receive with no source closes the fd.
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: 1u64,
+            source_id: 0u64,
+            is_internal: false,
+            is_primary: false,
+            mime: "text/plain",
+            fd: fds_orphan.b,
+        })
+
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 100u64)
+        assert sel.pending_receives.is_empty()
+        assert lcm_drain_pipe(fds_write.a) == "payload"
+        assert lcm_drain_pipe(fds_primary.a) == ""
+        assert lcm_drain_pipe(fds_orphan.a) == ""
+        assert lcm_fd_closed(fds_write.b)
+        assert lcm_fd_closed(fds_primary.b)
+        assert lcm_fd_closed(fds_orphan.b)
+        let _ = artery.sys.ArterySys.fd_close(fds_write.a)
+        let _ = artery.sys.ArterySys.fd_close(fds_primary.a)
+        let _ = artery.sys.ArterySys.fd_close(fds_orphan.a)
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.is_empty()
+    }
+}
+
+test "service_clipboard_pipes accumulates partial EAGAIN reads and commits on EOF" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let p = artery.sys.create_pipe()
+        assert p is .Ok(_)
+        let .Ok(fds) = p else { return }
+        lc.active_clip_pipes.push(artery.runtime_lock_clip.ActiveClipPipe {
+            fd: fds.a,
+            buf: [],
+            mimes: ["text/plain"],
+            started_ms: 1000u64,
+        })
+        let sel = vein.handlers.SelectionState.new()
+
+        lcm_write_pipe(fds.b, "hel")
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1500u64)
+        assert lc.active_clip_pipes.len() == 1u64
+        assert std.text.from_utf8_lossy(lc.active_clip_pipes[0].buf.view_of()) == "hel"
+        assert lc.clip_history.is_empty()
+
+        // Second nonblocking chunk accumulates onto the still-open pipe buffer.
+        lcm_write_pipe(fds.b, "lo")
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1600u64)
+        assert lc.active_clip_pipes.len() == 1u64
+        assert std.text.from_utf8_lossy(lc.active_clip_pipes[0].buf.view_of()) == "hello"
+        assert lc.clip_history.is_empty()
+
+        // Closing the write end produces EOF, closes the read fd, and records history.
+        let _ = artery.sys.ArterySys.fd_close(fds.b)
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1700u64)
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == 1u64
+        assert lc.clip_history[0].text == "hello"
+        assert lc.clip_history[0].mimes.len() == 1u64
+        assert lc.clip_history[0].mimes[0] == "text/plain"
+        assert lcm_fd_closed(fds.a)
+    }
+}
+
+test "service_clipboard_pipes truncates capture at MAX_CLIP_BYTES and closes the pipe" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let p = artery.sys.create_pipe()
+        assert p is .Ok(_)
+        let .Ok(fds) = p else { return }
+        let pre = artery.runtime_lock_clip.MAX_CLIP_BYTES - 3u64
+        lc.active_clip_pipes.push(artery.runtime_lock_clip.ActiveClipPipe {
+            fd: fds.a,
+            buf: std.Vec.filled(pre, 120u8),
+            mimes: ["text/plain"],
+            started_ms: 1000u64,
+        })
+        let sel = vein.handlers.SelectionState.new()
+
+        // Pipe carries 5 bytes but only 3 fit before MAX_CLIP_BYTES; "LO" is dropped.
+        lcm_write_pipe(fds.b, "HELLO")
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 5u64, 1100u64)
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == 1u64
+        let t = lc.clip_history[0].text
+        assert t.len() == artery.runtime_lock_clip.MAX_CLIP_BYTES
+        assert t.byte(pre) == 72u8
+        assert t.byte(pre + 1u64) == 69u8
+        assert t.byte(pre + 2u64) == 76u8
+        assert lcm_fd_closed(fds.a)
+        let _ = artery.sys.ArterySys.fd_close(fds.b)
+    }
+}
+
+test "service_clipboard_pipes closes stale pipes after 2000ms and commits clean UTF-8 prefix" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let p = artery.sys.create_pipe()
+        assert p is .Ok(_)
+        let .Ok(fds) = p else { return }
+        lc.active_clip_pipes.push(artery.runtime_lock_clip.ActiveClipPipe {
+            fd: fds.a,
+            buf: [],
+            mimes: ["text/plain"],
+            started_ms: 1000u64,
+        })
+        let sel = vein.handlers.SelectionState.new()
+
+        // Incomplete UTF-8 sequence: 'A' followed by a truncated 4-byte lead+continuation.
+        let partial: Vec<u8> = [65u8, 0xF0u8, 0x9Fu8]
+        let _ = artery.sys.ArterySys.fd_write_all(fds.b, partial.view_of(), partial.len())
+
+        // Exactly 2000ms elapsed: not stale (> 2000ms required), bytes accumulate and pipe stays open.
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 3000u64)
+        assert lc.active_clip_pipes.len() == 1u64
+        assert lc.active_clip_pipes[0].buf.len() == 3u64
+        assert lc.clip_history.is_empty()
+
+        // 2001ms elapsed: stale pipe closes its fd and commits the clean UTF-8 prefix ("A"),
+        // dropping the trailing incomplete multi-byte sequence.
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 3001u64)
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == 1u64
+        let t = lc.clip_history[0].text
+        assert t.len() == 1u64
+        assert t.byte(0u64) == 65u8
+        assert lcm_fd_closed(fds.a)
+        let _ = artery.sys.ArterySys.fd_close(fds.b)
+
+        // Stale pipe with no buffered bytes closes without adding a history entry.
+        let p2 = artery.sys.create_pipe()
+        assert p2 is .Ok(_)
+        let .Ok(fds2) = p2 else { return }
+        lc.active_clip_pipes.push(artery.runtime_lock_clip.ActiveClipPipe {
+            fd: fds2.a,
+            buf: [],
+            mimes: ["text/plain"],
+            started_ms: 4000u64,
+        })
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 6005u64)
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == 1u64
+        assert lcm_fd_closed(fds2.a)
+        let _ = artery.sys.ArterySys.fd_close(fds2.b)
+    }
+}
+
+test "service_clipboard_pipes clears clipboard_changed without capturing disabled or internal sources" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sel = vein.handlers.SelectionState.new()
+
+        // History disabled: clipboard_changed is consumed but no capture pipe is opened.
+        sel.clipboard_changed = true
+        sel.clipboard_source = 77u64
+        sel.clipboard_internal = false
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 0u64, 100u64)
+        assert !sel.clipboard_changed
+        assert lc.active_clip_pipes.is_empty()
+
+        // Internal source never spawns a capture pipe.
+        sel.clipboard_changed = true
+        sel.clipboard_source = 88u64
+        sel.clipboard_internal = true
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 200u64)
+        assert !sel.clipboard_changed
+        assert lc.active_clip_pipes.is_empty()
+
+        // Client source without any text MIME offer is ignored.
+        sel.clipboard_changed = true
+        sel.clipboard_source = 99u64
+        sel.clipboard_internal = false
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 300u64)
+        assert !sel.clipboard_changed
+        assert lc.active_clip_pipes.is_empty()
+    }
+}

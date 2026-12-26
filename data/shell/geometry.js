@@ -64,7 +64,7 @@ function windowsAreaOf(workspace) {
 }
 
 /* The strip's content box: the `.windows` border box less the edge
-   padding the strip and the tiling tree live inside. It is the reference
+   padding the strip lives inside. It is the reference
    for whether a tiled window is parked off the strip — wholly outside it
    a window sits in the padding, which is shell-drawn desktop, not window,
    and must show nothing of itself there. A window that overlaps it may
@@ -108,24 +108,20 @@ function floatGapsOf(workspace) {
   };
 }
 
-/* How much of a window falls inside its output or layout cell.
+/* How much of a window falls inside its output.
  *
  * A scrolled strip pushes columns past the edge, and `overflow: hidden`
  * does not help: it bounds what the *shell* paints, and the window is a real
  * Wayland surface the compositor draws itself. Left unclipped, a column
  * scrolled off the left of one monitor appears on the monitor beside it.
- * In the overview a window is bounded by its thumbnail, not by the output.
- * In solar's Lagrange field it is bounded by the monitor it was parked on,
- * which is not the one showing its workspace — clipped against that, a
- * parked window would be cropped away entirely.
  *
  * A tiled window is bounded by the content box only when it does not
  * overlap it at all: parked wholly in the edge padding (a column just
  * past the content edge, which an outer gap still produces beside a
  * full-width column) it reports an empty clip and shows nothing of itself
  * in the gap. One that overlaps the content box and runs past its edge —
- * a scrolling column wider than the space left for it, a panned canvas
- * window — is bounded by the border box instead, matching the CSS
+ * a scrolling column wider than the space left for it — is bounded by the
+ * border box instead, matching the CSS
  * `overflow: hidden` that clips the shell's own painting there, so it is
  * drawn all the way to the output edge rather than stopping a gap short
  * with wallpaper showing through the transparent hole. `inset` is the
@@ -134,12 +130,9 @@ function floatGapsOf(workspace) {
 function clipAreaFor(id, view, inset = null) {
   const specialOutput = view.special
     ? outputs.get(view.specialOutput)?.windowsEl ?? null : null;
-  const covering = !overviewActive && isFullscreen(id);
-  const cell = view.overview?.cell
-    ?? (covering ? null : view.solar?.cell)
-    ?? specialOutput;
-  if (cell) {
-    const r = measureOf(cell);
+  const covering = isFullscreen(id);
+  if (specialOutput) {
+    const r = measureOf(specialOutput);
     return {
       left: r.left, top: r.top,
       right: r.left + r.width, bottom: r.top + r.height,
@@ -232,21 +225,38 @@ function liftedFrameRect(view, area) {
  * drawn square and borderless. The stylesheet rounds the frame and the
  * compositor crops the client, so the compositor has to be told what CSS
  * decided via `square`. A workspace's `decorate: false` implies no border
- * while rounding stays its own `no_rounding` rule. Applied before the
- * unchanged-geometry early return so a rule change updates classes even when
- * the rect does not move. */
-function applyWorkspaceAppearance(id, view) {
-  const workspace = workspaceOf(id);
+ * while rounding stays its own `no_rounding` rule. */
+function workspaceAppearanceFor(workspace) {
   const wsAppearance = workspaceRule(workspace);
   const wsBare = wsAppearance.decorate === false;
-  const wsNoBorder = wsBare || wsAppearance.no_border === true;
-  const wsNoRounding = wsAppearance.no_rounding === true;
-  if (view.el) {
+  return {
+    wsNoBorder: wsBare || wsAppearance.no_border === true,
+    wsNoRounding: wsAppearance.no_rounding === true,
+  };
+}
+
+/* Apply the appearance classes outside a measure pass. DOM writes invalidate
+ * the cached layout a pass is reading, so reportAllGeometry pre-syncs them
+ * before beginMeasurePass(). */
+function syncWorkspaceAppearance(id, view) {
+  if (!view.el || measurePass) return;
+  const { wsNoBorder, wsNoRounding } = workspaceAppearanceFor(workspaceOf(id));
+  view.el.classList.toggle('ws-no-border', wsNoBorder);
+  view.el.classList.toggle('ws-no-rounding', wsNoRounding);
+}
+
+/* Applied before the unchanged-geometry early return so a rule change updates
+ * classes even when the rect does not move. During a measure pass this is
+ * read-only: reportAllGeometry has already synced the classes before beginning
+ * the pass, and nothing in the pass may write to the DOM. */
+function applyWorkspaceAppearance(id, view) {
+  const workspace = workspaceOf(id);
+  const { wsNoBorder, wsNoRounding } = workspaceAppearanceFor(workspace);
+  if (view.el && !measurePass) {
     view.el.classList.toggle('ws-no-border', wsNoBorder);
     view.el.classList.toggle('ws-no-rounding', wsNoRounding);
   }
-  return !overviewActive
-    && (wsNoRounding || (smartRadius() && singleWindowOn(workspace)));
+  return wsNoRounding || (smartRadius() && singleWindowOn(workspace));
 }
 
 function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
@@ -258,7 +268,7 @@ function sameReportedGeometry(view, box, scale, clip, frame, floating, square) {
     && view.reportedSquare === square;
 }
 
-function retractVisibleOnce(id, view, why) {
+function retractVisibleOnce(id, view) {
   /* Only on the visible-to-invisible edge, matching the hide path in
      syncViewsState: `view.box` is the last state reported to the compositor,
      so a zero-rect or hidden view emits the retraction once instead of every
@@ -267,7 +277,6 @@ function retractVisibleOnce(id, view, why) {
     view.box = null;
     view.measuredSize = null;
     send({ type: 'view.visible', id, visible: false });
-    vpdbg('visible', { id, visible: false, why });
   }
   return false;
 }
@@ -316,22 +325,19 @@ function reportGeometry(id) {
   const view = views.get(id);
   if (!view) return false;
   if (view.el?.hidden || view.el?.isConnected === false) {
-    return retractVisibleOnce(id, view, 'hidden');
+    return retractVisibleOnce(id, view);
   }
 
   const rect = measureOf(view.viewport);
   if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top)
       || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) {
-    return retractVisibleOnce(id, view, 'non-finite-rect');
+    return retractVisibleOnce(id, view);
   }
-  /* A layout may scale the window (overview thumbnails, solar's outer orbits,
-     the canvas plane); an entrance scales on top of that, so the two multiply.
-     The compositor is told the real client size and the product scale. */
-  const layoutScale = view.overview?.scale ?? view.solar?.scale
-    ?? view.canvas?.scale ?? 1;
-  const scale = layoutScale * (view.entrance?.scale ?? 1);
+  /* An entrance may scale the window; the compositor is told the real
+     client size and that scale. */
+  const scale = view.entrance?.scale ?? 1;
   if (!Number.isFinite(scale) || scale <= 0) {
-    return retractVisibleOnce(id, view, 'invalid-scale');
+    return retractVisibleOnce(id, view);
   }
   const inFlight = layoutInFlight();
   const prevW = view.box ? view.box.width : null;
@@ -348,7 +354,7 @@ function reportGeometry(id) {
   };
   if (inset.left === null || inset.top === null
       || inset.right === null || inset.bottom === null) {
-    return retractVisibleOnce(id, view, 'overflow-rect');
+    return retractVisibleOnce(id, view);
   }
   const box = {
     x: inset.left,
@@ -359,17 +365,15 @@ function reportGeometry(id) {
 
   if (box.width === null || box.height === null
       || box.width <= 0 || box.height <= 0) {
-    return retractVisibleOnce(id, view, 'zero-rect');
+    return retractVisibleOnce(id, view);
   }
 
-  /* Lifted: floating windows, solar's sun, the canvas's focused window, or a
-     fullscreen window covering its output. Forwarded as `floating` so the
-     compositor raises it into the upper band above tiled windows (and so a
+  /* Lifted: floating windows or a fullscreen window covering its output.
+     Forwarded as `floating` so the compositor raises it into the upper band above tiled windows (and so a
      fullscreen tiled game is not left behind floating windows). A fullscreen
      window paints no border, so it never lifts a shell frame. */
-  const fullscreen = !overviewActive && isFullscreen(id);
-  const lifted = !overviewActive && (isFloating(id) || view.solar?.lift === true
-    || view.canvas?.lift === true);
+  const fullscreen = isFullscreen(id);
+  const lifted = isFloating(id);
   const area = clipAreaFor(id, view, inset);
   const clip = intersectClipRect(inset, box, scale, area);
   const frame = (!fullscreen && lifted) ? liftedFrameRect(view, area) : null;
@@ -394,8 +398,6 @@ function reportGeometry(id) {
   if (floating) message.floating = true;
   if (square) message.square = true;
   send(message);
-  vpdbg('layout', { id, x: box.x, y: box.y, w: box.width, h: box.height,
-    scale, clip, floating, square });
   return true;
 }
 
@@ -447,6 +449,24 @@ let pumpRemaining = 0;
 let pumpDeadline = 0;
 let pumpLastStep = 0;
 let pumping = false;
+/* The watchdog and the one-shot post-ceiling look are module-scope timers so
+   stopping or re-arming a bout can cancel the previous chain: rapid
+   stop/restart cycles used to leave overlapping watchdogs and redundant
+   reportAllGeometry sweeps behind them. `null` means no pending timer; keep
+   the test stubs in mind, which may hand out 0 as a timer id. */
+let pumpWatchdogTimer = null;
+let pumpFinalTimer = null;
+
+function clearPumpTimers() {
+  if (pumpWatchdogTimer !== null) {
+    clearTimeout(pumpWatchdogTimer);
+    pumpWatchdogTimer = null;
+  }
+  if (pumpFinalTimer !== null) {
+    clearTimeout(pumpFinalTimer);
+    pumpFinalTimer = null;
+  }
+}
 
 /* Whether a transition is still running on something whose rectangle the
    compositor is told about: the strip's scroll and the windows' FLIP. Idle
@@ -522,8 +542,6 @@ function flipFrom(before) {
 
     offsets.push([id, view.el, dx, dy]);
   }
-
-  vpdbg('flip', { windows: offsets.length, strips: strips.length });
 
   /* A spring cannot be a CSS transition, so the slide is sampled here — the
      pump is measuring these rects every frame either way, and the compositor
@@ -620,15 +638,12 @@ function pendingStrips() {
 }
 
 function releaseStrips() {
-  const targets = [];
   for (const strip of pendingStrips()) {
     const target = Number(strip.dataset.scroll);
     if (Number.isFinite(target)) {
       strip.style.transform = `translateX(${-target}px)`;
-      targets.push(target);
     }
   }
-  vpdbg('strip-release', { targets });
 }
 
 /* Measure every window on screen and tell the compositor where it is.
@@ -641,6 +656,11 @@ function releaseStrips() {
  * pumpGeometry reads to decide the layout is still going. */
 function reportAllGeometry() {
   let changed = false;
+  /* Workspace appearance class toggles are DOM writes; do them before the
+     measure pass starts rather than while cached rectangles are being read. */
+  for (const [id, view] of views) {
+    if (!view.el.hidden) syncWorkspaceAppearance(id, view);
+  }
   beginMeasurePass();
   try {
     for (const [id, view] of views) {
@@ -653,7 +673,6 @@ function reportAllGeometry() {
 }
 
 function pumpGeometry() {
-  vpdbg('pump-arm', {});
   pumpRemaining = PUMP_IDLE_FRAMES;
   /* Both counters are reset, not just the idle one: a relayout landing while a
      pump winds down joins the running loop, and a window opening mid-pump used
@@ -664,6 +683,9 @@ function pumpGeometry() {
   pumpArmedAt = pumpNow();
   pumpDeadline = pumpArmedAt + PUMP_MAX_MS;
   if (pumping) return;
+  /* A fresh bout replaces any stale watchdog or fallback timer left by the
+     previous one rather than stacking another chain beside it. */
+  clearPumpTimers();
   pumping = true;
 
   let frames = 0;
@@ -687,27 +709,37 @@ function pumpGeometry() {
       requestAnimationFrame(step);
     } else {
       pumping = false;
-      vpdbg('pump-stop', {
-        frames, idle: pumpRemaining <= 0, inFlight,
-        ms: Math.round(pumpLastStep - pumpArmedAt),
-      });
+      /* Cancelling here, on the transition to stopped, is what keeps a late
+         watchdog tick from starting a second chain when the next bout arms. */
+      clearPumpTimers();
       /* One last look after the ceiling, for the transition that lands just
          past it: cheap, deduplicated, and the difference between a settled
          desktop and a window drawn where it was a second ago. */
-      if (inFlight) setTimeout(() => reportAllGeometry(), 250);
+      if (inFlight) {
+        pumpFinalTimer = setTimeout(() => {
+          pumpFinalTimer = null;
+          reportAllGeometry();
+        }, 250);
+      }
     }
   };
   /* The watchdog steps the pump when frames stop arriving. It reschedules
      only while a pump is running, so an idle desktop pays one timer tick per
-     bout, not a permanent loop. */
+     bout, not a permanent loop. Its id lives at module scope so stopping (or
+     the next arm) can cancel the pending tick. */
   const watchdog = () => {
+    pumpWatchdogTimer = null;
     if (!pumping) return;
     if (pumpNow() - pumpLastStep >= PUMP_WATCHDOG_MS) step();
-    setTimeout(watchdog, PUMP_WATCHDOG_MS);
+    /* step may just have stopped the pump and cleared the timers; do not
+       schedule the next tick after it has. */
+    if (pumping) pumpWatchdogTimer = setTimeout(watchdog, PUMP_WATCHDOG_MS);
   };
 
   requestAnimationFrame(step);
-  setTimeout(watchdog, PUMP_WATCHDOG_MS);
+  /* requestAnimationFrame may run synchronously in tests and finish the bout
+     before returning; only arm the watchdog if a pump is really running. */
+  if (pumping) pumpWatchdogTimer = setTimeout(watchdog, PUMP_WATCHDOG_MS);
 }
 
 /* A gesture in progress: a window being dragged or resized by hand, or the
@@ -843,7 +875,7 @@ function reducedMotion() {
  * to the surface itself. A style that moves the window (slide, slidefade,
  * gnomed) or scales it (popin, zoom) moves the retained element and reports
  * its rectangle every frame: the compositor follows the measured rect and the
- * reported scale, which is the same channel a flip and the overview use.
+ * reported scale, which is the same channel a flip uses.
  *
  * `category` is which leaf of the motion tree the entrance belongs to:
  * `windows_in` for a window that just opened, `workspaces` for one arriving
@@ -852,22 +884,14 @@ function reducedMotion() {
  * not necessarily want a slide on every workspace change.
  *
  * Returns whether a tween was actually started, which is what lets a caller
- * that also has an opinion about this window's opacity — solar, whose tiers
- * rest well below 1 — leave a fade in progress alone rather than talking over
- * it. */
+ * leave a fade in progress alone rather than talking over it. */
 function fadeIn(id, category = 'windows_in') {
   const view = views.get(id);
   if (!view) return false;
-  /* Where the fade stops. Usually opaque, but the solar layout rests its cold
-     windows well below that — and a fade that always ended at 1 would bring
-     every one of them up bright and leave it bright until something else
-     caused a relayout, which is a window that looks focused and is not. */
-  const rawResting = typeof solarRestingOpacity === 'function'
-    ? solarRestingOpacity(id) : 1;
-  const resting = Number.isFinite(rawResting)
-    ? Math.max(0, Math.min(1, rawResting)) : 1;
+  /* Every layout rests its windows at full opacity. */
+  const resting = 1;
   /* A `workspaces` entrance is a switch's animation, and a relayout that is
-     not a switch — coming back from the overview, showing a special — arrives
+     not a switch — showing a special, for example — arrives
      the same way but has no direction and no workspace to slide. Those keep
      the opening window's leaf, unless the workspace names an animation of its
      own: that is a statement about the workspace's switch, not about this
@@ -884,7 +908,6 @@ function fadeIn(id, category = 'windows_in') {
      visibility pass and once from the arrival pass that knows what a switch
      is — and two tweens fighting over one opacity is a fade that stutters. */
   if (view.entranceTween) {
-    vpdbg('fade-busy', { id, category });
     return false;
   }
 
@@ -948,8 +971,6 @@ function fadeIn(id, category = 'windows_in') {
     view.el.style.transform = '';
     reportGeometry(id);
   });
-
-  vpdbg('fade', { id, category, style, move, started, resting });
 
   /* The window was just told to be invisible. If no tween is going to bring it
      back up — a shell whose tween engine did not load is the way that happens
@@ -1017,8 +1038,7 @@ function transformOf(x, y, scale) {
  * Only the arrivals are faded. Fading the departures out would mean keeping
  * them rendered after the workspace stopped being the one on screen, and two
  * workspaces' windows visible at once is a worse thing to look at than a
- * switch that is merely quick — the same reason the tabbed containers do not
- * animate their switch either.
+ * switch that is merely quick.
  *
  * `before` is the set of windows that were on screen; anything rendered now
  * and missing from it has just arrived. Taking the difference rather than
@@ -1064,7 +1084,16 @@ function flareFocus(el) {
     void el.offsetWidth;
   }
   el.classList.add('focus-flare');
-  setTimeout(() => el.classList.remove('focus-flare'), FLARE_MS);
+  /* Refocusing before the previous flare has ended must not let the old
+     timer take the class off early; keep one pending timer per element. */
+  if (el._flareTimer != null) clearTimeout(el._flareTimer);
+  const token = (el._flareToken ?? 0) + 1;
+  el._flareToken = token;
+  el._flareTimer = setTimeout(() => {
+    if (el._flareToken !== token) return;
+    el._flareTimer = null;
+    el.classList.remove('focus-flare');
+  }, FLARE_MS);
 }
 
 function sameBox(a, b) {
@@ -1106,7 +1135,6 @@ function layoutContext(output = null, root = null, plan = null) {
       renderTree,
       renderStrip,
       idsOf,
-      dynamicOrder,
       isFloating,
       isFullscreen,
       isMinimized,
@@ -1117,31 +1145,9 @@ function layoutContext(output = null, root = null, plan = null) {
   };
 }
 
-registerBuiltinLayout('tiling', {
-  clear() {},
-  render({ root }) { return root ? renderTree(root) : null; },
-});
 registerBuiltinLayout('scrolling', {
   clear() {},
   render({ root, output }) { return root ? renderStrip(root, output) : null; },
-});
-registerBuiltinLayout('solar', {
-  clear: clearSolarState,
-  prepare: planSolar,
-  render({ output, plan }) { return renderSolar(plan?.get(output.name) ?? [], output); },
-  content({ output, plan }) { return plan?.get(output.name)?.length ?? 0; },
-  after({ faded }) { settleSolarOpacity(faded); },
-});
-registerBuiltinLayout('matrix', {
-  clear: clearMatrixState,
-  prepare: planMatrix,
-  render({ output, plan }) { return renderMatrix(plan?.get(output.name) ?? [], output); },
-});
-registerBuiltinLayout('canvas', {
-  clear: clearCanvasState,
-  prepare: planCanvas,
-  render({ output, plan }) { return renderCanvas(plan?.get(output.name) ?? [], output); },
-  absorbsFloating: true,
 });
 
 /* Which workspace each output was showing at the last relayout, and which way
@@ -1152,17 +1158,15 @@ let arrivalDirections = new Map();
 
 function prepareLayoutPlans(modesInUse) {
   for (const [name, descriptor] of layoutRegistry) {
-    if (overviewActive || !modesInUse.has(name) || descriptor.builtin) {
+    if (!modesInUse.has(name) || descriptor.builtin) {
       descriptor.clear(layoutContext());
     }
   }
   const layoutPlans = new Map();
-  if (!overviewActive) {
-    for (const mode of modesInUse) {
-      const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
-      if (typeof descriptor.prepare === 'function') {
-        layoutPlans.set(mode, descriptor.prepare(layoutContext()));
-      }
+  for (const mode of modesInUse) {
+    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
+    if (typeof descriptor.prepare === 'function') {
+      layoutPlans.set(mode, descriptor.prepare(layoutContext()));
     }
   }
   return layoutPlans;
@@ -1199,11 +1203,8 @@ function updateArrivalDirections() {
 }
 
 /* Floating windows are positioned rather than laid out, so they are appended
- * after the tree and take their rect from their own record. Skipped during
- * overview (thumbnails place their own) and on layouts that absorb floating
- * windows (canvas places every window on its plane). */
+ * after the tree and take their rect from their own record. */
 function placeFloatingWindows(output, descriptor) {
-  if (overviewActive || descriptor.absorbsFloating) return;
   for (const [id, floating, view] of floatingEntries()) {
     if (floating.workspace !== output.workspace || isMinimized(id)) continue;
     view.el.classList.add('floating');
@@ -1227,11 +1228,8 @@ function placeFloatingWindows(output, descriptor) {
 /* Scratchpads and pinned windows are output-owned overlays, not members of
  * the numbered workspace or any layout model. */
 function placeSpecialWindows(name, output) {
-  if (overviewActive) return;
   for (const [id, floating, view] of specialEntries()) {
     if (view.specialOutput !== name || view.specialHidden) continue;
-    view.canvas = null;
-    view.el.classList.remove('plane', 'front');
     view.el.classList.add('floating');
     output.windowsEl.append(view.el);
     renderedIds.add(id);
@@ -1245,7 +1243,7 @@ function placeSpecialWindows(name, output) {
   }
 }
 
-function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
+function renderOutputLayout(name, output, descriptor, layoutPlans) {
   const root = workspaces.get(output.workspace);
   const mode = layoutModeOf(output.workspace);
   const workspaceGaps = workspaceRule(output.workspace).gaps ?? {};
@@ -1257,12 +1255,8 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
     }
   }
   renderingWorkspace = output.workspace;
-  /* Only one output shows the overview: a window element exists once in the
-     DOM, so two grids would fight over the same windows and the second would
-     simply steal them. The others go blank for the duration. */
-  const rendered = overviewActive
-    ? renderOverview(output, assignment.get(name) ?? [])
-    : descriptor.render(layoutContext(output, root, layoutPlans.get(mode) ?? null));
+  const rendered = descriptor.render(
+    layoutContext(output, root, layoutPlans.get(mode) ?? null));
   renderingWorkspace = null;
 
   output.windowsEl.replaceChildren();
@@ -1270,26 +1264,25 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
     output.windowsEl.classList.toggle(layoutName, layoutName === mode);
   }
   /* Everything this output draws follows the hand directly while a gesture
-     is running (canvas pan, divider resize neighbour). */
+     is running (divider resize neighbour). */
   output.windowsEl.classList.toggle('gesture', isGesturing());
   /* Smart gaps: a lone window on the workspace drops the inner gap, matching
      what edgeGapPx() computes so drawn and measured edges stay aligned. */
   output.windowsEl.classList.toggle('smart-single',
     (workspaceRule(output.workspace).gaps?.smart ?? gapsSmart)
       && singleWindowOn(output.workspace));
-  /* Smart radius: the same lone window drawn square; off in overview where
-     windows are thumbnails. */
+  /* Smart radius: the same lone window drawn square. */
   output.windowsEl.classList.toggle('smart-square',
-    !overviewActive && smartRadius() && singleWindowOn(output.workspace));
+    smartRadius() && singleWindowOn(output.workspace));
   if (rendered) output.windowsEl.append(rendered);
 
   placeFloatingWindows(output, descriptor);
 
   /* Keep a maximized tiled window out of layout-specific transformed
-     containers. A scrolling strip or canvas plane would otherwise become
+     containers. A scrolling strip would otherwise become
      its containing block and maximize only inside the translated content. */
   const maximizedId = maximizedOn(output.workspace);
-  if (!overviewActive && maximizedId !== null && !isFullscreen(maximizedId)
+  if (maximizedId !== null && !isFullscreen(maximizedId)
       && !isMinimized(maximizedId)) {
     const view = views.get(maximizedId);
     if (view) {
@@ -1318,19 +1311,16 @@ function renderOutputLayout(name, output, descriptor, layoutPlans, assignment) {
  * are lifted as a blurred shell overlay so they draw above clients and take
  * clicks. */
 function syncOutputBar(name, output, fullscreenHere) {
-  output.el.classList.toggle('overview-active', overviewActive);
-  output.el.classList.toggle('has-fullscreen',
-    fullscreenHere && !overviewActive);
+  output.el.classList.toggle('has-fullscreen', fullscreenHere);
   const hidden = (typeof gameMode !== 'undefined' && gameMode)
     || (barMode === 'auto'
       ? (output.barHidden && !logoHeld)
       : output.barHidden);
-  const onScreen = !hidden && !(fullscreenHere && !overviewActive);
+  const onScreen = !hidden && !fullscreenHere;
   const revealed = onScreen && !output.barShown;
   output.barShown = onScreen;
   output.el.classList.toggle('bar-hidden', hidden);
   if (revealed) animateBarIn(output);
-  if (!onScreen) closeCalendarOff(output);
   if (fullscreenHere) suppressNotificationPopups(output);
   output.el.classList.toggle('bar-auto', barMode === 'auto');
   const barFloats = barMode === 'auto' && onScreen;
@@ -1342,26 +1332,28 @@ function syncOutputBar(name, output, fullscreenHere) {
 
 /* Reconcile per-view DOM visibility, compositor visibility retractions,
  * entrance fades, focus flare, and state classes against `renderedIds`.
- * Returns the set of view IDs on which a fade was just started so post-layout
- * opacity passes (solar) do not talk over the tween. */
+ * Returns the set of view IDs on which a fade was just started. */
 function syncViewsState(shown) {
   const faded = new Set();
 
   for (const [id, view] of views) {
     const workspace = workspaceOf(id);
     const visible = view.special
-      ? (!overviewActive && renderedIds.has(id))
-      : (overviewActive
-        ? renderedIds.has(id)
-        : (workspace !== null && shown.has(workspace) && renderedIds.has(id)));
+      ? renderedIds.has(id)
+      : (workspace !== null && shown.has(workspace) && renderedIds.has(id));
 
     const wasVisible = !view.el.hidden;
     view.el.hidden = !visible;
     if (visible && !wasVisible && fadeIn(id, 'workspaces')) faded.add(id);
-    if (!visible && view.box !== null) {
-      view.box = null;
-      send({ type: 'view.visible', id, visible: false });
-      vpdbg('visible', { id, visible: false, why: 'off-screen' });
+    if (!visible) {
+      /* Hiding makes any cached measurement stale, whether or not a
+         view.layout was last reported; retractVisibleOnce does the same on
+         the geometry path. */
+      view.measuredSize = null;
+      if (view.box !== null) {
+        view.box = null;
+        send({ type: 'view.visible', id, visible: false });
+      }
     }
     /* Before the class is set, so this reads the previous frame's answer: the
        flare belongs to focus moving, not to the window being re-rendered while
@@ -1380,18 +1372,6 @@ function syncViewsState(shown) {
 }
 
 function relayoutAll() {
-  /* The overview is a grid of the outputs. With none left there is nothing to
-     draw it on and the assignment below would divide by zero; clear it and
-     tell the compositor, or input stays routed to a shell page that is gone. */
-  if (outputs.size === 0 && overviewActive) {
-    overviewActive = false;
-    clearOverviewState();
-    send({ type: 'shell.overview', active: false });
-  }
-
-  syncGestureCapture();
-  arrangeAll();
-
   const modesInUse = new Set([...outputs.values()].map(
     (output) => layoutModeOf(output.workspace)));
   const layoutPlans = prepareLayoutPlans(modesInUse);
@@ -1404,23 +1384,19 @@ function relayoutAll() {
 
   /* Render first, then decide what is visible. */
   renderedIds = new Set();
-  if (typeof resetGroupElements === 'function') resetGroupElements();
-  if (overviewActive) clearOverviewState();
-  const assignment = overviewActive ? overviewAssignment() : null;
 
   for (const [name, output] of outputs) {
     const mode = layoutModeOf(output.workspace);
-    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
-    renderOutputLayout(name, output, descriptor, layoutPlans, assignment);
+    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
+    renderOutputLayout(name, output, descriptor, layoutPlans);
     syncOutputBar(name, output, fullscreenOn(output.workspace) !== null);
   }
 
   const faded = syncViewsState(shown);
 
-  /* Post-layout hooks (e.g. solar resting opacities) run after visibility and
-     entrance fades settle so resting values do not flash before a fade. */
+  /* Post-layout hooks run after visibility and entrance fades settle. */
   for (const mode of modesInUse) {
-    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('tiling');
+    const descriptor = layoutRegistry.get(mode) ?? layoutRegistry.get('scrolling');
     descriptor.after?.({ ...layoutContext(null, null, layoutPlans.get(mode) ?? null), faded });
   }
 
@@ -1443,16 +1419,6 @@ function relayoutAll() {
   }
 }
 
-/* Claim only what the active layout can consume. Repeated relayouts are the
- * common case, so the whole-list request leaves only when that answer changes. */
-function syncGestureCapture() {
-  const output = outputs.get(activeOutputName());
-  const mode = layoutModeOf(output?.workspace ?? activeWorkspace());
-  const gestures = mode === 'scrolling'
-    ? [{ kind: 'swipe', fingers: 3 }]
-    : mode === 'canvas' ? [{ kind: 'pinch', fingers: 2 }] : [];
-  const declaration = JSON.stringify(gestures);
-  if (declaration === gestureCaptureDeclaration) return;
-  gestureCaptureDeclaration = declaration;
-  send({ type: 'gesture.capture', gestures });
-}
+/* Live touchpad gesture capture is gone; outputs.js still calls this when the
+ * active output changes, so it stays as a no-op. */
+function syncGestureCapture() {}

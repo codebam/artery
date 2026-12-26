@@ -1,0 +1,243 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for `artery.runtime_drm_ext` transform/layout helpers, connector
+/// mode matching, and `zwlr_output_management_v1` apply propagation to DRM slots.
+namespace artery.tests
+
+priv fn drm_ext_test_mode(w: u32, h: u32, refresh_mhz: u32, preferred: bool) -> vein.backend.DrmMode {
+    vein.backend.DrmMode {
+        width: w,
+        height: h,
+        refresh_mhz,
+        flags: 0u32,
+        preferred,
+        clock_khz: 0u32,
+        name: "test-mode",
+    }
+}
+
+priv fn new_drm_ext_test_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out1 = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output 1", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    let out2 = vein.desktop.Output.new(
+        2u64, "DP-2", "Artery", "Test Output 2", "0002",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out1)
+    space.add_output(move out2)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-drm-ext-test",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 3840u32,
+        fb_height: 1440u32,
+    }
+}
+
+priv fn destroy_drm_ext_test_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn new_drm_ext_test_state() -> artery.state.ArteryState {
+    let state = artery.state.ArteryState.new(1920, 1080)
+    let infos: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 1920, height: 1080, refresh_mhz: 60000,
+            x: 0, y: 0, active: true, primary: true, vrr_capable: true,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: 1920, height: 1080, refresh_mhz: 60000,
+            x: 1920, y: 0, vrr_capable: true,
+        },
+    ]
+    state.outputs.list = move infos
+    state
+}
+
+priv fn drm_ext_pending_vrr_for(state: artery.state.ArteryState, name: str) -> Option<bool> {
+    for i in 0..state.pending_drm_vrr.len() {
+        if state.pending_drm_vrr[i].0 == name {
+            return .Some(state.pending_drm_vrr[i].1)
+        }
+    }
+    .None
+}
+
+test "drm_ext transform helpers round-trip and classify axis-swapping transforms" {
+    assert artery.runtime_drm_ext.transform_i32_to_str(0i32) == "normal"
+    assert artery.runtime_drm_ext.transform_i32_to_str(1i32) == "90"
+    assert artery.runtime_drm_ext.transform_i32_to_str(2i32) == "180"
+    assert artery.runtime_drm_ext.transform_i32_to_str(3i32) == "270"
+    assert artery.runtime_drm_ext.transform_i32_to_str(4i32) == "flipped"
+    assert artery.runtime_drm_ext.transform_i32_to_str(5i32) == "flipped-90"
+    assert artery.runtime_drm_ext.transform_i32_to_str(6i32) == "flipped-180"
+    assert artery.runtime_drm_ext.transform_i32_to_str(7i32) == "flipped-270"
+    assert artery.runtime_drm_ext.transform_i32_to_str(-1i32) == "normal"
+    assert artery.runtime_drm_ext.transform_i32_to_str(8i32) == "normal"
+
+    for t in 0i32..8i32 {
+        let s = artery.runtime_drm_ext.transform_i32_to_str(t)
+        assert artery.runtime_drm_ext.transform_str_to_u32(s) == t.to_u32()
+        let swaps = match t {
+            1i32 | 3i32 | 5i32 | 7i32 => true
+            _ => false
+        }
+        assert artery.runtime_drm_ext.transform_swaps_axes(t) == swaps
+    }
+    assert artery.runtime_drm_ext.transform_str_to_u32("bogus") == 0u32
+    assert !artery.runtime_drm_ext.transform_swaps_axes(-1i32)
+    assert !artery.runtime_drm_ext.transform_swaps_axes(8i32)
+}
+
+test "drm_ext output_logical_size applies fractional scale and transform-aware axis swap" {
+    let (w0, h0) = artery.runtime_drm_ext.output_logical_size(2560i32, 1440i32, 1.0, 0i32)
+    assert w0 == 2560i32 && h0 == 1440i32
+    let (w1, h1) = artery.runtime_drm_ext.output_logical_size(2560i32, 1440i32, 1.5, 0i32)
+    assert w1 == 1707i32 && h1 == 960i32
+    let (w2, h2) = artery.runtime_drm_ext.output_logical_size(2560i32, 1440i32, 1.5, 1i32)
+    assert w2 == 960i32 && h2 == 1707i32
+    let (w3, h3) = artery.runtime_drm_ext.output_logical_size(1920i32, 1080i32, 2.0, 7i32)
+    assert w3 == 540i32 && h3 == 960i32
+    let (w4, h4) = artery.runtime_drm_ext.output_logical_size(1920i32, 1080i32, 0.0, 3i32)
+    assert w4 == 1080i32 && h4 == 1920i32
+}
+
+test "drm_ext find_drm_mode_index selects exact refresh and resolution fallback" {
+    let modes: Vec<vein.backend.DrmMode> = [
+        drm_ext_test_mode(1920u32, 1080u32, 60000u32, true),
+        drm_ext_test_mode(2560u32, 1440u32, 60000u32, false),
+        drm_ext_test_mode(2560u32, 1440u32, 144000u32, false),
+        drm_ext_test_mode(1920u32, 1080u32, 144000u32, false),
+    ]
+    assert artery.runtime_drm_ext.find_drm_mode_index(modes.view_of(), 2560i32, 1440i32, 144000i32) == .Some(2u64)
+    assert artery.runtime_drm_ext.find_drm_mode_index(modes.view_of(), 1920i32, 1080i32, 144000i32) == .Some(3u64)
+    assert artery.runtime_drm_ext.find_drm_mode_index(modes.view_of(), 2560i32, 1440i32, 0i32) == .Some(2u64)
+    assert artery.runtime_drm_ext.find_drm_mode_index(modes.view_of(), 2560i32, 1440i32, 75000i32) == .Some(2u64)
+    assert artery.runtime_drm_ext.find_drm_mode_index(modes.view_of(), 1280i32, 720i32, 60000i32) == .None
+    assert artery.runtime_drm_ext.find_drm_mode_index(modes.view_of(), 0i32, 1080i32, 60000i32) == .None
+}
+
+test "drm_ext apply_wlr_output_configs syncs mode position scale transform and VRR onto DRM slots" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = new_drm_ext_test_runtime()?
+        let state = new_drm_ext_test_state()
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-1",
+            dirty: false, output_id: 1u64, tearing_fail_strikes: 3u32, tearing_disabled: true,
+        })
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 11u32, crtc_id: 21u32, mode_idx: 0u32,
+            x: 1920u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-2",
+            dirty: false, output_id: 2u64, vrr_capable: true,
+        })
+        rt.handlers.output_mgmt.pending_output_configs.push(vein.handlers.PendingOutputConfig {
+            output_id: 1u64, enabled: true, x: 1920i32, y: 40i32,
+            width: 2560i32, height: 1440i32, refresh_mhz: 144000i32,
+            scale: 1.5, transform: 1i32, custom_mode: false, adaptive_sync: .Some(true),
+        })
+
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+
+        assert rt.handlers.output_mgmt.pending_output_configs.is_empty()
+        assert rt.drm_outputs.len() == 2u64
+        assert rt.drm_outputs[0].width == 2560u32
+        assert rt.drm_outputs[0].height == 1440u32
+        assert rt.drm_outputs[0].refresh_mhz == 144000i32
+        assert rt.drm_outputs[0].x == 1920u32
+        assert rt.drm_outputs[0].y == 40u32
+        assert rt.drm_outputs[0].dirty
+        assert rt.drm_outputs[0].tearing_fail_strikes == 0u32
+        assert !rt.drm_outputs[0].tearing_disabled
+
+        // Untouched second slot is not reconfigured with DP-1's mode.
+        assert rt.drm_outputs[1].width == 1920u32
+        assert rt.drm_outputs[1].height == 1080u32
+
+        assert rt.space.outputs[0].x == 1920i32
+        assert rt.space.outputs[0].y == 40i32
+        assert rt.space.outputs[0].scale == 2i32
+        assert rt.space.outputs[0].fractional_scale_120 == 180u32
+        assert rt.space.outputs[0].transform == 1u32
+        assert rt.space.outputs[0].vrr_enabled
+        let sp_mode = rt.space.outputs[0].physical_mode()
+        assert sp_mode.width == 2560i32 && sp_mode.height == 1440i32 && sp_mode.refresh_mhz == 144000i32
+
+        let si = state.outputs.find_index("DP-1") ?? 0u64
+        assert state.outputs.list[si].width == 2560u32
+        assert state.outputs.list[si].height == 1440u32
+        assert state.outputs.list[si].refresh_mhz == 144000u32
+        assert state.outputs.list[si].scale == 1.5
+        assert state.outputs.list[si].transform == "90"
+        assert state.outputs.list[si].vrr == .Always
+        assert state.outputs.list[si].x == 1920i32 && state.outputs.list[si].y == 40i32
+        assert state.vrr_sync_pending
+        assert state.auto_hdr_pending
+        assert state.needs_render
+        assert drm_ext_pending_vrr_for(state, "DP-1") == .Some(true)
+
+        destroy_drm_ext_test_runtime(move rt)
+    }
+}
+
+test "drm_ext apply_wlr_output_configs guards VRR by dpms_on and clamps unsigned DRM position" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = new_drm_ext_test_runtime()?
+        let state = new_drm_ext_test_state()
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 11u32, crtc_id: 21u32, mode_idx: 0u32,
+            x: 1920u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-2",
+            dirty: false, dpms_on: false, vrr_capable: true, vrr_active: false, output_id: 2u64,
+        })
+        rt.handlers.output_mgmt.pending_output_configs.push(vein.handlers.PendingOutputConfig {
+            output_id: 2u64, enabled: true, x: -640i32, y: 10i32,
+            width: 1280i32, height: 720i32, refresh_mhz: 75000i32,
+            scale: 2.0, transform: 3i32, custom_mode: false, adaptive_sync: .Some(false),
+        })
+
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+
+        // Mode/layout fields sync on rt.drm_outputs even while DPMS is off, with u32 clamping.
+        assert rt.drm_outputs[0].width == 1280u32
+        assert rt.drm_outputs[0].height == 720u32
+        assert rt.drm_outputs[0].refresh_mhz == 75000i32
+        assert rt.drm_outputs[0].x == 0u32
+        assert rt.drm_outputs[0].y == 10u32
+        assert rt.drm_outputs[0].dirty
+        // VRR hardware queue is guarded by dpms_on while logical VRR policy updates.
+        assert drm_ext_pending_vrr_for(state, "DP-2") == .None
+        assert !rt.drm_outputs[0].vrr_active
+        assert rt.space.outputs[1].vrr_enabled == false
+        assert rt.space.outputs[1].transform == 3u32
+
+        let si = state.outputs.find_index("DP-2") ?? 0u64
+        assert state.outputs.list[si].vrr == .Off
+        assert state.outputs.list[si].transform == "270"
+        assert state.outputs.list[si].x == -640i32
+
+        // Toggling enabled state still queues DRM power and notifies output power listeners.
+        rt.handlers.output_mgmt.pending_output_configs.push(vein.handlers.PendingOutputConfig {
+            output_id: 2u64, enabled: false, x: -640i32, y: 10i32,
+            width: 1280i32, height: 720i32, refresh_mhz: 75000i32,
+            scale: 2.0, transform: 3i32, custom_mode: false, adaptive_sync: .None,
+        })
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+        assert state.pending_drm_power.len() == 1u64
+        assert state.pending_drm_power[0].0 == "DP-2"
+        assert !state.pending_drm_power[0].1
+        assert !state.outputs.list[si].enabled
+        assert !state.outputs.list[si].power
+
+        destroy_drm_ext_test_runtime(move rt)
+    }
+}

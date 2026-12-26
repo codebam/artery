@@ -76,22 +76,34 @@ function splitTop(text, sep) {
   return out.map((s) => s.trim()).filter((s) => s !== '');
 }
 
-function matchBrace(text, open) {
+/* Find the delimiter that closes `open`, ignoring delimiters inside quoted
+ * strings and escaped characters. Without this a declaration such as
+ * `content: "}"` ends the rule early and `var(--x, ")")` closes at the wrong
+ * parenthesis. */
+function matchDelimited(text, open, opening, closing) {
   let depth = 0;
+  let quote = null;
   for (let i = open; i < text.length; i++) {
-    if (text[i] === '{') depth++;
-    else if (text[i] === '}' && --depth === 0) return i;
+    const c = text[i];
+    if (quote !== null) {
+      if (c === '\\') { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '\\') { i++; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === opening) depth++;
+    else if (c === closing && --depth === 0) return i;
   }
   return text.length;
 }
 
+function matchBrace(text, open) {
+  return matchDelimited(text, open, '{', '}');
+}
+
 function matchParen(text, open) {
-  let depth = 0;
-  for (let i = open; i < text.length; i++) {
-    if (text[i] === '(') depth++;
-    else if (text[i] === ')' && --depth === 0) return i;
-  }
-  return text.length;
+  return matchDelimited(text, open, '(', ')');
 }
 
 /* camelCase is how a stub — and the DOM — spells an inline property that was
@@ -503,32 +515,48 @@ class Sheet {
    * <html> — the harness builds each output under a detached container — so
    * without this the `:root` block, where every colour and the gap live, would
    * be unreachable from any window. */
-  custom(el, name, options = {}) {
+  custom(el, name, options = {}, seen = new Set()) {
     for (let node = el; node; node = node.parentElement) {
       const held = this.declarations(node, { ...options, pseudo: null })
         .get(name);
-      if (held !== undefined) return this.resolve(held, node, options);
+      if (held !== undefined) return this.resolve(held, node, options, seen);
     }
     if (this.root && el !== this.root) {
       const held = this.declarations(this.root, { ...options, pseudo: null })
         .get(name);
-      if (held !== undefined) return this.resolve(held, this.root, options);
+      if (held !== undefined) return this.resolve(held, this.root, options, seen);
     }
     return '';
   }
 
-  resolve(value, el, options, depth = 0) {
-    if (depth > 16 || !value.includes('var(')) return value;
+  resolve(value, el, options, seen = new Set()) {
+    if (!value.includes('var(')) return value;
     const at = value.indexOf('var(');
     const end = matchParen(value, at + 3);
-    const [name, ...rest] = splitTop(value.slice(at + 4, end), ',');
-    const found = this.custom(el, name, options);
-    const replacement = found !== ''
-      ? found
-      : this.resolve(rest.join(',').trim(), el, options, depth + 1);
+    /* An unclosed var( is not something to keep peeling: leave the declaration
+     * as written rather than loop on a missing closing parenthesis. */
+    if (end >= value.length) return value;
+    const [rawName, ...rest] = splitTop(value.slice(at + 4, end), ',');
+    const name = (rawName ?? '').trim();
+    const fallback = rest.join(',').trim();
+    let replacement;
+    if (seen.has(name)) {
+      /* Cyclic custom property: fall back deterministically instead of
+       * recursing until a depth counter trips. */
+      replacement = fallback === ''
+        ? ''
+        : this.resolve(fallback, el, options, seen);
+    } else {
+      const nested = new Set(seen);
+      nested.add(name);
+      const found = this.custom(el, name, options, nested);
+      replacement = found !== ''
+        ? found
+        : this.resolve(fallback, el, options, nested);
+    }
     return this.resolve(
       value.slice(0, at) + replacement + value.slice(end + 1),
-      el, options, depth + 1);
+      el, options, seen);
   }
 }
 

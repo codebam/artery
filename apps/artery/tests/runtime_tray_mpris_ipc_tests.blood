@@ -1,0 +1,211 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Unit tests for runtime_dbus tray and MPRIS IPC handlers.
+namespace artery.tests
+
+priv fn tray_new_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-tray-ipc-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1280u32,
+        fb_height: 720u32,
+    }
+}
+
+priv fn tray_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn tray_put_item(mut rt: artery.runtime.ArteryRuntime, key: str, menu_path: str) {
+    let item = artery.services.TrayItem {
+        id: key.clone(),
+        bus_name: "org.kde.StatusNotifierItem-1-1",
+        object_path: "/StatusNotifierItem",
+        owner: ":1.50",
+        title: "Test Item",
+        tooltip: "",
+        status: "Active",
+        icon_name: "",
+        icon_theme_path: "",
+        icon_url: "",
+        menu_path: menu_path.clone(),
+        item_is_menu: false,
+        unresponsive: false,
+    }
+    rt.tray.items.insert(key.clone(), item)
+}
+
+test "tray ipc: activate and scroll parse requests safely without a session bus" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = tray_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let key = "org.test.Item/StatusNotifierItem"
+        tray_put_item(mut rt, key, "/Menu")
+        tray_put_item(mut rt, "org.test.Raw/StatusNotifierItem", "")
+
+        let activate = "{\"type\":\"tray.activate\",\"id\":\"$key\",\"button\":\"primary\",\"x\":12,\"y\":34}"
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, activate)
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.activate\",\"id\":\"$key\",\"button\":\"secondary\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.activate\",\"id\":\"$key\",\"button\":\"menu\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.activate\",\"id\":\"$key\",\"button\":\"other\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.activate\",\"id\":\"missing\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.activate\",\"id\":\"org.test.Raw/StatusNotifierItem\",\"button\":\"menu\"}")
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.scroll\",\"id\":\"$key\",\"delta\":9999,\"orientation\":\"vertical\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.scroll\",\"id\":\"$key\",\"delta\":-9999,\"orientation\":\"horizontal\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.scroll\",\"id\":\"missing\"}")
+
+        // Scroll deltas are bounded to the service notch clamp before dispatch.
+        assert artery.services.clamp_tray_scroll(9999i32) == 120i32
+        assert artery.services.clamp_tray_scroll(-9999i32) == -120i32
+        assert artery.services.clamp_tray_scroll(42i32) == 42i32
+
+        assert rt.tray.items.contains_str(key)
+        assert rt.tray.items.contains_str("org.test.Raw/StatusNotifierItem")
+        assert rt.dbus_state.open_submenus.is_empty()
+        assert take_client_lines(mut state, client).is_empty()
+
+        tray_drop_rt(move rt)
+    }
+}
+
+test "tray ipc: menu.click is silent without bus and menu.closed clears state and broadcasts" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = tray_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let key = "org.test.Menu/StatusNotifierItem"
+        tray_put_item(mut rt, key, "/Menu")
+        rt.dbus_state.open_submenus.insert(key.clone(), [3i32, 4i32])
+
+        // Without a session bus menu.click dispatches no D-Bus event and leaves the stack intact.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.menu.click\",\"id\":\"$key\",\"item\":7}")
+        let click_stack = rt.dbus_state.open_submenus.get_cloned(key) ?? []
+        assert click_stack.len() == 2u64 && click_stack[0] == 3i32 && click_stack[1] == 4i32
+        assert take_client_lines(mut state, client).is_empty()
+
+        // menu.closed always clears any tracked submenu stack and notifies IPC clients.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.menu.closed\",\"id\":\"$key\"}")
+        let closed = take_client_lines(mut state, client)
+        assert closed.len() == 1u64
+        assert closed[0].contains("\"type\":\"tray.menu.closed\"")
+        assert closed[0].contains("\"id\":\"$key\"")
+        assert !rt.dbus_state.open_submenus.contains(key)
+
+        // Closing an unknown tray item still clears any stale stack entry and broadcasts.
+        rt.dbus_state.open_submenus.insert("ghost", [1i32])
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.menu.closed\",\"id\":\"ghost\"}")
+        let ghost_closed = take_client_lines(mut state, client)
+        assert ghost_closed.len() == 1u64
+        assert ghost_closed[0].contains("\"id\":\"ghost\"")
+        assert !rt.dbus_state.open_submenus.contains("ghost")
+
+        // menu.click for a missing item is a silent no-op.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"tray.menu.click\",\"id\":\"missing\",\"item\":2}")
+        assert take_client_lines(mut state, client).is_empty()
+
+        tray_drop_rt(move rt)
+    }
+}
+
+test "tray ipc: menu.key submenu stack pushes, pops, hovers, clicks, and escape closes all" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let id = "org.test.Keys/StatusNotifierItem"
+
+    let (ev1, closed1) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "right", 5i32)
+    assert !closed1 && ev1.len() == 1u64 && ev1[0].0 == 5i32 && ev1[0].1 == "opened"
+    let s1 = d.open_submenus.get_cloned(id) ?? []
+    assert s1.len() == 1u64 && s1[0] == 5i32
+
+    let (ev2, closed2) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "right", 6i32)
+    assert !closed2 && ev2.len() == 1u64 && ev2[0].0 == 6i32 && ev2[0].1 == "opened"
+    let s2 = d.open_submenus.get_cloned(id) ?? []
+    assert s2.len() == 2u64 && s2[0] == 5i32 && s2[1] == 6i32
+
+    // Navigation and activation keys emit events without altering the submenu stack.
+    let (down_ev, down_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "down", 7i32)
+    assert !down_closed && down_ev.len() == 1u64 && down_ev[0].0 == 7i32 && down_ev[0].1 == "hovered"
+    let (up_ev, up_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "up", 7i32)
+    assert !up_closed && up_ev.len() == 1u64 && up_ev[0].1 == "hovered"
+    let (ret_ev, ret_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "return", 7i32)
+    assert !ret_closed && ret_ev.len() == 1u64 && ret_ev[0].0 == 7i32 && ret_ev[0].1 == "clicked"
+    let (enter_ev, enter_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "enter", 7i32)
+    assert !enter_closed && enter_ev[0].1 == "clicked"
+    let (space_ev, space_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "space", 7i32)
+    assert !space_closed && space_ev[0].1 == "clicked"
+    assert (d.open_submenus.get_cloned(id) ?? []).len() == 2u64
+
+    // left pops the most recently opened submenu.
+    let (left1, left1_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "left", 0i32)
+    assert !left1_closed && left1.len() == 1u64 && left1[0].0 == 6i32 && left1[0].1 == "closed"
+    let s3 = d.open_submenus.get_cloned(id) ?? []
+    assert s3.len() == 1u64 && s3[0] == 5i32
+
+    let (left2, left2_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "left", 0i32)
+    assert !left2_closed && left2.len() == 1u64 && left2[0].0 == 5i32 && left2[0].1 == "closed"
+    assert (d.open_submenus.get_cloned(id) ?? []).is_empty()
+
+    // Popping an already-empty stack emits nothing and stays valid.
+    let (left3, left3_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "left", 0i32)
+    assert !left3_closed && left3.is_empty()
+
+    // escape emits closed events deepest-first plus the root close and clears the stack.
+    artery.runtime_dbus.tray_menu_key_result(mut d, id, "right", 8i32)
+    artery.runtime_dbus.tray_menu_key_result(mut d, id, "right", 9i32)
+    assert (d.open_submenus.get_cloned(id) ?? []).len() == 2u64
+    let (esc_ev, esc_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "escape", 0i32)
+    assert esc_closed
+    assert esc_ev.len() == 3u64
+    assert esc_ev[0].0 == 9i32 && esc_ev[0].1 == "closed"
+    assert esc_ev[1].0 == 8i32 && esc_ev[1].1 == "closed"
+    assert esc_ev[2].0 == 0i32 && esc_ev[2].1 == "closed"
+    assert !d.open_submenus.contains(id)
+
+    // Unknown keys do nothing; escape on an unknown menu id still reports root close.
+    let (unknown_ev, unknown_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, id, "bogus", 4i32)
+    assert !unknown_closed && unknown_ev.is_empty()
+    let (ghost_ev, ghost_closed) = artery.runtime_dbus.tray_menu_key_result(mut d, "ghost", "escape", 0i32)
+    assert ghost_closed && ghost_ev.len() == 1u64 && ghost_ev[0].0 == 0i32 && ghost_ev[0].1 == "closed"
+    assert !d.open_submenus.contains("ghost")
+}
+
+test "mpris ipc: control honors mpris_enabled flag and drops invalid or missing actions" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = tray_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        rt.dbus_state.active_mpris_bus = "org.mpris.MediaPlayer2.spotify"
+
+        // Disabled MPRIS control returns before any D-Bus call.
+        rt.dbus_state.mpris_enabled = false
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"play-pause\"}")
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Invalid, empty, and missing actions are dropped without touching the active player.
+        rt.dbus_state.mpris_enabled = true
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"rewind\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\"}")
+        assert rt.dbus_state.active_mpris_bus == "org.mpris.MediaPlayer2.spotify"
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Valid aliases pass verb mapping and stop cleanly when no session bus is attached.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"play-pause\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"PlayPause\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"next\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"previous\"}")
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"mpris.control\",\"action\":\"stop\"}")
+        assert rt.dbus_state.active_mpris_bus == "org.mpris.MediaPlayer2.spotify"
+        assert take_client_lines(mut state, client).is_empty()
+
+        tray_drop_rt(move rt)
+    }
+}

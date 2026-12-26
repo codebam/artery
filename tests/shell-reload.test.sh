@@ -19,12 +19,12 @@
 # after the settle delay the event has to reach a subscriber on the control
 # socket within five seconds.
 #
-#   tests/shell-reload.test.sh target/debug/viewport
-set -u
+#   tests/shell-reload.test.sh build/artery
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
+viewport=${1:-build/artery}
 if [ ! -x "$viewport" ]; then
-	echo "missing $viewport — build first" >&2
+	echo "missing $viewport — build first (blood build artery.main -o build/artery)" >&2
 	exit 2
 fi
 viewport=$(realpath "$viewport")
@@ -60,14 +60,19 @@ if ! command -v python3 >/dev/null; then
 	skip_or_fail "no python3 to stand in for the shell"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 sub_pid=
+cleanup_done=
 
 # By PID, and only the processes this test started: pattern matching on
 # "viewport" has killed a live session more than once and this runs on the
 # same machine as one.
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	[ -n "$sub_pid" ] && kill "$sub_pid" 2>/dev/null
 	if [ -n "$viewport_pid" ] && kill -0 "$viewport_pid" 2>/dev/null; then
 		kill -TERM "$viewport_pid" 2>/dev/null
@@ -82,11 +87,14 @@ cleanup() {
 	if [ -f "$workdir/stub.pid" ]; then
 		local stub_pid
 		stub_pid=$(cat "$workdir/stub.pid" 2>/dev/null)
-		[ -n "$stub_pid" ] && kill "$stub_pid" 2>/dev/null
+		if [ -n "$stub_pid" ]; then
+			kill "$stub_pid" 2>/dev/null
+			wait "$stub_pid" 2>/dev/null
+		fi
 	fi
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -117,7 +125,7 @@ printf '<!doctype html>\n<meta charset="utf-8">\n<title>shell-reload before</tit
 	>"$shell_dir/index.html"
 
 config="$workdir/config.json"
-printf '{ "layout": "tiling", "tray": false, "idle": {} }\n' >"$config"
+printf '{ "layout": "scrolling", "tray": false, "idle": {} }\n' >"$config"
 
 # The stub shell.
 #
@@ -206,12 +214,31 @@ fi
 echo "ok: the stub shell is attached, so shell_clients is not empty"
 
 # Listening before the save, or the event is emitted into a socket nobody is
-# reading and the test races its own trigger.
+# reading and the test races its own trigger. The subscriber prints nothing
+# until the first event, so its own open control socket is the readiness
+# signal (bounded wait rather than a fixed sleep).
+await_subscriber() {
+	local pid=$1 state
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		[ -r "/proc/$pid/stat" ] || return 1
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
+}
 sub_out="$workdir/subscribe.jsonl"
 "$viewport" msg --socket "$socket" --timeout 0 -t subscribe shell.reload \
 	>"$sub_out" 2>"$workdir/subscribe.err" &
 sub_pid=$!
-sleep 0.5
+if ! await_subscriber "$sub_pid"; then
+	echo "FAIL: the shell.reload subscriber never attached" >&2
+	tail -20 "$workdir/subscribe.err" >&2
+	exit 2
+fi
 
 check "nothing is announced before the watched file changes" no \
 	"$([ -s "$sub_out" ] && echo yes || echo no)"

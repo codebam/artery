@@ -11,8 +11,8 @@
 # Expects, in the caller's scope:
 #   failed — 0 or 1; set to 1 by a failing suite, and the script's exit status.
 
-# `foot`, which the view.configured clamp in view-ipc.test.sh needs, is in
-# `workstationShell` while CI runs under `nix develop .#rust`. A test that
+# `foot`, which the view.configured clamp in view-ipc.test.sh needs, is a
+# workstation tool and may be absent from a CI image. A test that
 # skips for a missing dependency therefore reports a green build over a check
 # nothing automated performs, so CI makes a missing dependency a failure.
 #
@@ -24,12 +24,17 @@
 strict_tests() {
 	case "${VIEWPORT_STRICT_TESTS:-}" in
 	"") ;;
-	0|false) return 1 ;;
-	*) return 0 ;;
+	*) case "${VIEWPORT_STRICT_TESTS,,}" in
+		0|false|no|off) return 1 ;;
+		*) return 0 ;;
+		esac ;;
 	esac
 	case "${CI:-}" in
-	""|0|false) return 1 ;;
-	*) return 0 ;;
+	"") return 1 ;;
+	*) case "${CI,,}" in
+		0|false|no|off) return 1 ;;
+		*) return 0 ;;
+		esac ;;
 	esac
 }
 
@@ -63,10 +68,17 @@ run() {
 	# dependency pass as a skip, which is the hole strict mode closes.
 	if [ "$status" -eq 0 ]; then
 		echo "=== $name: pass"
+	elif [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+		echo "=== $name: FAIL (timed out after ${VIEWPORT_TEST_TIMEOUT:-120s}, exit status $status)" >&2
+		failed=1
 	elif [ "$status" -eq 77 ]; then
-		local exempt=0
-		if [ "$name" = "window-rule-blur" ] && [ -n "${VIEWPORT_RULE_TEST_SKIP_SHELL:-}" ]; then
-			exempt=1
+		local exempt=0 skip_shell
+		skip_shell=${VIEWPORT_RULE_TEST_SKIP_SHELL:-}
+		if [ "$name" = "window-rule-blur" ] && [ -n "$skip_shell" ]; then
+			case "${skip_shell,,}" in
+			0|false|no|off) ;;
+			*) exempt=1 ;;
+			esac
 		fi
 		if strict_tests && [ "$exempt" -eq 0 ]; then
 			echo "=== $name: FAIL (skipped under VIEWPORT_STRICT_TESTS/CI — a dependency this run required was missing)" >&2
@@ -80,7 +92,7 @@ run() {
 	fi
 }
 
-# The verdict for a suite this script could not even start — a cargo example
+# The verdict for a suite this script could not even start — a helper binary
 # that is not built and cannot be built here. Same strictness as an exit-77
 # suite, and for the same reason: a build that never ran is not a pass.
 strict_skip() {

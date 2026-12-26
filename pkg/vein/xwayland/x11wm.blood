@@ -10,6 +10,19 @@ pub enum FocusTarget {
 pub const INCR_CHUNK_BYTES: u64 = 65536u64
 pub const SEL_MAX_BYTES: u64 = 4_194_304u64
 pub const MAX_X11_CONFIGURE_DIMENSION: i32 = 32768i32
+pub const MAX_INCR_EXTRA_TRANSFERS: u64 = 31u64
+pub const MAX_PENDING_PROPS_CHANGES: u64 = 1024u64
+
+// XCB configure window mask bits not already defined in ffi.blood
+pub const XCB_CFG_SIBLING: u32 = 16u32
+pub const XCB_CFG_STACK_MODE: u32 = 32u32
+
+// ICCCM / XCB stack modes
+pub const X11_STACK_ABOVE: u32 = 0u32
+pub const X11_STACK_BELOW: u32 = 1u32
+pub const X11_STACK_TOP_IF: u32 = 2u32
+pub const X11_STACK_BOTTOM_IF: u32 = 3u32
+pub const X11_STACK_OPPOSITE: u32 = 4u32
 
 @derive(Copy, Eq, Show)
 pub struct NetWmStateFlags {
@@ -144,23 +157,27 @@ pub struct XSettingsInt {
 
 // HiDPI coordinate conversion helpers
 pub fn scale_x11_to_logical(v: i32, client_scale: i32) -> i32 {
-    let sc = if client_scale > 0i32 { client_scale } else { 1i32 }
-    if v >= 0i32 {
-        (v + sc / 2i32) / sc
+    let sc = if client_scale > 0i32 { client_scale.to_i64() } else { 1i64 }
+    let vw = v.to_i64()
+    let half = sc / 2i64
+    let r = if vw >= 0i64 {
+        (vw + half) / sc
     } else {
-        (v - sc / 2i32) / sc
+        (vw - half) / sc
     }
+    std.num.clamp(r, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
 }
 
 pub fn scale_logical_to_x11(v: i32, client_scale: i32) -> i32 {
-    let sc = if client_scale > 0i32 { client_scale } else { 1i32 }
-    v * sc
+    let sc = if client_scale > 0i32 { client_scale.to_i64() } else { 1i64 }
+    let r = v.to_i64() * sc
+    std.num.clamp(r, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
 }
 
 pub fn scale_x11_size_to_logical(v: u32, client_scale: i32) -> u32 {
-    let sc = if client_scale > 0i32 { client_scale.to_u32() } else { 1u32 }
-    let r = (v + sc - 1u32) / sc
-    if r == 0u32 { 1u32 } else { r }
+    let sc = if client_scale > 0i32 { client_scale.to_u64() } else { 1u64 }
+    let r = (v.to_u64() + sc - 1u64) / sc
+    std.num.clamp(r, 1u64, std.u32.MAX.to_u64()).to_u32()
 }
 
 pub fn unscaled_dpi_constant() -> i32 {
@@ -229,6 +246,26 @@ pub fn encode_xsettings_hidpi(serial: u32, client_scale: i32) -> Vec<u8> {
     out
 }
 
+// Additional concurrent incoming INCR transfers beyond the primary incr_in_* slot,
+// keyed by property atom on wm_window.
+pub struct IncrInTransfer {
+    pub prop: u32
+    pub is_primary: bool
+    pub buf: Vec<u8>
+}
+
+// Additional concurrent outgoing INCR transfers beyond the primary incr_out_* slot,
+// keyed by (requestor window, property atom).
+pub struct IncrOutTransfer {
+    pub win: u32
+    pub prop: u32
+    pub typ: u32
+    pub bytes: Vec<u8>
+    pub offset: u64
+    pub sel: u32 = 0u32
+}
+
+@derive(std.Default)
 pub struct SelectionBridgeState {
     pub x11_owns_clipboard: bool
     pub x11_owns_primary: bool
@@ -256,37 +293,13 @@ pub struct SelectionBridgeState {
     pub incr_out_type: u32
     pub incr_out_bytes: Vec<u8>
     pub incr_out_offset: u64
+    pub incr_out_sel: u32 = 0u32
+    pub incr_in_extra: Vec<IncrInTransfer> = []
+    pub incr_out_extra: Vec<IncrOutTransfer> = []
 }
 
 pub fn SelectionBridgeState.new() -> SelectionBridgeState {
-    SelectionBridgeState {
-        x11_owns_clipboard: false,
-        x11_owns_primary: false,
-        wayland_clipboard_mimes: [],
-        wayland_primary_mimes: [],
-        pending_wl_data_bytes: [],
-        pending_wl_primary_bytes: [],
-        x11_clipboard_owner: 0u32,
-        x11_primary_owner: 0u32,
-        x11_clipboard_bytes: [],
-        x11_primary_bytes: [],
-        x11_clipboard_mimes: [],
-        x11_primary_mimes: [],
-        x11_clipboard_changed: false,
-        x11_primary_changed: false,
-        x11_clipboard_cleared: false,
-        x11_primary_cleared: false,
-        incr_in_active: false,
-        incr_in_is_primary: false,
-        incr_in_prop: 0u32,
-        incr_in_buf: [],
-        incr_out_active: false,
-        incr_out_win: 0u32,
-        incr_out_prop: 0u32,
-        incr_out_type: 0u32,
-        incr_out_bytes: [],
-        incr_out_offset: 0u64,
-    }
+    std.Default.default()
 }
 
 pub struct X11Wm {
@@ -374,6 +387,83 @@ pub fn X11Wm.set_locked(mut wm: X11Wm, locked: bool) {
     wm.locked = locked
 }
 
+// Pure focus-stealing prevention predicates shared by client-message handlers and tests.
+pub fn x11_window_can_receive_focus(w: X11WindowState, locked: bool) -> bool {
+    !locked && w.mapped && !w.override_redirect
+}
+
+// _NET_ACTIVE_WINDOW source indication: 2 = pager/user tool, 1 = application, 0 = legacy/unspecified.
+// Only user-initiated (pager) requests may move focus immediately; application requests are queued
+// in pending_activations for compositor policy instead of stealing focus directly.
+pub fn x11_active_window_allows_immediate_focus(source: u32, w: X11WindowState, locked: bool) -> bool {
+    x11_window_can_receive_focus(w, locked) && source == 2u32
+}
+
+// WM_CHANGE_STATE NormalState restores focus via the compositor's restore_focus_pending policy,
+// never via an immediate client-driven set_focus call.
+pub fn x11_change_state_restores_focus(w: X11WindowState, locked: bool) -> bool {
+    x11_window_can_receive_focus(w, locked)
+}
+
+pub fn clamp_x11_configure_coord(v: i32) -> i32 {
+    std.num.clamp(v, -MAX_X11_CONFIGURE_DIMENSION, MAX_X11_CONFIGURE_DIMENSION)
+}
+
+pub fn incr_chunk_fits_limit(current: u64, chunk: u64) -> bool {
+    current <= SEL_MAX_BYTES && chunk <= SEL_MAX_BYTES - current
+}
+
+pub fn X11Wm.queue_props_change(mut wm: X11Wm, x11_win: u32) {
+    if wm.pending_props_changes.contains(x11_win) {
+        return
+    }
+    if wm.pending_props_changes.len() >= MAX_PENDING_PROPS_CHANGES {
+        return
+    }
+    wm.pending_props_changes.push(x11_win)
+}
+
+// wm.windows is ordered bottom-to-top (top of stacking order is the last element).
+pub fn X11Wm.apply_stack_mode(mut wm: X11Wm, target_win: u32, sibling_win: u32, stack_mode: u32) {
+    if target_win == sibling_win || stack_mode > X11_STACK_OPPOSITE {
+        return
+    }
+    let .Some(target_idx) = wm.find_window(target_win) else { return }
+    let sib_orig_opt: Option<u64> = if sibling_win == 0u32 { .None } else { wm.find_window(sibling_win) }
+    let target_was_above_sib = match sib_orig_opt {
+        .Some(s) => target_idx > s,
+        .None => false,
+    }
+    let moved = try { wm.windows.remove(target_idx)? } catch { std.NotFound { .. } => return }
+    let sib_now_opt: Option<u64> = if sibling_win == 0u32 { .None } else { wm.find_window(sibling_win) }
+    let len_now = wm.windows.len()
+    let restore_pos = std.num.min(target_idx, len_now)
+    let at: u64 = match stack_mode {
+        X11_STACK_ABOVE => match sib_now_opt {
+            .Some(s) => s + 1u64,
+            .None => len_now,
+        },
+        X11_STACK_BELOW => match sib_now_opt {
+            .Some(s) => s,
+            .None => 0u64,
+        },
+        X11_STACK_TOP_IF => match sib_now_opt {
+            .Some(s) => if !target_was_above_sib { s + 1u64 } else { restore_pos },
+            .None => restore_pos,
+        },
+        X11_STACK_BOTTOM_IF => match sib_now_opt {
+            .Some(s) => if target_was_above_sib { s } else { restore_pos },
+            .None => restore_pos,
+        },
+        _ => match sib_now_opt {
+            .Some(s) => if target_was_above_sib { s } else { s + 1u64 },
+            .None => restore_pos,
+        },
+    }
+    let clamped_at = std.num.min(at, wm.windows.len())
+    let _ = try { std.Vec.insert(mut wm.windows, clamped_at, move moved)?; true } catch { std.NotFound { .. } => false }
+}
+
 pub fn X11Wm.set_window_placed(mut wm: X11Wm, x11_win: u32, placed: bool) {
     for i in 0..wm.windows.len() {
         if wm.windows[i].x11_win == x11_win {
@@ -426,27 +516,39 @@ pub fn X11Wm.on_disconnect(mut wm: X11Wm) {
     wm.pending_activations = []
     wm.pending_parent_changes = []
     wm.pending_props_changes = []
+    wm.selection.wayland_clipboard_mimes = []
+    wm.selection.pending_wl_data_bytes = []
+    wm.selection.wayland_primary_mimes = []
+    wm.selection.pending_wl_primary_bytes = []
     if wm.selection.x11_owns_clipboard {
         wm.selection.x11_owns_clipboard = false
-        wm.selection.x11_clipboard_owner = 0u32
-        wm.selection.x11_clipboard_bytes = []
-        wm.selection.x11_clipboard_mimes = []
         wm.selection.x11_clipboard_changed = false
         wm.selection.x11_clipboard_cleared = true
     }
     if wm.selection.x11_owns_primary {
         wm.selection.x11_owns_primary = false
-        wm.selection.x11_primary_owner = 0u32
-        wm.selection.x11_primary_bytes = []
-        wm.selection.x11_primary_mimes = []
         wm.selection.x11_primary_changed = false
         wm.selection.x11_primary_cleared = true
     }
+    wm.selection.x11_clipboard_owner = 0u32
+    wm.selection.x11_clipboard_bytes = []
+    wm.selection.x11_clipboard_mimes = []
+    wm.selection.x11_primary_owner = 0u32
+    wm.selection.x11_primary_bytes = []
+    wm.selection.x11_primary_mimes = []
     wm.selection.incr_in_active = false
+    wm.selection.incr_in_is_primary = false
+    wm.selection.incr_in_prop = 0u32
     wm.selection.incr_in_buf = []
+    wm.selection.incr_in_extra = []
     wm.selection.incr_out_active = false
+    wm.selection.incr_out_win = 0u32
+    wm.selection.incr_out_prop = 0u32
+    wm.selection.incr_out_type = 0u32
     wm.selection.incr_out_bytes = []
     wm.selection.incr_out_offset = 0u64
+    wm.selection.incr_out_sel = 0u32
+    wm.selection.incr_out_extra = []
 }
 
 pub fn X11Wm.connect(wm_fd: i32, client_scale: i32) -> Option<X11Wm> needs { VeinXwaylandSys } {
@@ -687,6 +789,53 @@ pub fn X11Wm.close_window(mut wm: X11Wm, win: u32) needs { VeinXwaylandSys } {
     let _ = VeinXwaylandSys.wm_flush(wm.handle)
 }
 
+// Shared UNMAP_NOTIFY / DESTROY_NOTIFY cleanup: releases X keyboard grab on the server,
+// clears focus, aborts outgoing INCR transfers for the window, drops dangling selection
+// ownership, prunes pending queues, and clears transient_for links pointing at the window.
+priv fn X11Wm.cleanup_window_lifecycle(mut wm: X11Wm, x11_win: u32) needs { VeinXwaylandSys } {
+    if wm.keyboard_grabbed_win == x11_win {
+        wm.ungrab_keyboard(0u32)
+    }
+    let had_focus = match wm.focus {
+        .X11 { window } => window == x11_win,
+        _ => false,
+    }
+    if had_focus {
+        wm.set_focus(FocusTarget.None, 0u32)
+    }
+    wm.remove_incr_out_for_window(x11_win)
+    wm.pending_activations.retain { w => w != x11_win }
+    wm.pending_props_changes.retain { w => w != x11_win }
+    wm.pending_parent_changes.retain { pair => pair.0 != x11_win && pair.1 != x11_win }
+    if wm.selection.x11_clipboard_owner == x11_win {
+        wm.selection.x11_clipboard_owner = 0u32
+        wm.selection.x11_owns_clipboard = false
+        wm.selection.x11_clipboard_bytes = []
+        wm.selection.x11_clipboard_mimes = []
+        wm.selection.x11_clipboard_changed = false
+        wm.selection.x11_clipboard_cleared = true
+    }
+    if wm.selection.x11_primary_owner == x11_win {
+        wm.selection.x11_primary_owner = 0u32
+        wm.selection.x11_owns_primary = false
+        wm.selection.x11_primary_bytes = []
+        wm.selection.x11_primary_mimes = []
+        wm.selection.x11_primary_changed = false
+        wm.selection.x11_primary_cleared = true
+    }
+    let i: u64 = 0u64
+    while i < wm.windows.len() {
+        if wm.windows[i].transient_for == x11_win {
+            let child_win = wm.windows[i].x11_win
+            wm.windows[i].transient_for = 0u32
+            let fl = compute_x11_floating(wm.windows[i])
+            wm.windows[i].floating = fl
+            wm.pending_parent_changes.push((child_win, 0u32))
+        }
+        i = i + 1u64
+    }
+}
+
 pub fn X11Wm.notify_wayland_clipboard(mut wm: X11Wm, mimes: Vec<str>, bytes: Vec<u8>, time: u32) needs { VeinXwaylandSys } {
     wm.selection.wayland_clipboard_mimes = mimes.clone()
     wm.selection.pending_wl_data_bytes = bytes.clone()
@@ -731,7 +880,163 @@ priv fn X11Wm.finish_x11_selection_read(mut wm: X11Wm, is_primary: bool, move da
     }
 }
 
+priv fn X11Wm.promote_or_clear_incr_in(mut wm: X11Wm) {
+    wm.selection.incr_in_buf = []
+    wm.selection.incr_in_active = false
+    wm.selection.incr_in_prop = 0u32
+    wm.selection.incr_in_is_primary = false
+    if !wm.selection.incr_in_extra.is_empty() {
+        let nxt = wm.selection.incr_in_extra[0].clone()
+        wm.selection.incr_in_extra.retain { t => t.prop != nxt.prop }
+        wm.selection.incr_in_active = true
+        wm.selection.incr_in_is_primary = nxt.is_primary
+        wm.selection.incr_in_prop = nxt.prop
+        wm.selection.incr_in_buf = move nxt.buf
+    }
+}
+
+// Removes an incoming INCR transfer slot on completion or abort, promoting the
+// next concurrent extra transfer into the primary slot when one is waiting.
+priv fn X11Wm.clear_incr_in_transfer(mut wm: X11Wm, prop_atom: u32, is_primary_slot: bool) {
+    if is_primary_slot {
+        wm.promote_or_clear_incr_in()
+    } else {
+        wm.selection.incr_in_extra.retain { t => t.prop != prop_atom }
+    }
+}
+
+priv fn X11Wm.promote_or_clear_incr_out(mut wm: X11Wm) {
+    wm.selection.incr_out_active = false
+    wm.selection.incr_out_win = 0u32
+    wm.selection.incr_out_prop = 0u32
+    wm.selection.incr_out_type = 0u32
+    wm.selection.incr_out_bytes = []
+    wm.selection.incr_out_offset = 0u64
+    wm.selection.incr_out_sel = 0u32
+    if !wm.selection.incr_out_extra.is_empty() {
+        let nxt = wm.selection.incr_out_extra[0].clone()
+        wm.selection.incr_out_extra.retain { t => t.win != nxt.win || t.prop != nxt.prop }
+        wm.selection.incr_out_active = true
+        wm.selection.incr_out_win = nxt.win
+        wm.selection.incr_out_prop = nxt.prop
+        wm.selection.incr_out_type = nxt.typ
+        wm.selection.incr_out_bytes = move nxt.bytes
+        wm.selection.incr_out_offset = nxt.offset
+        wm.selection.incr_out_sel = nxt.sel
+    }
+}
+
+pub fn X11Wm.start_incr_in(mut wm: X11Wm, is_primary: bool, prop_atom: u32) {
+    if !wm.selection.incr_in_active {
+        wm.selection.incr_in_active = true
+        wm.selection.incr_in_is_primary = is_primary
+        wm.selection.incr_in_prop = prop_atom
+        wm.selection.incr_in_buf = []
+        return
+    }
+    if wm.selection.incr_in_prop == prop_atom {
+        wm.selection.incr_in_is_primary = is_primary
+        wm.selection.incr_in_buf = []
+        return
+    }
+    for i in 0..wm.selection.incr_in_extra.len() {
+        if wm.selection.incr_in_extra[i].prop == prop_atom {
+            wm.selection.incr_in_extra[i].is_primary = is_primary
+            wm.selection.incr_in_extra[i].buf = []
+            return
+        }
+    }
+    if wm.selection.incr_in_extra.len() < MAX_INCR_EXTRA_TRANSFERS {
+        wm.selection.incr_in_extra.push(IncrInTransfer { prop: prop_atom, is_primary: is_primary, buf: [] })
+    }
+}
+
+pub fn X11Wm.start_incr_out(mut wm: X11Wm, req_win: u32, prop: u32, typ: u32, data: [u8]) -> bool {
+    wm.start_incr_out_for(0u32, req_win, prop, typ, data)
+}
+
+pub fn X11Wm.start_incr_out_for(mut wm: X11Wm, sel_atom: u32, req_win: u32, prop: u32, typ: u32, data: [u8]) -> bool {
+    if wm.selection.incr_out_active && wm.selection.incr_out_win == req_win && wm.selection.incr_out_prop == prop {
+        wm.selection.incr_out_type = typ
+        wm.selection.incr_out_bytes = data.to_vec()
+        wm.selection.incr_out_offset = 0u64
+        wm.selection.incr_out_sel = sel_atom
+        return true
+    }
+    for i in 0..wm.selection.incr_out_extra.len() {
+        if wm.selection.incr_out_extra[i].win == req_win && wm.selection.incr_out_extra[i].prop == prop {
+            wm.selection.incr_out_extra[i].typ = typ
+            wm.selection.incr_out_extra[i].bytes = data.to_vec()
+            wm.selection.incr_out_extra[i].offset = 0u64
+            wm.selection.incr_out_extra[i].sel = sel_atom
+            return true
+        }
+    }
+    if !wm.selection.incr_out_active {
+        wm.selection.incr_out_active = true
+        wm.selection.incr_out_win = req_win
+        wm.selection.incr_out_prop = prop
+        wm.selection.incr_out_type = typ
+        wm.selection.incr_out_bytes = data.to_vec()
+        wm.selection.incr_out_offset = 0u64
+        wm.selection.incr_out_sel = sel_atom
+        return true
+    }
+    if wm.selection.incr_out_extra.len() < MAX_INCR_EXTRA_TRANSFERS {
+        wm.selection.incr_out_extra.push(IncrOutTransfer {
+            win: req_win,
+            prop: prop,
+            typ: typ,
+            bytes: data.to_vec(),
+            offset: 0u64,
+            sel: sel_atom,
+        })
+        return true
+    }
+    false
+}
+
+// Drops all outgoing INCR transfers (primary slot and extra slots) targeting `win`.
+priv fn X11Wm.remove_incr_out_for_window(mut wm: X11Wm, win: u32) {
+    wm.selection.incr_out_extra.retain { t => t.win != win }
+    if wm.selection.incr_out_active && wm.selection.incr_out_win == win {
+        wm.promote_or_clear_incr_out()
+    }
+}
+
+// ICCCM INCR abort: publish a zero-length property so the requestor stops
+// waiting for further chunks of an aborted transfer.
+priv fn X11Wm.abort_incr_out_slot(mut wm: X11Wm, win: u32, prop: u32, typ: u32) needs { VeinXwaylandSys } {
+    if win != 0u32 && prop != 0u32 {
+        let empty: [u8; 0] = []
+        let _ = VeinXwaylandSys.wm_change_property_bytes(wm.handle, win, prop, typ, empty, std.ffi.CSize.from_u64(0u64))
+    }
+}
+
+// Aborts and drops outgoing INCR transfers serving the selection that was just
+// cleared from us (primary slot + concurrent extra slots). Slots with an unknown
+// selection (sel_atom == 0) are aborted as well.
+priv fn X11Wm.abort_incr_out_for_selection(mut wm: X11Wm, sel_atom: u32) needs { VeinXwaylandSys } {
+    let existing = wm.selection.incr_out_extra.clone()
+    let keep: Vec<IncrOutTransfer> = []
+    for t in move existing {
+        if t.sel == sel_atom || t.sel == 0u32 {
+            wm.abort_incr_out_slot(t.win, t.prop, t.typ)
+        } else {
+            keep.push(move t)
+        }
+    }
+    wm.selection.incr_out_extra = move keep
+    if wm.selection.incr_out_active && (wm.selection.incr_out_sel == sel_atom || wm.selection.incr_out_sel == 0u32) {
+        wm.abort_incr_out_slot(wm.selection.incr_out_win, wm.selection.incr_out_prop, wm.selection.incr_out_type)
+        wm.promote_or_clear_incr_out()
+    }
+}
+
 priv fn X11Wm.read_selection_property(mut wm: X11Wm, sel_atom: u32, prop_atom: u32) needs { VeinXwaylandSys } {
+    if wm.locked {
+        return
+    }
     let prim_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
     let is_primary = sel_atom == prim_atom
     let incr_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_INCR)
@@ -739,6 +1044,8 @@ priv fn X11Wm.read_selection_property(mut wm: X11Wm, sel_atom: u32, prop_atom: u
     let ptype: u32 = 0u32
     let pfmt: u32 = 0u32
     let pafter: u32 = 0u32
+    // delete_prop=1 only deletes the property when bytes_after==0, so a large
+    // property survives this probe and can be re-read in full below.
     let n = VeinXwaylandSys.wm_get_property_bytes(
         wm.handle,
         wm.wm_window,
@@ -754,24 +1061,65 @@ priv fn X11Wm.read_selection_property(mut wm: X11Wm, sel_atom: u32, prop_atom: u
         return
     }
     if ptype == incr_atom {
-        wm.selection.incr_in_active = true
-        wm.selection.incr_in_is_primary = is_primary
-        wm.selection.incr_in_prop = prop_atom
-        wm.selection.incr_in_buf = []
+        wm.start_incr_in(is_primary, prop_atom)
         return
     }
-    if n == 0i32 {
+    let first_len = n.to_u64()
+    let total = first_len + pafter.to_u64()
+    if total > SEL_MAX_BYTES {
+        // Oversized property: remove it (the probe did not delete it because
+        // bytes_after > 0) and abort instead of returning truncated bytes.
+        if pafter > 0u32 {
+            let _ = VeinXwaylandSys.wm_delete_property(wm.handle, wm.wm_window, prop_atom)
+        }
         return
     }
-    let un = n.to_u64()
-    let data: Vec<u8> = []
-    for i in 0..un {
-        data.push(buf[i])
+    if pafter == 0u32 {
+        // Whole property fit in the first read and was deleted by the X server.
+        if first_len == 0u64 {
+            return
+        }
+        let data: Vec<u8> = []
+        for i in 0..first_len {
+            data.push(buf[i])
+        }
+        wm.finish_x11_selection_read(is_primary, move data)
+        return
     }
-    wm.finish_x11_selection_read(is_primary, move data)
+    // bytes_after > 0: re-read the full property with an exact-sized buffer
+    // (the C shim has no offset parameter). With out_cap == total, bytes_after
+    // becomes zero and delete_prop=1 deletes the property.
+    let full: Vec<u8> = std.Vec.filled(total, 0u8)
+    let ftype: u32 = 0u32
+    let ffmt: u32 = 0u32
+    let fafter: u32 = 0u32
+    let fn_len = VeinXwaylandSys.wm_get_property_bytes(
+        wm.handle,
+        wm.wm_window,
+        prop_atom,
+        1i32,
+        mut ftype,
+        mut ffmt,
+        mut fafter,
+        mut full.slice_mut(0u64, total),
+        std.ffi.CSize.from_u64(total),
+    )
+    if fn_len <= 0i32 || fafter != 0u32 || fn_len.to_u64() != total {
+        return
+    }
+    wm.finish_x11_selection_read(is_primary, move full)
 }
 
 priv fn X11Wm.handle_selection_request(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSys } {
+    let req_win = ev.parent
+    if wm.locked {
+        // Refuse the request while the session is locked so clients cannot read
+        // clipboard contents (nor stall waiting for a SelectionNotify).
+        if req_win != 0u32 {
+            let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, ev.atom, ev.target, 0u32, ev.data1)
+        }
+        return
+    }
     let clip_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
     let prim_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
     let targets_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_TARGETS)
@@ -781,7 +1129,6 @@ priv fn X11Wm.handle_selection_request(mut wm: X11Wm, ev: RawX11Event) needs { V
     let str_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_STRING)
     let incr_atom = VeinXwaylandSys.wm_atom(wm.handle, ATOM_INCR)
 
-    let req_win = ev.parent
     let sel = ev.atom
     let target = ev.target
     let prop = if ev.data0 != 0u32 { ev.data0 } else { target }
@@ -814,15 +1161,14 @@ priv fn X11Wm.handle_selection_request(mut wm: X11Wm, ev: RawX11Event) needs { V
     }
 
     if data.len() > INCR_CHUNK_BYTES {
-        // ICCCM INCR outgoing transfer
+        // ICCCM INCR outgoing transfer; track concurrent requestors independently
+        // instead of clobbering an in-flight transfer's single global slot.
+        if !wm.start_incr_out_for(sel, req_win, prop, target, data) {
+            let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, 0u32, time)
+            return
+        }
         let _ = VeinXwaylandSys.wm_select_window_events(wm.handle, req_win, 1u32)
         let _ = VeinXwaylandSys.wm_change_property_u32(wm.handle, req_win, prop, incr_atom, data.len().to_u32())
-        wm.selection.incr_out_active = true
-        wm.selection.incr_out_win = req_win
-        wm.selection.incr_out_prop = prop
-        wm.selection.incr_out_type = target
-        wm.selection.incr_out_bytes = data.to_vec()
-        wm.selection.incr_out_offset = 0u64
         let _ = VeinXwaylandSys.wm_send_selection_notify(wm.handle, req_win, sel, target, prop, time)
         return
     }
@@ -960,18 +1306,22 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
             }
         }
     } else if ev.kind == X11_EV_CONFIGURE_REQUEST {
+        let mask = ev.value_mask
         let idx = wm.ensure_window(ev.window)
         if wm.windows[idx].placed || wm.windows[idx].is_fullscreen() {
-            let kx = scale_logical_to_x11(wm.windows[idx].x, wm.client_scale)
-            let ky = scale_logical_to_x11(wm.windows[idx].y, wm.client_scale)
-            let kw = scale_logical_to_x11(std.num.max(wm.windows[idx].width, 1i32), wm.client_scale)
-            let kh = scale_logical_to_x11(std.num.max(wm.windows[idx].height, 1i32), wm.client_scale)
+            if (mask & XCB_CFG_STACK_MODE) != 0u32 {
+                wm.apply_stack_mode(ev.window, ev.data0, ev.data1)
+            }
+            let pidx = wm.ensure_window(ev.window)
+            let kx = clamp_x11_configure_coord(scale_logical_to_x11(wm.windows[pidx].x, wm.client_scale))
+            let ky = clamp_x11_configure_coord(scale_logical_to_x11(wm.windows[pidx].y, wm.client_scale))
+            let kw = std.num.clamp(scale_logical_to_x11(std.num.max(wm.windows[pidx].width, 1i32), wm.client_scale), 1i32, MAX_X11_CONFIGURE_DIMENSION)
+            let kh = std.num.clamp(scale_logical_to_x11(std.num.max(wm.windows[pidx].height, 1i32), wm.client_scale), 1i32, MAX_X11_CONFIGURE_DIMENSION)
             let _ = VeinXwaylandSys.wm_configure_window(wm.handle, ev.window, kx, ky, kw.to_u32(), kh.to_u32(), 0x0fu32)
             return
         }
-        let mask = ev.value_mask
-        let nx = if (mask & XCB_CFG_X) != 0u32 { ev.x } else { scale_logical_to_x11(wm.windows[idx].x, wm.client_scale) }
-        let ny = if (mask & XCB_CFG_Y) != 0u32 { ev.y } else { scale_logical_to_x11(wm.windows[idx].y, wm.client_scale) }
+        let nx = clamp_x11_configure_coord(if (mask & XCB_CFG_X) != 0u32 { ev.x } else { scale_logical_to_x11(wm.windows[idx].x, wm.client_scale) })
+        let ny = clamp_x11_configure_coord(if (mask & XCB_CFG_Y) != 0u32 { ev.y } else { scale_logical_to_x11(wm.windows[idx].y, wm.client_scale) })
         let raw_w = if (mask & XCB_CFG_WIDTH) != 0u32 { std.num.clamp(ev.width, 1i32, MAX_X11_CONFIGURE_DIMENSION) } else { scale_logical_to_x11(std.num.max(wm.windows[idx].width, 1i32), wm.client_scale) }
         let raw_h = if (mask & XCB_CFG_HEIGHT) != 0u32 { std.num.clamp(ev.height, 1i32, MAX_X11_CONFIGURE_DIMENSION) } else { scale_logical_to_x11(std.num.max(wm.windows[idx].height, 1i32), wm.client_scale) }
         let nw = std.num.clamp(raw_w, 1i32, MAX_X11_CONFIGURE_DIMENSION)
@@ -980,65 +1330,169 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         wm.windows[idx].y = scale_x11_to_logical(ny, wm.client_scale)
         wm.windows[idx].width = scale_x11_size_to_logical(nw.to_u32(), wm.client_scale).to_i32()
         wm.windows[idx].height = scale_x11_size_to_logical(nh.to_u32(), wm.client_scale).to_i32()
-        let _ = VeinXwaylandSys.wm_configure_window(wm.handle, ev.window, nx, ny, nw.to_u32(), nh.to_u32(), mask)
+        // Only forward the geometry mask bits understood by wm_configure_window;
+        // stack_mode/sibling are handled via apply_stack_mode below.
+        let geom_mask = mask & 0x0fu32
+        let _ = VeinXwaylandSys.wm_configure_window(wm.handle, ev.window, nx, ny, nw.to_u32(), nh.to_u32(), geom_mask)
+        if (mask & XCB_CFG_STACK_MODE) != 0u32 {
+            wm.apply_stack_mode(ev.window, ev.data0, ev.data1)
+        }
     } else if ev.kind == X11_EV_PROPERTY_NOTIFY {
         // Handle incoming INCR selection chunks on wm_window (XCB_PROPERTY_NEW_VALUE == 0)
-        if wm.selection.incr_in_active && ev.window == wm.wm_window && ev.atom == wm.selection.incr_in_prop && ev.data0 == 0u32 {
-            let cbuf: Vec<u8> = std.Vec.filled(INCR_CHUNK_BYTES, 0u8)
-            let ptype: u32 = 0u32
-            let pfmt: u32 = 0u32
-            let pafter: u32 = 0u32
-            let n = VeinXwaylandSys.wm_get_property_bytes(
-                wm.handle,
-                wm.wm_window,
-                ev.atom,
-                1i32,
-                mut ptype,
-                mut pfmt,
-                mut pafter,
-                mut cbuf.slice_mut(0u64, INCR_CHUNK_BYTES),
-                std.ffi.CSize.from_u64(INCR_CHUNK_BYTES),
-            )
-            if n <= 0i32 {
-                let done = wm.selection.incr_in_buf.clone()
-                let isp = wm.selection.incr_in_is_primary
-                wm.selection.incr_in_active = false
-                wm.selection.incr_in_buf = []
-                wm.finish_x11_selection_read(isp, move done)
-            } else {
-                let un = n.to_u64()
-                for i in 0..un {
-                    if wm.selection.incr_in_buf.len() < SEL_MAX_BYTES {
-                        wm.selection.incr_in_buf.push(cbuf[i])
-                    }
+        if ev.window == wm.wm_window && ev.data0 == 0u32 {
+            let is_prim_in = wm.selection.incr_in_active && ev.atom == wm.selection.incr_in_prop
+            let found_extra_in = false
+            let extra_in_idx: u64 = 0u64
+            for i in 0..wm.selection.incr_in_extra.len() {
+                if wm.selection.incr_in_extra[i].prop == ev.atom {
+                    found_extra_in = true
+                    extra_in_idx = i
+                    break
                 }
             }
-            return
+            if is_prim_in || found_extra_in {
+                let cbuf: Vec<u8> = std.Vec.filled(INCR_CHUNK_BYTES, 0u8)
+                let ptype: u32 = 0u32
+                let pfmt: u32 = 0u32
+                let pafter: u32 = 0u32
+                let n = VeinXwaylandSys.wm_get_property_bytes(
+                    wm.handle,
+                    wm.wm_window,
+                    ev.atom,
+                    1i32,
+                    mut ptype,
+                    mut pfmt,
+                    mut pafter,
+                    mut cbuf.slice_mut(0u64, INCR_CHUNK_BYTES),
+                    std.ffi.CSize.from_u64(INCR_CHUNK_BYTES),
+                )
+                if n == 0i32 && pafter == 0u32 {
+                    // Zero-length chunk terminates ICCCM INCR transfer normally.
+                    let done = if is_prim_in { wm.selection.incr_in_buf.clone() } else { wm.selection.incr_in_extra[extra_in_idx].buf.clone() }
+                    let isp = if is_prim_in { wm.selection.incr_in_is_primary } else { wm.selection.incr_in_extra[extra_in_idx].is_primary }
+                    wm.clear_incr_in_transfer(ev.atom, is_prim_in)
+                    if !wm.locked {
+                        wm.finish_x11_selection_read(isp, move done)
+                    }
+                } else if n <= 0i32 {
+                    // Property read failed (or zero bytes with a non-zero
+                    // bytes_after): abort without publishing partial data.
+                    wm.clear_incr_in_transfer(ev.atom, is_prim_in)
+                } else {
+                    let un = n.to_u64()
+                    let chunk_len = un + pafter.to_u64()
+                    let cur_len = if is_prim_in { wm.selection.incr_in_buf.len() } else { wm.selection.incr_in_extra[extra_in_idx].buf.len() }
+                    if !incr_chunk_fits_limit(cur_len, chunk_len) {
+                        // Abort oversized INCR transfer rather than silently dropping tail bytes.
+                        wm.clear_incr_in_transfer(ev.atom, is_prim_in)
+                    } else {
+                        // Capture the whole chunk. A chunk larger than
+                        // INCR_CHUNK_BYTES leaves bytes_after > 0 on the probe
+                        // (and is not deleted yet); re-read it with an exact
+                        // buffer so no bytes are dropped and delete_prop=1
+                        // deletes it once bytes_after reaches zero.
+                        let chunk: Vec<u8> = []
+                        let chunk_ok = true
+                        if pafter > 0u32 {
+                            let full: Vec<u8> = std.Vec.filled(chunk_len, 0u8)
+                            let ftype: u32 = 0u32
+                            let ffmt: u32 = 0u32
+                            let fafter: u32 = 0u32
+                            let fn_len = VeinXwaylandSys.wm_get_property_bytes(
+                                wm.handle,
+                                wm.wm_window,
+                                ev.atom,
+                                1i32,
+                                mut ftype,
+                                mut ffmt,
+                                mut fafter,
+                                mut full.slice_mut(0u64, chunk_len),
+                                std.ffi.CSize.from_u64(chunk_len),
+                            )
+                            if fn_len <= 0i32 || fafter != 0u32 || fn_len.to_u64() != chunk_len {
+                                chunk_ok = false
+                            } else {
+                                for i in 0..chunk_len {
+                                    chunk.push(full[i])
+                                }
+                            }
+                        } else {
+                            for i in 0..un {
+                                chunk.push(cbuf[i])
+                            }
+                        }
+                        if !chunk_ok {
+                            wm.clear_incr_in_transfer(ev.atom, is_prim_in)
+                        } else {
+                            let clen = chunk.len()
+                            for i in 0..clen {
+                                if is_prim_in {
+                                    wm.selection.incr_in_buf.push(chunk[i])
+                                } else {
+                                    wm.selection.incr_in_extra[extra_in_idx].buf.push(chunk[i])
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
         }
         // Handle outgoing INCR selection chunks (XCB_PROPERTY_DELETE == 1)
-        if wm.selection.incr_out_active && ev.window == wm.selection.incr_out_win && ev.atom == wm.selection.incr_out_prop && ev.data0 == 1u32 {
-            let total = wm.selection.incr_out_bytes.len()
-            let off = wm.selection.incr_out_offset
-            if off >= total {
-                let empty: [u8; 0] = []
-                let _ = VeinXwaylandSys.wm_change_property_bytes(wm.handle, ev.window, ev.atom, wm.selection.incr_out_type, empty, std.ffi.CSize.from_u64(0u64))
-                wm.selection.incr_out_active = false
-                wm.selection.incr_out_bytes = []
-                wm.selection.incr_out_offset = 0u64
-            } else {
-                let end = std.num.min(off + INCR_CHUNK_BYTES, total)
-                let slice = wm.selection.incr_out_bytes.view_of()[off..end]
-                let _ = VeinXwaylandSys.wm_change_property_bytes(
-                    wm.handle,
-                    ev.window,
-                    ev.atom,
-                    wm.selection.incr_out_type,
-                    slice,
-                    std.ffi.CSize.from_u64(end - off),
-                )
-                wm.selection.incr_out_offset = end
+        if ev.data0 == 1u32 {
+            if wm.selection.incr_out_active && ev.window == wm.selection.incr_out_win && ev.atom == wm.selection.incr_out_prop {
+                let total = wm.selection.incr_out_bytes.len()
+                let off = wm.selection.incr_out_offset
+                if off >= total {
+                    let empty: [u8; 0] = []
+                    let _ = VeinXwaylandSys.wm_change_property_bytes(wm.handle, ev.window, ev.atom, wm.selection.incr_out_type, empty, std.ffi.CSize.from_u64(0u64))
+                    wm.promote_or_clear_incr_out()
+                } else {
+                    let end = std.num.min(off + INCR_CHUNK_BYTES, total)
+                    let slice = wm.selection.incr_out_bytes.view_of()[off..end]
+                    let _ = VeinXwaylandSys.wm_change_property_bytes(
+                        wm.handle,
+                        ev.window,
+                        ev.atom,
+                        wm.selection.incr_out_type,
+                        slice,
+                        std.ffi.CSize.from_u64(end - off),
+                    )
+                    wm.selection.incr_out_offset = end
+                }
+                return
             }
-            return
+            let found_extra_out = false
+            let extra_out_idx: u64 = 0u64
+            for i in 0..wm.selection.incr_out_extra.len() {
+                if wm.selection.incr_out_extra[i].win == ev.window && wm.selection.incr_out_extra[i].prop == ev.atom {
+                    found_extra_out = true
+                    extra_out_idx = i
+                    break
+                }
+            }
+            if found_extra_out {
+                let total = wm.selection.incr_out_extra[extra_out_idx].bytes.len()
+                let off = wm.selection.incr_out_extra[extra_out_idx].offset
+                if off >= total {
+                    let typ = wm.selection.incr_out_extra[extra_out_idx].typ
+                    let empty: [u8; 0] = []
+                    let _ = VeinXwaylandSys.wm_change_property_bytes(wm.handle, ev.window, ev.atom, typ, empty, std.ffi.CSize.from_u64(0u64))
+                    wm.selection.incr_out_extra.retain { t => t.win != ev.window || t.prop != ev.atom }
+                } else {
+                    let end = std.num.min(off + INCR_CHUNK_BYTES, total)
+                    let _ = VeinXwaylandSys.wm_change_property_bytes(
+                        wm.handle,
+                        ev.window,
+                        ev.atom,
+                        wm.selection.incr_out_extra[extra_out_idx].typ,
+                        wm.selection.incr_out_extra[extra_out_idx].bytes.view_of()[off..end],
+                        std.ffi.CSize.from_u64(end - off),
+                    )
+                    wm.selection.incr_out_extra[extra_out_idx].offset = end
+                }
+                return
+            }
         }
 
         let atom_net_name = VeinXwaylandSys.wm_atom(wm.handle, ATOM_NET_WM_NAME)
@@ -1055,11 +1509,11 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
         if ev.atom == atom_net_name || ev.atom == atom_wm_name {
             let idx = wm.ensure_window(ev.window)
             wm.refresh_window_title(idx)
-            wm.pending_props_changes.push(ev.window)
+            wm.queue_props_change(ev.window)
         } else if ev.atom == atom_wm_class {
             let idx = wm.ensure_window(ev.window)
             wm.refresh_window_class(idx)
-            wm.pending_props_changes.push(ev.window)
+            wm.queue_props_change(ev.window)
         } else if ev.atom == atom_hints || ev.atom == atom_transient || ev.atom == atom_wtype {
             let idx = wm.ensure_window(ev.window)
             wm.refresh_window_hints(idx)
@@ -1129,17 +1583,29 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
             }
             let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
         } else if ev.atom == atom_change_state {
-            let idx = wm.ensure_window(ev.window)
-            // ICCCM WM_CHANGE_STATE: 3 = IconicState, 1 = NormalState
-            if ev.data0 == 3u32 {
-                wm.windows[idx].state_flags |= X11_STATE_HIDDEN
-                let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
-            } else if ev.data0 == 1u32 {
-                wm.windows[idx].state_flags &= (~X11_STATE_HIDDEN)
-                wm.windows[idx].restore_focus_pending = true
-                let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[idx].state_flags)
-                if !wm.locked {
-                    wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+            let found = false
+            let widx: u64 = 0u64
+            for i in 0..wm.windows.len() {
+                if wm.windows[i].x11_win == ev.window {
+                    found = true
+                    widx = i
+                    break
+                }
+            }
+            if found && wm.windows[widx].mapped && !wm.windows[widx].override_redirect {
+                // ICCCM WM_CHANGE_STATE: 3 = IconicState, 1 = NormalState
+                if ev.data0 == 3u32 {
+                    wm.windows[widx].state_flags |= X11_STATE_HIDDEN
+                    let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[widx].state_flags)
+                } else if ev.data0 == 1u32 {
+                    wm.windows[widx].state_flags &= (~X11_STATE_HIDDEN)
+                    let restore = x11_change_state_restores_focus(wm.windows[widx], wm.locked)
+                    if restore {
+                        wm.windows[widx].restore_focus_pending = true
+                    }
+                    let _ = VeinXwaylandSys.wm_set_net_wm_state(wm.handle, ev.window, wm.windows[widx].state_flags)
+                    // Focus restoration is delegated to compositor policy via
+                    // restore_focus_pending rather than an immediate set_focus call.
                 }
             }
         } else if ev.atom == atom_fs_mon {
@@ -1151,58 +1617,62 @@ pub fn X11Wm.handle_event(mut wm: X11Wm, ev: RawX11Event) needs { VeinXwaylandSy
             wm.windows[idx].has_fs_monitors = true
         } else if ev.atom == atom_active {
             for i in 0..wm.windows.len() {
-                if wm.windows[i].x11_win == ev.window && wm.windows[i].mapped && !wm.windows[i].override_redirect {
-                    wm.pending_activations.push(ev.window)
-                    if !wm.locked {
-                        wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                if wm.windows[i].x11_win == ev.window {
+                    if wm.windows[i].mapped && !wm.windows[i].override_redirect {
+                        if !wm.pending_activations.contains(ev.window) {
+                            wm.pending_activations.push(ev.window)
+                        }
+                        let immediate = x11_active_window_allows_immediate_focus(ev.data0, wm.windows[i], wm.locked)
+                        if immediate {
+                            wm.set_focus(FocusTarget.X11 { window: ev.window }, 0u32)
+                        }
                     }
                     break
                 }
             }
         }
     } else if ev.kind == X11_EV_UNMAP_NOTIFY {
-        if wm.keyboard_grabbed_win == ev.window {
-            wm.keyboard_grabbed_win = 0u32
-        }
-        let had_focus = match wm.focus {
-            .X11 { window } => window == ev.window,
-            _ => false,
-        }
-        if had_focus {
-            wm.focus = .None
-        }
+        wm.cleanup_window_lifecycle(ev.window)
         for i in 0..wm.windows.len() {
             if wm.windows[i].x11_win == ev.window {
                 wm.windows[i].mapped = false
+                wm.windows[i].restore_focus_pending = false
             }
         }
     } else if ev.kind == X11_EV_DESTROY_NOTIFY {
-        if wm.keyboard_grabbed_win == ev.window {
-            wm.keyboard_grabbed_win = 0u32
-        }
-        let had_focus = match wm.focus {
-            .X11 { window } => window == ev.window,
-            _ => false,
-        }
-        if had_focus {
-            wm.focus = .None
-        }
+        wm.cleanup_window_lifecycle(ev.window)
         wm.windows.retain { w => w.x11_win != ev.window }
     } else if ev.kind == X11_EV_SELECTION_REQUEST {
         wm.handle_selection_request(ev)
     } else if ev.kind == X11_EV_SELECTION_NOTIFY {
-        if ev.data0 != 0u32 {
+        if ev.window == wm.wm_window && ev.data0 != 0u32 {
             wm.read_selection_property(ev.atom, ev.data0)
         }
     } else if ev.kind == X11_EV_SELECTION_CLEAR {
         let clip = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
         let prim = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
-        if ev.atom == clip {
+        // With no live connection (handle == 0, e.g. unit tests) atoms are not
+        // interned; accept the raw atom index constants as a fallback.
+        let is_clip = ev.atom == clip || (wm.handle == 0u64 && ev.atom == ATOM_CLIPBOARD)
+        let is_prim = ev.atom == prim || (wm.handle == 0u64 && ev.atom == ATOM_PRIMARY)
+        if is_clip {
             wm.selection.x11_owns_clipboard = true
-        } else if ev.atom == prim {
+            // Another X11 client now owns CLIPBOARD: drop the stale Wayland
+            // source data/mimes and abort in-flight outgoing INCR transfers.
+            wm.selection.pending_wl_data_bytes = []
+            wm.selection.wayland_clipboard_mimes = []
+            wm.abort_incr_out_for_selection(ev.atom)
+        } else if is_prim {
             wm.selection.x11_owns_primary = true
+            wm.selection.pending_wl_primary_bytes = []
+            wm.selection.wayland_primary_mimes = []
+            wm.abort_incr_out_for_selection(ev.atom)
         }
     } else if ev.kind == X11_EV_XFIXES_SEL_NOTIFY {
+        if wm.locked {
+            // Do not import or convert X11 clipboard selections while locked.
+            return
+        }
         let clip = VeinXwaylandSys.wm_atom(wm.handle, ATOM_CLIPBOARD)
         let prim = VeinXwaylandSys.wm_atom(wm.handle, ATOM_PRIMARY)
         let utf8 = VeinXwaylandSys.wm_atom(wm.handle, ATOM_UTF8_STRING)

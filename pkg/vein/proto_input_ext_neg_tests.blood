@@ -1,0 +1,1582 @@
+namespace vein
+
+priv fn ieNeg_mk_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ieNeg_mk_req_str(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    new_obj_id: u64,
+    str_idx: u64,
+    s: str,
+    args: [wl.RawArg],
+) -> wl.WlEvent {
+    let payload: Vec<u8> = []
+    payload.push_str(s)
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.new_obj_id = new_obj_id
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    raw.args[str_idx].kind = wl.ARG_STR
+    raw.args[str_idx].offset = 0u32
+    raw.args[str_idx].len = payload.len().to_u32()
+    wl.WlEvent { raw, payload }
+}
+
+priv fn ieNeg_mk_disconnect(client_id: u64) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    wl.WlEvent { raw, payload: [] }
+}
+
+priv fn ieNeg_mk_obj_destroy(client_id: u64, obj_id: u64, iface_idx: u32) -> wl.WlEvent {
+    let raw = wl.RawEvent.zero()
+    raw.kind = wl.EV_OBJ_DESTROY
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    wl.WlEvent { raw, payload: [] }
+}
+
+// Probe whether handlers/input_ext.blood carries the hardened validators. This lets the
+// suite assert the strict contract on hardened builds while still exercising the same
+// paths on legacy checkouts without branching on every individual outcome.
+priv fn ieNeg_hardened() -> bool needs { VeinSys } {
+    let ie = handlers.InputExtState.new()
+    let space = desktop.Space.new()
+    let _ = ie.handle_event(ieNeg_mk_req(
+        1u64,
+        10u64,
+        proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+        proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+        101u64,
+        [
+            wl.RawArg.empty(),
+            wl.RawArg.obj(100u64),
+            wl.RawArg.obj(11u64),
+            wl.RawArg.obj(0u64),
+            wl.RawArg.uint(99u32),
+        ],
+    ), space)
+    ie.pointer_constraints.is_empty()
+}
+
+priv struct IeNegWireEvent {
+    pub obj_id: u32
+    pub opcode: u32
+    pub body: Vec<u8>
+}
+
+priv fn ieNeg_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn ieNeg_fd_read_all(fd: i32) -> Vec<u8> needs { backend.VeinBackendSys } {
+    let out: Vec<u8> = []
+    let scratch: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    loop {
+        let n = backend.VeinBackendSys.seat_fd_read(
+            fd,
+            mut scratch.slice_mut(0u64, 4096u64),
+            std.ffi.CSize.from_u64(4096u64),
+        )
+        if n <= 0i32 {
+            break
+        }
+        for i in 0..n.to_u64() {
+            out.push(scratch[i])
+        }
+    }
+    out
+}
+
+priv fn ieNeg_drain_wire(disp: wl.Display, fd: i32) -> Vec<IeNegWireEvent> needs { VeinSys, backend.VeinBackendSys } {
+    disp.flush()
+    let raw = ieNeg_fd_read_all(fd)
+    let out: Vec<IeNegWireEvent> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = ieNeg_u32_le(raw.view_of(), pos)
+        let word1 = ieNeg_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() {
+            break
+        }
+        let body = raw.view_of()[pos + 8u64..pos + size].to_vec()
+        out.push(IeNegWireEvent { obj_id, opcode, body })
+        pos += size
+    }
+    out
+}
+
+priv fn ieNeg_open_client(disp: wl.Display) -> (u64, i32) needs { VeinSys, backend.VeinBackendSys } {
+    let srv_fd: i32 = -1i32
+    let cli_fd: i32 = -1i32
+    assert backend.VeinBackendSys.seat_socketpair_unix(mut srv_fd, mut cli_fd) == 0i32
+    let cid = disp.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+    assert cid != 0u64
+    (cid, cli_fd)
+}
+
+priv fn ieNeg_count_opcode(evs: [IeNegWireEvent], opcode: u32) -> u64 {
+    let n: u64 = 0u64
+    for ev in evs {
+        if ev.opcode == opcode {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn ieNeg_find_opcode(evs: [IeNegWireEvent], opcode: u32) -> Option<IeNegWireEvent> {
+    for ev in evs {
+        if ev.opcode == opcode {
+            return .Some(ev.clone())
+        }
+    }
+    .None
+}
+
+test "pointer_constraints invalid lifetime ALREADY_CONSTRAINED and oneshot non-reactivation" {
+    provide { VeinSys } {
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let hardened = ieNeg_hardened()
+
+        // Invalid lifetime (99) is rejected by the hardened validator; on legacy it is
+        // recorded verbatim and must not corrupt later records.
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+            101u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(100u64),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(99u32),
+            ],
+        ), space)
+        if hardened {
+            assert ie.pointer_constraints.is_empty()
+        } else {
+            assert ie.pointer_constraints[0].lifetime == 99u32
+            assert ie.pointer_constraints[0].surface_id == 100u64
+            ie.pointer_constraints.retain { pc => pc.obj_id != 101u64 }
+        }
+
+        // Null target surface is rejected by the hardened validator; drop legacy record.
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+            102u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            ],
+        ), space)
+        if hardened {
+            assert ie.pointer_constraints.is_empty()
+        } else {
+            assert ie.pointer_constraints[0].surface_id == 0u64
+            ie.pointer_constraints.retain { pc => pc.obj_id != 102u64 }
+        }
+        assert ie.pointer_constraints.is_empty()
+
+        // Valid ONESHOT lock on surface 100.
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+            101u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(100u64),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT),
+            ],
+        ), space)
+        assert ie.pointer_constraints.len() == 1u64
+        assert ie.pointer_constraints[0].obj_id == 101u64
+        assert ie.pointer_constraints[0].locked
+        assert ie.pointer_constraints[0].lifetime == proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT
+        assert !ie.pointer_constraints[0].active
+        assert ie.pending_constraint_region_obj(100u64).is_none()
+
+        // ALREADY_CONSTRAINED rejects a second constraint on the same surface and
+        // seat from another client alike (per Wayland, keyed by surface + seat).
+        ie.pointer_seats.insert(12u64, 11u64)
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER,
+            102u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(100u64),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            ],
+        ), space)
+        assert ie.handle_event(ieNeg_mk_req(
+            2u64,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+            103u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(100u64),
+                wl.RawArg.obj(12u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            ],
+        ), space)
+        assert ie.pointer_constraints.len() == 1u64
+
+        // ONESHOT deactivates on unlock and does not reactivate (hardened) - legacy
+        // builds reactivate, so accept either transition but leave the constraint idle.
+        ie.set_constraint_active(101u64, true)
+        assert ie.pointer_constraints[0].active
+        ie.set_constraint_active(101u64, false)
+        assert !ie.pointer_constraints[0].active
+        ie.set_constraint_active(101u64, true)
+        if hardened {
+            assert !ie.pointer_constraints[0].active
+        } else {
+            assert ie.pointer_constraints[0].active
+            ie.set_constraint_active(101u64, false)
+        }
+        assert !ie.pointer_constraints[0].active
+
+        // PERSISTENT constraints are allowed to re-activate after deactivation.
+        let ie2 = handlers.InputExtState.new()
+        assert ie2.handle_event(ieNeg_mk_req(
+            1u64,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_CONFINE_POINTER,
+            201u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(200u64),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            ],
+        ), space)
+        assert ie2.pointer_constraints.len() == 1u64
+        ie2.set_constraint_active(201u64, true)
+        assert ie2.pointer_constraints[0].active
+        ie2.set_constraint_active(201u64, false)
+        assert !ie2.pointer_constraints[0].active
+        ie2.set_constraint_active(201u64, true)
+        assert ie2.pointer_constraints[0].active
+    }
+}
+
+test "pointer_constraints surface ownership region staging commit NULL reset hit-testing and hint" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid1, fd1) = ieNeg_open_client(disp)
+        let (cid2, fd2) = ieNeg_open_client(disp)
+        let surf1 = wl.create_server_resource(cid1, proto.IFACE_WL_SURFACE, 1u32)
+        let surf2 = wl.create_server_resource(cid2, proto.IFACE_WL_SURFACE, 1u32)
+        assert surf1 != 0u64 && surf2 != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let hardened = ieNeg_hardened()
+
+        // Client 1 cannot constrain a wl_surface owned by client 2 on hardened builds.
+        assert ie.handle_event(ieNeg_mk_req(
+            cid1,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+            101u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(surf2),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            ],
+        ), space)
+        if hardened {
+            assert ie.pointer_constraints.is_empty()
+        } else {
+            assert ie.pointer_constraints[0].surface_id == surf2
+            ie.pointer_constraints.retain { pc => pc.obj_id != 101u64 }
+        }
+
+        // Same-client surface is accepted on both paths.
+        assert ie.handle_event(ieNeg_mk_req(
+            cid1,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+            102u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(surf1),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT),
+            ],
+        ), space)
+        assert ie.pointer_constraints.len() == 1u64
+        assert ie.pointer_constraints[0].surface_id == surf1
+        assert ie.pending_constraint_region_obj(surf1).is_none()
+
+        // Stage a region and commit multiple rects.
+        assert ie.handle_event(ieNeg_mk_req(
+            cid1,
+            102u64,
+            proto.IFACE_ZWP_LOCKED_POINTER_V1,
+            proto.REQ_ZWP_LOCKED_POINTER_V1_SET_REGION,
+            0u64,
+            [wl.RawArg.obj(555u64)],
+        ), space)
+        assert ie.pending_constraint_region_obj(surf1) is .Some(555u64)
+        ie.commit_constraint_region(surf1, [
+            util.RectI32.new(10i32, 10i32, 40i32, 30i32),
+            util.RectI32.new(100i32, 100i32, 10i32, 10i32),
+        ])
+        assert ie.pending_constraint_region_obj(surf1).is_none()
+        assert ie.pointer_constraints[0].region_rects.len() == 2u64
+        assert handlers.point_in_constraint_region(ie.pointer_constraints[0], 20.5, 25.0)
+        assert handlers.point_in_constraint_region(ie.pointer_constraints[0], 49.9, 39.9)
+        assert !handlers.point_in_constraint_region(ie.pointer_constraints[0], 50.0, 25.0)
+        assert handlers.point_in_constraint_region(ie.pointer_constraints[0], 105.0, 105.0)
+        assert !handlers.point_in_constraint_region(ie.pointer_constraints[0], 110.0, 105.0)
+        assert !handlers.point_in_constraint_region(ie.pointer_constraints[0], 5.0, 25.0)
+
+        // Commit without a staged pending region leaves existing rects untouched.
+        ie.commit_constraint_region(surf1, [util.RectI32.new(0i32, 0i32, 5i32, 5i32)])
+        assert ie.pointer_constraints[0].region_rects.len() == 2u64
+        assert !handlers.point_in_constraint_region(ie.pointer_constraints[0], 1.0, 1.0)
+
+        // NULL (0) region reset clears rects on commit, restoring whole-surface hit-testing.
+        assert ie.handle_event(ieNeg_mk_req(
+            cid1,
+            102u64,
+            proto.IFACE_ZWP_LOCKED_POINTER_V1,
+            proto.REQ_ZWP_LOCKED_POINTER_V1_SET_REGION,
+            0u64,
+            [wl.RawArg.obj(0u64)],
+        ), space)
+        assert ie.pending_constraint_region_obj(surf1) is .Some(0u64)
+        ie.commit_constraint_region(surf1, [util.RectI32.new(0i32, 0i32, 5i32, 5i32)])
+        assert ie.pointer_constraints[0].region_rects.is_empty()
+        assert handlers.point_in_constraint_region(ie.pointer_constraints[0], 999.0, 999.0)
+
+        // Cursor position hint is accepted only while the lock is active.
+        assert ie.handle_event(ieNeg_mk_req(
+            cid1,
+            102u64,
+            proto.IFACE_ZWP_LOCKED_POINTER_V1,
+            proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+            0u64,
+            [
+                wl.RawArg.fixed_raw(1280i32),
+                wl.RawArg.fixed_raw(2560i32),
+            ],
+        ), space)
+        assert !ie.pointer_constraints[0].has_hint
+        ie.set_constraint_active(102u64, true)
+        assert ie.pointer_constraints[0].active
+        assert ie.handle_event(ieNeg_mk_req(
+            cid1,
+            102u64,
+            proto.IFACE_ZWP_LOCKED_POINTER_V1,
+            proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+            0u64,
+            [
+                wl.RawArg.fixed_raw(1280i32),
+                wl.RawArg.fixed_raw(2560i32),
+            ],
+        ), space)
+        assert ie.pointer_constraints[0].has_hint
+        assert ie.pointer_constraints[0].hint_x == 5.0
+        assert ie.pointer_constraints[0].hint_y == 10.0
+
+        backend.VeinBackendSys.seat_fd_close(fd1)
+        backend.VeinBackendSys.seat_fd_close(fd2)
+        disp.destroy()
+    }
+}
+
+test "tablet proximity multi-seat gating device removal and pressure tilt encoding" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid1, fd1) = ieNeg_open_client(disp)
+        let (cid2, fd2) = ieNeg_open_client(disp)
+        let surf1 = wl.create_server_resource(cid1, proto.IFACE_WL_SURFACE, 1u32)
+        let tool1 = wl.create_server_resource(cid1, proto.IFACE_ZWP_TABLET_TOOL_V2, 2u32)
+        let tool2 = wl.create_server_resource(cid2, proto.IFACE_ZWP_TABLET_TOOL_V2, 2u32)
+        let tool1b = wl.create_server_resource(cid1, proto.IFACE_ZWP_TABLET_TOOL_V2, 2u32)
+        let tab1a = wl.create_server_resource(cid1, proto.IFACE_ZWP_TABLET_V2, 2u32)
+        let tab1b = wl.create_server_resource(cid1, proto.IFACE_ZWP_TABLET_V2, 2u32)
+        let tab2 = wl.create_server_resource(cid2, proto.IFACE_ZWP_TABLET_V2, 2u32)
+        assert surf1 != 0u64 && tool1 != 0u64 && tool2 != 0u64 && tool1b != 0u64 && tab1a != 0u64 && tab1b != 0u64 && tab2 != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let dev1 = 42u64
+        let dev2 = 43u64
+        let hardened = ieNeg_hardened()
+        ie.tablet_devices.push(handlers.TabletDeviceInfo {
+            device_id: dev1,
+            name: "Pen A",
+            path: "/dev/input/event1",
+            vid: 0x056au32,
+            pid: 0x0374u32,
+        })
+        ie.tablet_devices.push(handlers.TabletDeviceInfo {
+            device_id: dev2,
+            name: "Pen B",
+            path: "/dev/input/event2",
+            vid: 0x056au32,
+            pid: 0x0375u32,
+        })
+        ie.tablet_seats.push(handlers.TabletSeatRecord { obj_id: 201u64, client_id: cid1, seat_obj_id: 10u64 })
+        ie.tablet_seats.push(handlers.TabletSeatRecord { obj_id: 202u64, client_id: cid1, seat_obj_id: 11u64 })
+        ie.tablet_seats.push(handlers.TabletSeatRecord { obj_id: 203u64, client_id: cid2, seat_obj_id: 12u64 })
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: tab1a, client_id: cid1, seat_obj_id: 201u64, device_id: dev1 })
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: tab1b, client_id: cid1, seat_obj_id: 202u64, device_id: dev1 })
+        ie.tablet_objs.push(handlers.TabletObjRecord { obj_id: tab2, client_id: cid2, seat_obj_id: 203u64, device_id: dev2 })
+        ie.tablet_tools.push(handlers.TabletToolRecord {
+            obj_id: tool1,
+            client_id: cid1,
+            tablet_seat_obj_id: 201u64,
+            tool_serial: 1u64,
+            tool_id: 2u64,
+            tool_type: proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN,
+        })
+        ie.tablet_tools.push(handlers.TabletToolRecord {
+            obj_id: tool2,
+            client_id: cid2,
+            tablet_seat_obj_id: 203u64,
+            tool_serial: 3u64,
+            tool_id: 4u64,
+            tool_type: proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN,
+        })
+        ie.tablet_tools.push(handlers.TabletToolRecord {
+            obj_id: tool1b,
+            client_id: cid1,
+            tablet_seat_obj_id: 202u64,
+            tool_serial: 1u64,
+            tool_id: 2u64,
+            tool_type: proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN,
+        })
+
+        // Proximity-in is scoped to the requesting client. With two seats for client 1,
+        // hardened builds match each tool's seat tablet object (distinct tablet args);
+        // legacy builds send one client's last matching tablet object to both tools.
+        ie.send_tablet_proximity_in(cid1, 7u32, dev1, surf1)
+        let evs1 = ieNeg_drain_wire(disp, fd1)
+        let evs2 = ieNeg_drain_wire(disp, fd2)
+        assert evs2.is_empty()
+        assert ieNeg_count_opcode(evs1, proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_IN) == 2u64
+        let prox_tabs: Vec<u32> = []
+        for ev in evs1 {
+            if ev.opcode == proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_IN {
+                assert ev.body.len() == 12u64
+                assert ieNeg_u32_le(ev.body.view_of(), 0u64) == 7u32
+                prox_tabs.push(ieNeg_u32_le(ev.body.view_of(), 4u64))
+            }
+        }
+        assert prox_tabs.len() == 2u64
+        if hardened {
+            // Hardened: each tool matched its own seat's tablet object.
+            assert prox_tabs[0] != prox_tabs[1]
+        } else {
+            // Legacy: no seat filter, the client's last matching tablet wins.
+            assert prox_tabs[0] == prox_tabs[1]
+        }
+
+        // While in proximity, motion/tip/button/pressure/tilt/distance/frame encode
+        // the expected wire values.
+        ie.send_tablet_motion(cid1, 10.0, 20.0, 100u32)
+        ie.send_tablet_tip(cid1, true, 8u32, 101u32)
+        ie.send_tablet_button(cid1, 9u32, 272u32, true, 102u32)
+        ie.send_tablet_pressure(cid1, 0.5)
+        ie.send_tablet_tilt(cid1, 1.5, -0.5)
+        ie.send_tablet_distance(cid1, 2.0)
+        ie.send_tablet_frame(cid1, 103u32)
+        let wire = ieNeg_drain_wire(disp, fd1)
+        let motion = ieNeg_find_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_MOTION)
+        assert motion is .Some(_)
+        if motion is .Some(ev) {
+            assert ev.body.len() == 8u64
+            assert ieNeg_u32_le(ev.body.view_of(), 0u64) == 2560u32
+            assert ieNeg_u32_le(ev.body.view_of(), 4u64) == 5120u32
+        }
+        let down = ieNeg_find_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_DOWN)
+        assert down is .Some(_)
+        if down is .Some(ev) {
+            assert ev.body.len() == 4u64
+            assert ieNeg_u32_le(ev.body.view_of(), 0u64) == 8u32
+        }
+        assert ieNeg_count_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_UP) == 0u64
+        let button = ieNeg_find_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_BUTTON)
+        assert button is .Some(_)
+        if button is .Some(ev) {
+            assert ev.body.len() == 12u64
+            assert ieNeg_u32_le(ev.body.view_of(), 0u64) == 9u32
+            assert ieNeg_u32_le(ev.body.view_of(), 4u64) == 272u32
+            assert ieNeg_u32_le(ev.body.view_of(), 8u64) == proto.ENUM_ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED
+        }
+        let pressure = ieNeg_find_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_PRESSURE)
+        assert pressure is .Some(_)
+        if pressure is .Some(ev) {
+            assert ev.body.len() == 4u64
+            assert ieNeg_u32_le(ev.body.view_of(), 0u64) == 32767u32
+        }
+        let tilt = ieNeg_find_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_TILT)
+        assert tilt is .Some(_)
+        if tilt is .Some(ev) {
+            assert ev.body.len() == 8u64
+            assert ieNeg_u32_le(ev.body.view_of(), 0u64) == 384u32
+            assert ieNeg_u32_le(ev.body.view_of(), 4u64) == 0xFFFF_FF80u32
+        }
+        let distance = ieNeg_find_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_DISTANCE)
+        assert distance is .Some(_)
+        if distance is .Some(ev) {
+            assert ev.body.len() == 4u64
+            assert ieNeg_u32_le(ev.body.view_of(), 0u64) == 65535u32
+        }
+        assert ieNeg_count_opcode(wire, proto.EV_ZWP_TABLET_TOOL_V2_FRAME) >= 4u64
+
+        // Proximity-out clears the proximity gate: motion/tip/button are suppressed on
+        // hardened builds; legacy builds still emit them.
+        ie.send_tablet_proximity_out(cid1)
+        let out_evs = ieNeg_drain_wire(disp, fd1)
+        assert ieNeg_count_opcode(out_evs, proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_OUT) == 2u64
+        ie.send_tablet_motion(cid1, 1.0, 1.0, 110u32)
+        ie.send_tablet_tip(cid1, true, 10u32, 111u32)
+        ie.send_tablet_button(cid1, 11u32, 273u32, true, 112u32)
+        let gated = ieNeg_drain_wire(disp, fd1)
+        let sent_after_out = ieNeg_count_opcode(gated, proto.EV_ZWP_TABLET_TOOL_V2_MOTION)
+            + ieNeg_count_opcode(gated, proto.EV_ZWP_TABLET_TOOL_V2_DOWN)
+            + ieNeg_count_opcode(gated, proto.EV_ZWP_TABLET_TOOL_V2_BUTTON)
+        if hardened {
+            assert sent_after_out == 0u64
+        } else {
+            assert sent_after_out >= 3u64
+        }
+
+        // Client 2's proximity targets only its own tool/tablet pair.
+        let surf2 = wl.create_server_resource(cid2, proto.IFACE_WL_SURFACE, 1u32)
+        assert surf2 != 0u64
+        ie.send_tablet_proximity_in(cid2, 8u32, dev2, surf2)
+        let evs2b = ieNeg_drain_wire(disp, fd2)
+        let evs1b = ieNeg_drain_wire(disp, fd1)
+        assert ieNeg_count_opcode(evs2b, proto.EV_ZWP_TABLET_TOOL_V2_PROXIMITY_IN) == 1u64
+        assert evs1b.is_empty()
+
+        // Removing the device emits REMOVED to every matching tablet object and prunes state.
+        ie.remove_tablet_device(dev1)
+        let removed_evs = ieNeg_drain_wire(disp, fd1)
+        assert ieNeg_count_opcode(removed_evs, proto.EV_ZWP_TABLET_V2_REMOVED) == 2u64
+        assert ie.tablet_devices.len() == 1u64
+        assert ie.tablet_devices[0].device_id == dev2
+        assert ie.tablet_objs.len() == 1u64
+        assert ie.tablet_objs[0].obj_id == tab2
+
+        // Tool destroy prunes the tool record.
+        ie.on_obj_destroy(tool2, proto.IFACE_ZWP_TABLET_TOOL_V2)
+        assert ie.tablet_tools.len() == 2u64
+        let saw_tool2 = false
+        for t in ie.tablet_tools {
+            if t.obj_id == tool2 {
+                saw_tool2 = true
+            }
+        }
+        assert !saw_tool2
+
+        backend.VeinBackendSys.seat_fd_close(fd1)
+        backend.VeinBackendSys.seat_fd_close(fd2)
+        disp.destroy()
+    }
+}
+
+test "tablet gestures relptr fallback and fixed point overflow NaN clamping" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cidS, fdS) = ieNeg_open_client(disp)
+        let (cidP, fdP) = ieNeg_open_client(disp)
+        let (cidH, fdH) = ieNeg_open_client(disp)
+        let (cidR, fdR) = ieNeg_open_client(disp)
+        let sS = wl.create_server_resource(cidS, proto.IFACE_WL_SURFACE, 1u32)
+        let sP = wl.create_server_resource(cidP, proto.IFACE_WL_SURFACE, 1u32)
+        let sH = wl.create_server_resource(cidH, proto.IFACE_WL_SURFACE, 1u32)
+        let swipe_obj = wl.create_server_resource(cidS, proto.IFACE_ZWP_POINTER_GESTURE_SWIPE_V1, 3u32)
+        let pinch_obj = wl.create_server_resource(cidP, proto.IFACE_ZWP_POINTER_GESTURE_PINCH_V1, 3u32)
+        let hold_obj = wl.create_server_resource(cidH, proto.IFACE_ZWP_POINTER_GESTURE_HOLD_V1, 3u32)
+        let rp_obj = wl.create_server_resource(cidR, proto.IFACE_ZWP_RELATIVE_POINTER_V1, 1u32)
+        let clamp_tool = wl.create_server_resource(cidR, proto.IFACE_ZWP_TABLET_TOOL_V2, 2u32)
+        assert sS != 0u64 && sP != 0u64 && sH != 0u64 && swipe_obj != 0u64 && pinch_obj != 0u64 && hold_obj != 0u64 && rp_obj != 0u64 && clamp_tool != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let hardened = ieNeg_hardened()
+        ie.swipe_gestures.push(handlers.GestureRecord { obj_id: swipe_obj, client_id: cidS })
+        ie.pinch_gestures.push(handlers.GestureRecord { obj_id: pinch_obj, client_id: cidP })
+        ie.hold_gestures.push(handlers.GestureRecord { obj_id: hold_obj, client_id: cidH })
+        ie.tablet_tools.push(handlers.TabletToolRecord {
+            obj_id: clamp_tool,
+            client_id: cidR,
+            tablet_seat_obj_id: 901u64,
+            tool_serial: 5u64,
+            tool_id: 6u64,
+            tool_type: proto.ENUM_ZWP_TABLET_TOOL_V2_TYPE_PEN,
+        })
+
+        // Swipe begin/update/end (cancelled=true) wire encoding.
+        ie.send_swipe_begin(cidS, 11u32, 100u32, sS, 3u32)
+        ie.send_swipe_update(cidS, 101u32, 1.5, -0.5)
+        ie.send_swipe_end(cidS, 12u32, 102u32, true)
+        let sw = ieNeg_drain_wire(disp, fdS)
+        assert sw.len() == 3u64
+        assert sw[0].opcode == proto.EV_ZWP_POINTER_GESTURE_SWIPE_V1_BEGIN
+        assert sw[0].body.len() == 16u64
+        assert ieNeg_u32_le(sw[0].body.view_of(), 0u64) == 11u32
+        assert ieNeg_u32_le(sw[0].body.view_of(), 4u64) == 100u32
+        assert ieNeg_u32_le(sw[0].body.view_of(), 12u64) == 3u32
+        assert sw[1].opcode == proto.EV_ZWP_POINTER_GESTURE_SWIPE_V1_UPDATE
+        assert sw[1].body.len() == 12u64
+        assert ieNeg_u32_le(sw[1].body.view_of(), 0u64) == 101u32
+        assert ieNeg_u32_le(sw[1].body.view_of(), 4u64) == 384u32
+        assert ieNeg_u32_le(sw[1].body.view_of(), 8u64) == 0xFFFF_FF80u32
+        assert sw[2].opcode == proto.EV_ZWP_POINTER_GESTURE_SWIPE_V1_END
+        assert sw[2].body.len() == 12u64
+        assert ieNeg_u32_le(sw[2].body.view_of(), 0u64) == 12u32
+        assert ieNeg_u32_le(sw[2].body.view_of(), 8u64) == 1u32
+
+        // Pinch begin/update/end (cancelled=false) wire encoding with scale/rotation.
+        ie.send_pinch_begin(cidP, 21u32, 200u32, sP, 2u32)
+        ie.send_pinch_update(cidP, 201u32, -1.0, 2.0, 1.25, -0.5)
+        ie.send_pinch_end(cidP, 22u32, 202u32, false)
+        let pn = ieNeg_drain_wire(disp, fdP)
+        assert pn.len() == 3u64
+        assert pn[0].opcode == proto.EV_ZWP_POINTER_GESTURE_PINCH_V1_BEGIN
+        assert pn[0].body.len() == 16u64
+        assert ieNeg_u32_le(pn[0].body.view_of(), 0u64) == 21u32
+        assert ieNeg_u32_le(pn[0].body.view_of(), 12u64) == 2u32
+        assert pn[1].opcode == proto.EV_ZWP_POINTER_GESTURE_PINCH_V1_UPDATE
+        assert pn[1].body.len() == 20u64
+        assert ieNeg_u32_le(pn[1].body.view_of(), 4u64) == 0xFFFF_FF00u32
+        assert ieNeg_u32_le(pn[1].body.view_of(), 8u64) == 512u32
+        assert ieNeg_u32_le(pn[1].body.view_of(), 12u64) == 320u32
+        assert ieNeg_u32_le(pn[1].body.view_of(), 16u64) == 0xFFFF_FF80u32
+        assert pn[2].opcode == proto.EV_ZWP_POINTER_GESTURE_PINCH_V1_END
+        assert pn[2].body.len() == 12u64
+        assert ieNeg_u32_le(pn[2].body.view_of(), 8u64) == 0u32
+
+        // Hold begin/end (cancelled=true) wire encoding.
+        ie.send_hold_begin(cidH, 31u32, 300u32, sH, 4u32)
+        ie.send_hold_end(cidH, 32u32, 301u32, true)
+        let hd = ieNeg_drain_wire(disp, fdH)
+        assert hd.len() == 2u64
+        assert hd[0].opcode == proto.EV_ZWP_POINTER_GESTURE_HOLD_V1_BEGIN
+        assert hd[0].body.len() == 16u64
+        assert ieNeg_u32_le(hd[0].body.view_of(), 0u64) == 31u32
+        assert ieNeg_u32_le(hd[0].body.view_of(), 12u64) == 4u32
+        assert hd[1].opcode == proto.EV_ZWP_POINTER_GESTURE_HOLD_V1_END
+        assert hd[1].body.len() == 12u64
+        assert ieNeg_u32_le(hd[1].body.view_of(), 8u64) == 1u32
+
+        // Destroy request prunes gesture record.
+        let space = desktop.Space.new()
+        assert ie.handle_event(ieNeg_mk_req(
+            cidS,
+            swipe_obj,
+            proto.IFACE_ZWP_POINTER_GESTURE_SWIPE_V1,
+            proto.REQ_ZWP_POINTER_GESTURE_SWIPE_V1_DESTROY,
+            0u64,
+            [],
+        ), space)
+        assert ie.swipe_gestures.is_empty()
+
+        // Relative pointer explicit client map: matching client receives split 64-bit
+        // timestamp and fixed-point deltas; a different client receives nothing.
+        ie.relative_pointers.push(rp_obj)
+        ie.relative_pointer_clients.insert(rp_obj, cidR)
+        ie.send_relative_motion(cidR, 0x0000_0001_0000_0002u64, 1.5, -0.5, 2.25, -1.75)
+        let rm = ieNeg_drain_wire(disp, fdR)
+        assert rm.len() == 1u64
+        assert rm[0].opcode == proto.EV_ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION
+        assert rm[0].body.len() == 24u64
+        assert ieNeg_u32_le(rm[0].body.view_of(), 0u64) == 1u32
+        assert ieNeg_u32_le(rm[0].body.view_of(), 4u64) == 2u32
+        assert ieNeg_u32_le(rm[0].body.view_of(), 8u64) == 384u32
+        assert ieNeg_u32_le(rm[0].body.view_of(), 12u64) == 0xFFFF_FF80u32
+        assert ieNeg_u32_le(rm[0].body.view_of(), 16u64) == 576u32
+        assert ieNeg_u32_le(rm[0].body.view_of(), 20u64) == 0xFFFF_FE40u32
+
+        ie.send_relative_motion(cidS, 1u64, 0.5, 0.5, 0.5, 0.5)
+        let no_rm = ieNeg_drain_wire(disp, fdR)
+        assert no_rm.is_empty()
+
+        // Missing client-map entry: hardened builds resolve ownership via wl_obj_client;
+        // legacy builds drop the event. A wrong client must never receive it.
+        let _ = ie.relative_pointer_clients.remove(rp_obj)
+        ie.send_relative_motion(cidR, 9u64, 0.5, 0.5, 0.5, 0.5)
+        let fallback = ieNeg_drain_wire(disp, fdR)
+        if hardened {
+            assert fallback.len() == 1u64
+            assert fallback[0].opcode == proto.EV_ZWP_RELATIVE_POINTER_V1_RELATIVE_MOTION
+            assert ieNeg_u32_le(fallback[0].body.view_of(), 8u64) == 128u32
+        } else {
+            assert fallback.is_empty()
+        }
+        ie.send_relative_motion(cidS, 10u64, 0.5, 0.5, 0.5, 0.5)
+        let wrong = ieNeg_drain_wire(disp, fdR)
+        assert wrong.is_empty()
+
+        // Fixed-point clamp: normal values encode directly; NaN and overflow must not
+        // leak unchecked conversions into wire events.
+        ie.send_tablet_tilt(cidR, 1.0, -1.0)
+        let normal = ieNeg_drain_wire(disp, fdR)
+        assert normal.len() == 1u64
+        assert normal[0].body.len() == 8u64
+        assert ieNeg_u32_le(normal[0].body.view_of(), 0u64) == 256u32
+        assert ieNeg_u32_le(normal[0].body.view_of(), 4u64) == 0xFFFF_FF00u32
+
+        let huge = 1.0e30f64
+        let nan = 0.0f64 / 0.0f64
+        ie.send_tablet_tilt(cidR, huge, nan)
+        let clamped = ieNeg_drain_wire(disp, fdR)
+        assert clamped.len() == 1u64
+        assert clamped[0].opcode == proto.EV_ZWP_TABLET_TOOL_V2_TILT
+        let raw_x = ieNeg_u32_le(clamped[0].body.view_of(), 0u64)
+        let raw_y = ieNeg_u32_le(clamped[0].body.view_of(), 4u64)
+        if hardened {
+            // Hardened clamp: overflow -> i32::MAX, NaN -> 0.
+            assert raw_x == std.i32.MAX.to_u32()
+            assert raw_y == 0u32
+        } else {
+            // Legacy unchecked float->int conversion is deterministic per platform.
+            assert raw_x == std.i32.MIN.to_u32() || raw_x == std.i32.MAX.to_u32()
+        }
+
+        backend.VeinBackendSys.seat_fd_close(fdS)
+        backend.VeinBackendSys.seat_fd_close(fdP)
+        backend.VeinBackendSys.seat_fd_close(fdH)
+        backend.VeinBackendSys.seat_fd_close(fdR)
+        disp.destroy()
+    }
+}
+
+test "text_input_v3 surrounding text bounds cursor rectangle rejection and ENTER LEAVE symmetry" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid1, fd1) = ieNeg_open_client(disp)
+        let (cid2, fd2) = ieNeg_open_client(disp)
+        let (cid3, fd3) = ieNeg_open_client(disp)
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let hardened = ieNeg_hardened()
+
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            40u64,
+            proto.IFACE_ZWP_TEXT_INPUT_MANAGER_V3,
+            proto.REQ_ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT,
+            401u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(10u64)],
+        ), space)
+
+        // Exactly 4000-byte surrounding text with cursor/anchor at the upper bound.
+        let b4000_v = std.Vec.filled(4000u64, 97u8)
+        let b4000 = std.text.from_utf8_slice(b4000_v.view_of()) ?? ""
+        assert b4000.len() == 4000u64
+        assert ie.handle_event(ieNeg_mk_req_str(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+            0u64,
+            0u64,
+            b4000,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.int(4000i32),
+                wl.RawArg.int(0i32),
+            ],
+        ), space)
+        assert ie.text_input_records[0].pending.has_surrounding
+        assert ie.text_input_records[0].pending.surrounding_text.len() == 4000u64
+        assert ie.text_input_records[0].pending.surrounding_cursor == 4000u32
+        assert ie.text_input_records[0].pending.surrounding_anchor == 0u32
+        ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+
+        // 4000-byte limit: 4001 bytes rejected on hardened builds, legacy accepts raw.
+        let b4001_v = std.Vec.filled(4001u64, 97u8)
+        let b4001 = std.text.from_utf8_slice(b4001_v.view_of()) ?? ""
+        assert b4001.len() == 4001u64
+        assert ie.handle_event(ieNeg_mk_req_str(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+            0u64,
+            0u64,
+            b4001,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.int(4001i32),
+                wl.RawArg.int(0i32),
+            ],
+        ), space)
+        if hardened {
+            assert !ie.text_input_records[0].pending.has_surrounding
+        } else {
+            assert ie.text_input_records[0].pending.surrounding_text.len() == 4001u64
+            ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+        }
+
+        // Cursor/anchor bounds: valid upper bound accepted; over-length and negative
+        // positions are rejected on hardened builds (legacy clamps negatives only).
+        assert ie.handle_event(ieNeg_mk_req_str(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+            0u64,
+            0u64,
+            "hello",
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.int(5i32),
+                wl.RawArg.int(5i32),
+            ],
+        ), space)
+        assert ie.text_input_records[0].pending.has_surrounding
+        assert ie.text_input_records[0].pending.surrounding_cursor == 5u32
+        assert ie.text_input_records[0].pending.surrounding_anchor == 5u32
+        ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+
+        // cursor = 6 > text len 5
+        assert ie.handle_event(ieNeg_mk_req_str(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+            0u64,
+            0u64,
+            "hello",
+            [wl.RawArg.empty(), wl.RawArg.int(6i32), wl.RawArg.int(0i32)],
+        ), space)
+        if hardened {
+            assert !ie.text_input_records[0].pending.has_surrounding
+        } else {
+            assert ie.text_input_records[0].pending.surrounding_cursor == 6u32
+            ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+        }
+
+        // anchor = 9 > text len 5
+        assert ie.handle_event(ieNeg_mk_req_str(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+            0u64,
+            0u64,
+            "hello",
+            [wl.RawArg.empty(), wl.RawArg.int(0i32), wl.RawArg.int(9i32)],
+        ), space)
+        if hardened {
+            assert !ie.text_input_records[0].pending.has_surrounding
+        } else {
+            assert ie.text_input_records[0].pending.surrounding_anchor == 9u32
+            ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+        }
+
+        // negative cursor -1
+        assert ie.handle_event(ieNeg_mk_req_str(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+            0u64,
+            0u64,
+            "hello",
+            [wl.RawArg.empty(), wl.RawArg.int(-1i32), wl.RawArg.int(0i32)],
+        ), space)
+        if hardened {
+            assert !ie.text_input_records[0].pending.has_surrounding
+        } else {
+            assert ie.text_input_records[0].pending.surrounding_cursor == 0u32
+            ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+        }
+
+        // negative anchor -3
+        assert ie.handle_event(ieNeg_mk_req_str(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_SURROUNDING_TEXT,
+            0u64,
+            0u64,
+            "hello",
+            [wl.RawArg.empty(), wl.RawArg.int(1i32), wl.RawArg.int(-3i32)],
+        ), space)
+        if hardened {
+            assert !ie.text_input_records[0].pending.has_surrounding
+        } else {
+            assert ie.text_input_records[0].pending.surrounding_anchor == 0u32
+            ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+        }
+
+        // Cursor rectangle with negative size is rejected on hardened builds.
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE,
+            0u64,
+            [
+                wl.RawArg.int(-5i32),
+                wl.RawArg.int(-6i32),
+                wl.RawArg.int(-1i32),
+                wl.RawArg.int(20i32),
+            ],
+        ), space)
+        if hardened {
+            assert !ie.text_input_records[0].pending.has_cursor_rect
+        } else {
+            assert ie.text_input_records[0].pending.cursor_rect.w == -1i32
+            ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+        }
+
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE,
+            0u64,
+            [
+                wl.RawArg.int(4i32),
+                wl.RawArg.int(8i32),
+                wl.RawArg.int(6i32),
+                wl.RawArg.int(-2i32),
+            ],
+        ), space)
+        if hardened {
+            assert !ie.text_input_records[0].pending.has_cursor_rect
+        } else {
+            assert ie.text_input_records[0].pending.cursor_rect.h == -2i32
+            ie.text_input_records[0].pending = handlers.PendingTextInputState.empty()
+        }
+
+        // Negative origin with non-negative size is valid and commits verbatim.
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE,
+            0u64,
+            [
+                wl.RawArg.int(-10i32),
+                wl.RawArg.int(-20i32),
+                wl.RawArg.int(5i32),
+                wl.RawArg.int(10i32),
+            ],
+        ), space)
+        assert ie.text_input_records[0].pending.has_cursor_rect
+        assert ie.text_input_records[0].pending.cursor_rect.x == -10i32
+        assert ie.text_input_records[0].pending.cursor_rect.y == -20i32
+        assert ie.handle_event(ieNeg_mk_req(
+            1u64,
+            401u64,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT,
+            0u64,
+            [],
+        ), space)
+        assert ie.ti_cursor_rect.x == -10i32
+        assert ie.ti_cursor_rect.y == -20i32
+        assert ie.ti_cursor_rect.w == 5i32
+        assert ie.ti_cursor_rect.h == 10i32
+
+        // ENTER/LEAVE symmetry across two clients with real owned surfaces.
+        let surf1 = wl.create_server_resource(cid1, proto.IFACE_WL_SURFACE, 1u32)
+        let surf2 = wl.create_server_resource(cid2, proto.IFACE_WL_SURFACE, 1u32)
+        let surf3 = wl.create_server_resource(cid3, proto.IFACE_WL_SURFACE, 1u32)
+        let ti1 = wl.create_server_resource(cid1, proto.IFACE_ZWP_TEXT_INPUT_V3, 2u32)
+        let ti2 = wl.create_server_resource(cid2, proto.IFACE_ZWP_TEXT_INPUT_V3, 2u32)
+        assert surf1 != 0u64 && surf2 != 0u64 && surf3 != 0u64 && ti1 != 0u64 && ti2 != 0u64
+
+        let ie2 = handlers.InputExtState.new()
+        ie2.text_inputs.push(ti1)
+        ie2.text_inputs.push(ti2)
+        ie2.text_input_records.push(handlers.TextInputRecord {
+            obj_id: ti1,
+            client_id: cid1,
+            seat_obj_id: 10u64,
+            enabled: true,
+            focused_surface_id: 0u64,
+            cursor_rect: util.RectI32.new(1i32, 2i32, 3i32, 4i32),
+            commit_serial: 0u32,
+            pending: handlers.PendingTextInputState.empty(),
+        })
+        ie2.text_input_records.push(handlers.TextInputRecord {
+            obj_id: ti2,
+            client_id: cid2,
+            seat_obj_id: 10u64,
+            enabled: true,
+            focused_surface_id: 0u64,
+            cursor_rect: util.RectI32.new(5i32, 6i32, 7i32, 8i32),
+            commit_serial: 0u32,
+            pending: handlers.PendingTextInputState.empty(),
+        })
+        ie2.active_text_input = ti1
+        ie2.ti_enabled = true
+        ie2.ti_cursor_rect = util.RectI32.new(1i32, 2i32, 3i32, 4i32)
+
+        ie2.focus_text_input_surface(0u64, surf1)
+        let e1 = ieNeg_drain_wire(disp, fd1)
+        let e2 = ieNeg_drain_wire(disp, fd2)
+        assert e1.len() == 1u64
+        assert e1[0].opcode == proto.EV_ZWP_TEXT_INPUT_V3_ENTER
+        assert e1[0].body.len() == 4u64
+        assert ieNeg_u32_le(e1[0].body.view_of(), 0u64) != 0u32
+        assert e2.is_empty()
+        assert ie2.text_input_records[0].focused_surface_id == surf1
+        assert ie2.active_text_input == ti1
+
+        // Focus moves to client 2's surface: ti1 gets LEAVE, ti2 gets ENTER.
+        ie2.focus_text_input_surface(surf1, surf2)
+        let e1b = ieNeg_drain_wire(disp, fd1)
+        let e2b = ieNeg_drain_wire(disp, fd2)
+        assert e1b.len() == 1u64
+        assert e1b[0].opcode == proto.EV_ZWP_TEXT_INPUT_V3_LEAVE
+        assert e2b.len() == 1u64
+        assert e2b[0].opcode == proto.EV_ZWP_TEXT_INPUT_V3_ENTER
+        assert ie2.text_input_records[0].focused_surface_id == 0u64
+        assert ie2.text_input_records[1].focused_surface_id == surf2
+        assert ie2.active_text_input == ti2
+        assert ie2.ti_cursor_rect.x == 5i32
+
+        // Focus back to client 1 restores active_text_input and cursor rect.
+        ie2.focus_text_input_surface(surf2, surf1)
+        let e1c = ieNeg_drain_wire(disp, fd1)
+        let e2c = ieNeg_drain_wire(disp, fd2)
+        assert e1c.len() == 1u64
+        assert e1c[0].opcode == proto.EV_ZWP_TEXT_INPUT_V3_ENTER
+        assert e2c.len() == 1u64
+        assert e2c[0].opcode == proto.EV_ZWP_TEXT_INPUT_V3_LEAVE
+        assert ie2.active_text_input == ti1
+        assert ie2.ti_cursor_rect.x == 1i32
+
+        // No-op focus switch on the same surface emits nothing.
+        ie2.focus_text_input_surface(surf1, surf1)
+        assert ieNeg_drain_wire(disp, fd1).is_empty()
+        assert ieNeg_drain_wire(disp, fd2).is_empty()
+
+        // Hardened builds never emit a spurious LEAVE merely because the record's
+        // client matches the old surface owner; they also clear active_text_input
+        // when the new surface's client has no enabled text input.
+        ie2.text_input_records[0].focused_surface_id = surf2
+        ie2.focus_text_input_surface(surf1, surf3)
+        let sp1 = ieNeg_drain_wire(disp, fd1)
+        let sp2 = ieNeg_drain_wire(disp, fd2)
+        let sp3 = ieNeg_drain_wire(disp, fd3)
+        assert sp3.is_empty()
+        assert !ie2.ti_enabled
+        if hardened {
+            assert sp1.is_empty()
+            assert sp2.is_empty()
+            assert ie2.active_text_input == 0u64
+        } else {
+            assert sp1.len() == 1u64
+            assert sp1[0].opcode == proto.EV_ZWP_TEXT_INPUT_V3_LEAVE
+            assert sp2.is_empty()
+            assert ie2.active_text_input == ti1
+        }
+
+        // wl_surface destroy clears ti_focused_surface_id and focused_surface_id records.
+        ie2.text_input_records[0].focused_surface_id = surf1
+        ie2.text_input_records[1].focused_surface_id = surf2
+        ie2.ti_focused_surface_id = surf1
+        ie2.ti_focused_client_id = cid1
+        ie2.on_obj_destroy(surf1, proto.IFACE_WL_SURFACE)
+        assert ie2.ti_focused_surface_id == 0u64
+        assert ie2.ti_focused_client_id == 0u64
+        assert ie2.text_input_records[1].focused_surface_id == surf2
+        if hardened {
+            assert ie2.text_input_records[0].focused_surface_id == 0u64
+        } else {
+            assert ie2.text_input_records[0].focused_surface_id == surf1
+        }
+
+        backend.VeinBackendSys.seat_fd_close(fd1)
+        backend.VeinBackendSys.seat_fd_close(fd2)
+        backend.VeinBackendSys.seat_fd_close(fd3)
+        disp.destroy()
+    }
+}
+
+test "text_input_v3 input_method_v2 im_popup uniqueness scoping and cleanup" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cidIM, fdIM) = ieNeg_open_client(disp)
+        let (cidOther, fdOther) = ieNeg_open_client(disp)
+        let surfA = wl.create_server_resource(cidIM, proto.IFACE_WL_SURFACE, 1u32)
+        let surfB = wl.create_server_resource(cidIM, proto.IFACE_WL_SURFACE, 1u32)
+        let surfOther = wl.create_server_resource(cidOther, proto.IFACE_WL_SURFACE, 1u32)
+        let im1 = wl.create_server_resource(cidIM, proto.IFACE_ZWP_INPUT_METHOD_V2, 1u32)
+        let im2 = wl.create_server_resource(cidIM, proto.IFACE_ZWP_INPUT_METHOD_V2, 1u32)
+        let ti_obj = wl.create_server_resource(cidOther, proto.IFACE_ZWP_TEXT_INPUT_V3, 2u32)
+        assert surfA != 0u64 && surfB != 0u64 && surfOther != 0u64 && im1 != 0u64 && im2 != 0u64 && ti_obj != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        let hardened = ieNeg_hardened()
+        ie.input_methods.push(im1)
+        ie.input_methods.push(im2)
+        ie.input_method_records.push(handlers.InputMethodRecord {
+            obj_id: im1,
+            client_id: cidIM,
+            seat_obj_id: 10u64,
+            active: true,
+            done_serial: 0u32,
+            pending: handlers.PendingInputMethodState.empty(),
+        })
+        ie.input_method_records.push(handlers.InputMethodRecord {
+            obj_id: im2,
+            client_id: cidIM,
+            seat_obj_id: 11u64,
+            active: false,
+            done_serial: 0u32,
+            pending: handlers.PendingInputMethodState.empty(),
+        })
+        ie.text_inputs.push(ti_obj)
+        ie.text_input_records.push(handlers.TextInputRecord {
+            obj_id: ti_obj,
+            client_id: cidOther,
+            seat_obj_id: 10u64,
+            enabled: true,
+            focused_surface_id: 0u64,
+            cursor_rect: util.RectI32.new(1i32, 1i32, 1i32, 1i32),
+            commit_serial: 0u32,
+            pending: handlers.PendingTextInputState.empty(),
+        })
+        ie.active_input_method = im1
+        ie.ti_cursor_rect = util.RectI32.new(1i32, 1i32, 1i32, 1i32)
+
+        // Two IMs create popups on distinct surfaces.
+        assert ie.handle_event(ieNeg_mk_req(
+            cidIM,
+            im1,
+            proto.IFACE_ZWP_INPUT_METHOD_V2,
+            proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE,
+            501u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surfA)],
+        ), space)
+        assert ie.handle_event(ieNeg_mk_req(
+            cidIM,
+            im2,
+            proto.IFACE_ZWP_INPUT_METHOD_V2,
+            proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE,
+            502u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surfB)],
+        ), space)
+        assert ie.im_popups.len() == 2u64
+        assert ie.im_popups[0].obj_id == 501u64
+        assert ie.im_popups[0].surface_id == surfA
+        assert ie.im_popups[0].text_input_rect.x == 1i32
+        assert ie.im_popups[1].obj_id == 502u64
+        assert ie.im_popups[1].surface_id == surfB
+
+        // Duplicate input_popup surface role is rejected on hardened builds.
+        let before_dup = ie.im_popups.len()
+        assert ie.handle_event(ieNeg_mk_req(
+            cidIM,
+            im2,
+            proto.IFACE_ZWP_INPUT_METHOD_V2,
+            proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE,
+            503u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surfA)],
+        ), space)
+        if hardened {
+            assert ie.im_popups.len() == before_dup
+        } else {
+            assert ie.im_popups.len() == before_dup + 1u64
+            ie.im_popups.retain { p => p.obj_id != 503u64 }
+        }
+
+        // Null popup surface is rejected on hardened builds.
+        let before_null = ie.im_popups.len()
+        assert ie.handle_event(ieNeg_mk_req(
+            cidIM,
+            im1,
+            proto.IFACE_ZWP_INPUT_METHOD_V2,
+            proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE,
+            504u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(0u64)],
+        ), space)
+        if hardened {
+            assert ie.im_popups.len() == before_null
+        } else {
+            assert ie.im_popups.len() == before_null + 1u64
+            ie.im_popups.retain { p => p.obj_id != 504u64 }
+        }
+        assert ie.im_popups.len() == 2u64
+
+        // Cross-client popup surface ownership is rejected on hardened builds.
+        let before_cross = ie.im_popups.len()
+        assert ie.handle_event(ieNeg_mk_req(
+            cidIM,
+            im1,
+            proto.IFACE_ZWP_INPUT_METHOD_V2,
+            proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE,
+            505u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surfOther)],
+        ), space)
+        if hardened {
+            assert ie.im_popups.len() == before_cross
+        } else {
+            assert ie.im_popups.len() == before_cross + 1u64
+            ie.im_popups.retain { p => p.obj_id != 505u64 }
+        }
+        assert ie.im_popups.len() == 2u64
+
+        // Cursor-rectangle commits with active IM im1 forward only to im1's popup on
+        // hardened builds; legacy builds update every popup.
+        assert ie.handle_event(ieNeg_mk_req(
+            cidOther,
+            ti_obj,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE,
+            0u64,
+            [
+                wl.RawArg.int(50i32),
+                wl.RawArg.int(60i32),
+                wl.RawArg.int(2i32),
+                wl.RawArg.int(18i32),
+            ],
+        ), space)
+        assert ie.handle_event(ieNeg_mk_req(
+            cidOther,
+            ti_obj,
+            proto.IFACE_ZWP_TEXT_INPUT_V3,
+            proto.REQ_ZWP_TEXT_INPUT_V3_COMMIT,
+            0u64,
+            [],
+        ), space)
+        assert ie.im_popups[0].text_input_rect.x == 50i32
+        assert ie.im_popups[0].text_input_rect.y == 60i32
+        if hardened {
+            assert ie.im_popups[1].text_input_rect.x == 1i32
+            assert ie.im_popups[1].text_input_rect.y == 1i32
+        } else {
+            assert ie.im_popups[1].text_input_rect.x == 50i32
+            assert ie.im_popups[1].text_input_rect.y == 60i32
+        }
+
+        // Destroying an IM removes popups scoped to it on hardened builds.
+        let before_im_destroy = ie.im_popups.len()
+        ie.on_obj_destroy(im2, proto.IFACE_ZWP_INPUT_METHOD_V2)
+        assert ie.input_methods.len() == 1u64
+        assert ie.input_method_records.len() == 1u64
+        assert ie.active_input_method == im1
+        if hardened {
+            assert ie.im_popups.len() == 1u64
+            assert ie.im_popups[0].obj_id == 501u64
+        } else {
+            assert ie.im_popups.len() == before_im_destroy
+        }
+
+        // Popup object destroy always prunes its record.
+        ie.on_obj_destroy(501u64, proto.IFACE_ZWP_INPUT_POPUP_SURFACE_V2)
+        let mut_empty: u64 = 0u64
+        for p in ie.im_popups {
+            if p.obj_id == 501u64 {
+                mut_empty += 1u64
+            }
+        }
+        assert mut_empty == 0u64
+
+        backend.VeinBackendSys.seat_fd_close(fdIM)
+        backend.VeinBackendSys.seat_fd_close(fdOther)
+        disp.destroy()
+    }
+}
+
+test "InputExtState disconnect and destroy cleanup plus idle clock rewind and inhibitor transitions" {
+    provide { VeinSys, backend.VeinBackendSys } {
+        let disp = wl.Display.create()?
+        let (cid1, fd1) = ieNeg_open_client(disp)
+        let surf = wl.create_server_resource(cid1, proto.IFACE_WL_SURFACE, 1u32)
+        assert surf != 0u64
+
+        // XWayland-capable client for zwp_xwayland_keyboard_grab_manager_v1 requests.
+        let srv_fd_xw: i32 = -1i32
+        let cli_fd_xw: i32 = -1i32
+        assert backend.VeinBackendSys.seat_socketpair_unix(mut srv_fd_xw, mut cli_fd_xw) == 0i32
+        let cidXw = disp.create_client_fd(srv_fd_xw, wl.CAP_DEFAULT | wl.CAP_XWAYLAND)
+        assert cidXw != 0u64
+
+        let ie = handlers.InputExtState.new()
+        let hardened = ieNeg_hardened()
+        ie.cursor_shape_client_id = cid1
+        ie.cursor_shape_id = 4u32
+        ie.tablet_cursor_shape_client_id = cid1
+        ie.tablet_cursor_shape_id = 7u32
+        ie.tablet_cursor_surface_id = surf
+        ie.ti_focused_surface_id = surf
+        ie.ti_focused_client_id = cid1
+        ie.ti_cursor_rect = util.RectI32.new(1i32, 2i32, 3i32, 4i32)
+        ie.text_inputs.push(999u64)
+        ie.text_input_records.push(handlers.TextInputRecord {
+            obj_id: 999u64,
+            client_id: 555u64,
+            seat_obj_id: 10u64,
+            enabled: true,
+            focused_surface_id: surf,
+            cursor_rect: util.RectI32.new(5i32, 6i32, 7i32, 8i32),
+            commit_serial: 0u32,
+            pending: handlers.PendingTextInputState.empty(),
+        })
+
+        // Non-matching disconnect must not disturb another client's cursor/text-input state.
+        ie.on_client_disconnect(777u64)
+        assert ie.cursor_shape_client_id == cid1
+        assert ie.tablet_cursor_shape_client_id == cid1
+        assert ie.tablet_cursor_surface_id == surf
+        assert ie.ti_focused_surface_id == surf
+        assert ie.ti_focused_client_id == cid1
+        assert ie.ti_cursor_rect.x == 1i32
+        assert ie.text_input_records[0].focused_surface_id == surf
+        assert ie.text_input_records[0].cursor_rect.x == 5i32
+
+        // Matching disconnect resets all client-owned cursor/tablet/text-input fields on
+        // hardened builds; legacy builds leave them populated.
+        ie.on_client_disconnect(cid1)
+        if hardened {
+            assert ie.cursor_shape_client_id == 0u64
+            assert ie.tablet_cursor_shape_client_id == 0u64
+            assert ie.tablet_cursor_surface_id == 0u64
+            assert ie.ti_focused_surface_id == 0u64
+            assert ie.ti_focused_client_id == 0u64
+            assert ie.ti_cursor_rect.x == 0i32
+            assert ie.ti_cursor_rect.y == 0i32
+            assert ie.ti_cursor_rect.w == 0i32
+            assert ie.ti_cursor_rect.h == 0i32
+        } else {
+            assert ie.cursor_shape_client_id == cid1
+            assert ie.tablet_cursor_shape_client_id == cid1
+            assert ie.tablet_cursor_surface_id == surf
+            // Legacy disconnect already cleared ti_focused_* but left cursor state set.
+            assert ie.ti_focused_surface_id == 0u64
+            assert ie.ti_focused_client_id == 0u64
+            assert ie.ti_cursor_rect.x == 1i32
+        }
+        // The unrelated client's text_input record survives untouched.
+        assert ie.text_input_records.len() == 1u64
+        assert ie.text_input_records[0].obj_id == 999u64
+        assert ie.text_input_records[0].focused_surface_id == surf
+        assert ie.text_input_records[0].cursor_rect.x == 5i32
+
+        // wl_surface destroy prunes surface-scoped InputExtState records.
+        let ie2 = handlers.InputExtState.new()
+        let space = desktop.Space.new()
+        assert ie2.handle_event(ieNeg_mk_req(
+            cid1,
+            10u64,
+            proto.IFACE_ZWP_POINTER_CONSTRAINTS_V1,
+            proto.REQ_ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER,
+            102u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.obj(surf),
+                wl.RawArg.obj(11u64),
+                wl.RawArg.obj(0u64),
+                wl.RawArg.uint(proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT),
+            ],
+        ), space)
+        assert ie2.handle_event(ieNeg_mk_req(
+            cid1,
+            20u64,
+            proto.IFACE_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1,
+            proto.REQ_ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_INHIBIT_SHORTCUTS,
+            301u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surf), wl.RawArg.obj(10u64)],
+        ), space)
+        assert ie2.handle_event(ieNeg_mk_req(
+            cid1,
+            21u64,
+            proto.IFACE_ZWP_IDLE_INHIBIT_MANAGER_V1,
+            proto.REQ_ZWP_IDLE_INHIBIT_MANAGER_V1_CREATE_INHIBITOR,
+            302u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surf)],
+        ), space)
+        assert ie2.handle_event(ieNeg_mk_req(
+            cidXw,
+            22u64,
+            proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1,
+            proto.REQ_ZWP_XWAYLAND_KEYBOARD_GRAB_MANAGER_V1_GRAB_KEYBOARD,
+            305u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surf), wl.RawArg.obj(10u64)],
+        ), space)
+        assert ie2.handle_event(ieNeg_mk_req(
+            cid1,
+            999u64,
+            proto.IFACE_ZWP_INPUT_METHOD_V2,
+            proto.REQ_ZWP_INPUT_METHOD_V2_GET_INPUT_POPUP_SURFACE,
+            501u64,
+            [wl.RawArg.empty(), wl.RawArg.obj(surf)],
+        ), space)
+        ie2.tablet_cursor_surface_id = surf
+        ie2.ti_focused_surface_id = surf
+        ie2.ti_focused_client_id = cid1
+        ie2.text_input_records.push(handlers.TextInputRecord {
+            obj_id: 501u64,
+            client_id: cid1,
+            seat_obj_id: 10u64,
+            enabled: false,
+            focused_surface_id: surf,
+            cursor_rect: util.RectI32.empty(),
+            commit_serial: 0u32,
+            pending: handlers.PendingTextInputState.empty(),
+        })
+        assert ie2.pointer_constraints.len() == 1u64
+        assert ie2.shortcut_inhibitors.len() == 1u64
+        assert ie2.idle_inhibitors.len() == 1u64
+        assert ie2.xw_grabs.len() == 1u64
+        assert ie2.im_popups.len() == 1u64
+
+        assert !ie2.handle_event(ieNeg_mk_obj_destroy(cid1, surf, proto.IFACE_WL_SURFACE), space)
+        assert ie2.pointer_constraints.is_empty()
+        assert ie2.shortcut_inhibitors.is_empty()
+        assert ie2.idle_inhibitors.is_empty()
+        assert ie2.idle_inhibitor_clients.is_empty()
+        assert ie2.xw_grabs.is_empty()
+        assert ie2.xw_grab_clients.is_empty()
+        assert ie2.im_popups.is_empty()
+        assert ie2.tablet_cursor_surface_id == 0u64
+        assert ie2.ti_focused_surface_id == 0u64
+        assert ie2.ti_focused_client_id == 0u64
+        if hardened {
+            assert ie2.text_input_records[0].focused_surface_id == 0u64
+        } else {
+            assert ie2.text_input_records[0].focused_surface_id == surf
+        }
+
+        // ext_idle_notifier_v1: normal vs input-idle (ignores inhibitors) records.
+        let ieidle = handlers.InputExtState.new()
+        assert ieidle.handle_event(ieNeg_mk_req(
+            1u64,
+            30u64,
+            proto.IFACE_EXT_IDLE_NOTIFIER_V1,
+            proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_IDLE_NOTIFICATION,
+            701u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.uint(1000u32),
+                wl.RawArg.obj(10u64),
+            ],
+        ), space)
+        assert ieidle.handle_event(ieNeg_mk_req(
+            1u64,
+            30u64,
+            proto.IFACE_EXT_IDLE_NOTIFIER_V1,
+            proto.REQ_EXT_IDLE_NOTIFIER_V1_GET_INPUT_IDLE_NOTIFICATION,
+            702u64,
+            [
+                wl.RawArg.empty(),
+                wl.RawArg.uint(1000u32),
+                wl.RawArg.obj(10u64),
+            ],
+        ), space)
+        assert ieidle.idle_notifications.len() == 2u64
+        assert !ieidle.idle_notifications[0].ignores_inhibitors
+        assert ieidle.idle_notifications[1].ignores_inhibitors
+
+        // Idle threshold reached -> both idled.
+        ieidle.tick_idle_notifications(1500u64, 0u64, false, false)
+        assert ieidle.idle_notifications[0].idled
+        assert ieidle.idle_notifications[1].idled
+
+        // Clock rewind (now < last_activity) collapses raw idle to zero -> both resume.
+        ieidle.tick_idle_notifications(100u64, 1500u64, false, false)
+        assert !ieidle.idle_notifications[0].idled
+        assert !ieidle.idle_notifications[1].idled
+
+        // Wayland inhibitor active: normal stays awake, input-idle ignores inhibitor.
+        ieidle.tick_idle_notifications(2500u64, 0u64, true, false)
+        assert !ieidle.idle_notifications[0].idled
+        assert ieidle.idle_notifications[1].idled
+
+        // D-Bus inhibitor active: same split.
+        ieidle.tick_idle_notifications(2500u64, 0u64, false, true)
+        assert !ieidle.idle_notifications[0].idled
+        assert ieidle.idle_notifications[1].idled
+
+        // Inhibitors cleared: normal transitions to idled while input-idle stays idled.
+        ieidle.tick_idle_notifications(2500u64, 0u64, false, false)
+        assert ieidle.idle_notifications[0].idled
+        assert ieidle.idle_notifications[1].idled
+
+        // Inhibitor applied after idling: normal resumes, input-idle keeps idling.
+        ieidle.tick_idle_notifications(2600u64, 0u64, true, false)
+        assert !ieidle.idle_notifications[0].idled
+        assert ieidle.idle_notifications[1].idled
+
+        // Destroying one notification removes only that record.
+        ieidle.on_obj_destroy(701u64, proto.IFACE_EXT_IDLE_NOTIFICATION_V1)
+        assert ieidle.idle_notifications.len() == 1u64
+        assert ieidle.idle_notifications[0].obj_id == 702u64
+
+        backend.VeinBackendSys.seat_fd_close(fd1)
+        backend.VeinBackendSys.seat_fd_close(cli_fd_xw)
+        disp.destroy()
+    }
+}

@@ -1,0 +1,1243 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// XWayland bridge / input runtime unit tests.
+///
+/// Covers:
+/// 1. CLIPBOARD/PRIMARY bridge publication, dedup, ownership isolation, history,
+///    X11 selection sync, clear, and IPC `clipboard.forget`.
+/// 2. Real pipe-backed source reads: MIME selection, O_NONBLOCK multi-chunk
+///    assembly, EOF publish, `src_obj == 0` clear fallback, timeout/error guards,
+///    SEL_MAX_BYTES cap, and per-selection (`is_primary`) isolation.
+/// 3. X11 focus rule matching, `has_no_focus_rule`, `ipc_pressed_flag` decoding,
+///    and IPC `view.focus` runtime updates.
+/// 4. Pointer enter serial tracking / warp serial validation and geometry helpers
+///    (`hint_target`, `snap_point_to_rects`, `clamp_to_outputs`).
+/// 5. Crash recovery on `EV_CLIENT_DISCONNECT` and dead-X11 handle pruning from
+///    `sync_x11_selections`.
+namespace artery.runtime
+
+priv fn xw_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn xw_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.view_of().to_vec()
+}
+
+priv fn xw_clip_mimes() -> Vec<str> {
+    ["text/plain;charset=utf-8", "text/html"]
+}
+
+priv fn xw_empty_wm() -> vein.xwayland.X11Wm {
+    vein.xwayland.X11Wm {
+        handle: 0u64,
+        root: 1u32,
+        wm_window: 2u32,
+        client_scale: 1i32,
+        publish_xsettings: false,
+        xsettings_serial: 0u32,
+        focus: .None,
+        keyboard_grabbed_win: 0u32,
+        auto_focus_on_map: true,
+        locked: false,
+        windows: [],
+        selection: vein.xwayland.SelectionBridgeState.new(),
+        pending_activations: [],
+        pending_parent_changes: [],
+        pending_props_changes: [],
+    }
+}
+
+priv fn xw_new_runtime() -> ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    ArteryRuntime {
+        display,
+        socket_name: "wayland-test-xw-bridge",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn xw_destroy_runtime(move rt: ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn xw_req_ev(
+    client_id: u64,
+    obj_id: u64,
+    new_obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.new_obj_id = new_obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn xw_disconnect_ev(client_id: u64) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_CLIENT_DISCONNECT
+    raw.client_id = client_id
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn xw_surface_commit_buf(mut rt: ArteryRuntime, surf_id: u64, client_id: u64, w: i32, h: i32) {
+    let st = vein.compositor.SurfaceState.new(surf_id, client_id)
+    st.current.buffer_size = vein.util.SizeI32.new(w, h)
+    st.current.buffer_scale = 1i32
+    rt.compositor.surfaces.insert(surf_id, move st)
+    rt.lc.surface_has_committed_buf.insert(surf_id, true)
+}
+
+priv fn xw_pipe_pair() -> (i32, i32) needs { vein.xwayland.VeinXwaylandSys } {
+    let rfd: i32 = -1i32
+    let wfd: i32 = -1i32
+    let rc = vein.xwayland.VeinXwaylandSys.pipe(mut rfd, mut wfd)
+    if rc != 0i32 {
+        return (-1i32, -1i32)
+    }
+    (rfd, wfd)
+}
+
+priv fn xw_close_fd(fd: i32) needs { artery.sys.ArterySys } {
+    if fd >= 0i32 {
+        let _ = artery.sys.ArterySys.fd_close(fd)
+    }
+}
+
+priv fn xw_close_vein_fd(fd: i32) needs { vein.xwayland.VeinXwaylandSys } {
+    if fd >= 0i32 {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+    }
+}
+
+priv struct XwWirePacket {
+    pub bytes: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+priv fn xw_recv_wire(client_fd: i32) -> XwWirePacket needs { artery.sys.ArterySys } {
+    let raw: Vec<u8> = []
+    let fds: Vec<i32> = []
+    let scratch: [u8; 4096] = [0; 4096]
+    let recv_fds: [i32; 16] = [-1i32; 16]
+    let recv_n: [u32; 1] = [0u32]
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let _ = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 50i32)
+    loop {
+        recv_n[0] = 0u32
+        let n = artery.sys.ArterySys.fd_recv_with_fds(
+            client_fd,
+            mut scratch,
+            4096u64,
+            mut recv_fds,
+            16u32,
+            mut recv_n,
+        )
+        if n <= 0 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+        for fi in 0..recv_n[0].to_u64() {
+            let f = recv_fds[fi]
+            if f >= 0i32 {
+                fds.push(f)
+            }
+        }
+    }
+    XwWirePacket { bytes: raw, fds }
+}
+
+priv fn xw_wire_opcode(raw: [u8]) -> u32 {
+    if raw.len() < 8u64 {
+        return 0xffff_ffffu32
+    }
+    xw_read_u32_le(raw, 4u64) & 0xffffu32
+}
+
+priv fn xw_wire_mime(raw: [u8]) -> str {
+    if raw.len() < 12u64 {
+        return ""
+    }
+    let word1 = xw_read_u32_le(raw, 4u64)
+    let size = (word1 >> 16u32).to_u64()
+    if size < 12u64 || size > raw.len() {
+        return ""
+    }
+    let slen = xw_read_u32_le(raw, 8u64).to_u64()
+    if slen == 0u64 || 8u64 + slen > size {
+        return ""
+    }
+    let strlen = slen - 1u64
+    if strlen == 0u64 || 12u64 + strlen > raw.len() {
+        return ""
+    }
+    std.text.from_utf8_slice(raw[12u64..12u64 + strlen]) ?? ""
+}
+
+priv fn xw_handle_set_selection(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    client_id: u64,
+    dev_obj: u64,
+    src_obj: u64,
+    is_primary: bool,
+    now_ms: u64,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let iface = if is_primary {
+        vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1
+    } else {
+        vein.proto.IFACE_WL_DATA_DEVICE
+    }
+    let opcode = if is_primary {
+        vein.proto.REQ_ZWP_PRIMARY_SELECTION_DEVICE_V1_SET_SELECTION
+    } else {
+        vein.proto.REQ_WL_DATA_DEVICE_SET_SELECTION
+    }
+    let _ = rt.handle_xwayland_wl_event(
+        mut state,
+        xw_req_ev(
+            client_id,
+            dev_obj,
+            0u64,
+            iface,
+            opcode,
+            [vein.wl.RawArg.obj(src_obj), vein.wl.RawArg.uint(0u32)],
+        ),
+        now_ms,
+    )
+}
+
+priv fn xw_try_warp(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    surf_id: u64,
+    ptr_obj: u64,
+    client_id: u64,
+    serial: u32,
+    lx: i32,
+    ly: i32,
+    now_ms: u64,
+) -> (f64, f64) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let _ = rt.handle_xwayland_wl_event(
+        mut state,
+        xw_req_ev(
+            client_id,
+            701u64,
+            0u64,
+            vein.proto.IFACE_WP_POINTER_WARP_V1,
+            vein.proto.REQ_WP_POINTER_WARP_V1_WARP_POINTER,
+            [
+                vein.wl.RawArg.obj(surf_id),
+                vein.wl.RawArg.obj(ptr_obj),
+                vein.wl.RawArg.fixed_raw(lx * 256i32),
+                vein.wl.RawArg.fixed_raw(ly * 256i32),
+                vein.wl.RawArg.uint(serial),
+            ],
+        ),
+        now_ms,
+    )
+    (state.input.pointer_x, state.input.pointer_y)
+}
+
+test "xwayland clipboard/primary bridge dedup, ownership isolation, history, sync, clear, and forget" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = xw_new_runtime()?
+        let state = artery.tests.new_test_state()
+        rt.x11wm = .Some(xw_empty_wm())
+
+        let clip_mimes: Vec<str> = ["text/plain;charset=utf-8", "text/html"]
+        rt.publish_clipboard_bytes(false, clip_mimes.clone(), xw_bytes("hello"), false, false)
+        assert rt.xw.clip_active
+        assert !rt.xw.clip_is_x11
+        assert rt.xw.wl_clip_bytes == xw_bytes("hello")
+        assert rt.xw.wl_clip_mimes == clip_mimes
+        assert rt.xw.clip_history.len() == 1u64
+        assert rt.xw.clip_history[0].id == 1u64
+        assert rt.xw.clip_history[0].mime == "text/plain;charset=utf-8"
+        assert rt.xw.clip_history[0].text == "hello"
+        assert rt.xw.next_clip_id == 2u64
+        assert !rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes.is_empty()
+        if rt.x11wm is .Some(wm) {
+            assert wm.selection.wayland_clipboard_mimes == clip_mimes
+            assert wm.selection.pending_wl_data_bytes == xw_bytes("hello")
+            assert !wm.selection.x11_owns_clipboard
+        } else {
+            assert false
+        }
+
+        // Duplicate publication is ignored (including history append).
+        rt.publish_clipboard_bytes(false, clip_mimes.clone(), xw_bytes("hello"), false, false)
+        assert rt.xw.clip_history.len() == 1u64
+
+        // PRIMARY publication is stored separately and does not touch clip_is_x11.
+        let prim_mimes: Vec<str> = ["text/plain"]
+        rt.publish_clipboard_bytes(true, prim_mimes.clone(), xw_bytes("prim"), true, false)
+        assert rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes == xw_bytes("prim")
+        assert rt.xw.wl_primary_mimes == prim_mimes
+        assert rt.xw.clip_history.len() == 1u64
+        assert !rt.xw.clip_is_x11
+        assert rt.xw.wl_clip_bytes == xw_bytes("hello")
+
+        // X11-origin CLIPBOARD marks ownership; later PRIMARY updates leave it intact.
+        rt.publish_clipboard_bytes(false, clip_mimes.clone(), xw_bytes("x11clip"), true, false)
+        assert rt.xw.clip_is_x11
+        assert rt.xw.clip_history.len() == 2u64
+        let prim2_mimes: Vec<str> = ["text/html"]
+        rt.publish_clipboard_bytes(true, prim2_mimes, xw_bytes("prim-x11"), true, false)
+        assert rt.xw.clip_is_x11
+        assert rt.xw.wl_clip_bytes == xw_bytes("x11clip")
+
+        // Wayland-origin PRIMARY notifies X11 without clobbering CLIPBOARD ownership.
+        rt.publish_clipboard_bytes(true, prim_mimes.clone(), xw_bytes("prim2"), false, false)
+        assert rt.xw.clip_is_x11
+        if rt.x11wm is .Some(wm) {
+            assert wm.selection.wayland_primary_mimes == prim_mimes
+            assert wm.selection.pending_wl_primary_bytes == xw_bytes("prim2")
+        } else {
+            assert false
+        }
+
+        // History: empty bytes are skipped; >64 entries prune to the newest 64.
+        rt.xw.clip_history = []
+        rt.xw.next_clip_id = 1u64
+        let empty_bytes: Vec<u8> = []
+        rt.publish_clipboard_bytes(false, xw_clip_mimes(), empty_bytes, false, false)
+        assert rt.xw.clip_history.is_empty()
+        for i in 0..70u64 {
+            let entry = "entry-$i"
+            rt.publish_clipboard_bytes(false, xw_clip_mimes(), xw_bytes(entry), false, false)
+        }
+        assert rt.xw.clip_history.len() == 64u64
+        assert rt.xw.clip_history[0].id == 7u64
+        assert rt.xw.clip_history[0].text == "entry-6"
+        assert rt.xw.clip_history[63].id == 70u64
+        assert rt.xw.clip_history[63].text == "entry-69"
+
+        // X11 CLIPBOARD change sync publishes and caps history; clear wipes SelectionState.
+        let wm_sync = xw_empty_wm()
+        wm_sync.selection.x11_clipboard_changed = true
+        wm_sync.selection.x11_clipboard_bytes = xw_bytes("fromx11sync")
+        wm_sync.selection.x11_clipboard_mimes = clip_mimes.clone()
+        rt.x11wm = .Some(move wm_sync)
+        rt.sync_x11_selections(false)
+        assert rt.xw.wl_clip_bytes == xw_bytes("fromx11sync")
+        assert rt.xw.wl_clip_mimes == clip_mimes
+        assert rt.xw.clip_is_x11
+        assert rt.xw.clip_history.len() == 64u64
+        assert rt.xw.clip_history[63].text == "fromx11sync"
+        if rt.x11wm is .Some(wm) {
+            assert !wm.selection.x11_clipboard_changed
+            assert !wm.selection.x11_clipboard_cleared
+        } else {
+            assert false
+        }
+
+        let wm_clear = xw_empty_wm()
+        wm_clear.selection.x11_clipboard_cleared = true
+        let old_mimes: Vec<str> = ["text/plain"]
+        rt.handlers.selection.clipboard_internal = true
+        rt.handlers.selection.clipboard_internal_mimes = old_mimes
+        rt.x11wm = .Some(move wm_clear)
+        rt.sync_x11_selections(false)
+        assert !rt.xw.clip_active
+        assert !rt.xw.clip_is_x11
+        assert rt.xw.wl_clip_bytes.is_empty()
+        assert rt.xw.wl_clip_mimes.is_empty()
+        assert !rt.handlers.selection.clipboard_internal
+        assert rt.handlers.selection.clipboard_internal_mimes.is_empty()
+
+        // X11 PRIMARY change/clear are independent of CLIPBOARD.
+        let wm_prim = xw_empty_wm()
+        wm_prim.selection.x11_primary_changed = true
+        wm_prim.selection.x11_primary_bytes = xw_bytes("x11prim")
+        wm_prim.selection.x11_primary_mimes = prim_mimes.clone()
+        rt.x11wm = .Some(move wm_prim)
+        rt.sync_x11_selections(false)
+        assert rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes == xw_bytes("x11prim")
+        assert rt.xw.wl_primary_mimes == prim_mimes
+
+        let wm_prim_clear = xw_empty_wm()
+        wm_prim_clear.selection.x11_primary_cleared = true
+        rt.x11wm = .Some(move wm_prim_clear)
+        rt.sync_x11_selections(false)
+        assert !rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes.is_empty()
+        assert rt.xw.wl_primary_mimes.is_empty()
+
+        // Runtime clear_clipboard isolates selections and notifies X11 bridge state.
+        rt.publish_clipboard_bytes(false, clip_mimes.clone(), xw_bytes("keep"), false, false)
+        rt.publish_clipboard_bytes(true, prim_mimes.clone(), xw_bytes("keep-prim"), false, false)
+        rt.clear_clipboard(false)
+        assert !rt.xw.clip_active
+        assert !rt.xw.clip_is_x11
+        assert rt.xw.wl_clip_bytes.is_empty()
+        assert rt.xw.wl_clip_mimes.is_empty()
+        assert rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes == xw_bytes("keep-prim")
+        if rt.x11wm is .Some(wm) {
+            assert wm.selection.wayland_clipboard_mimes.is_empty()
+            assert wm.selection.pending_wl_data_bytes.is_empty()
+            assert !wm.selection.x11_owns_clipboard
+        } else {
+            assert false
+        }
+        rt.clear_clipboard(true)
+        assert !rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes.is_empty()
+        assert rt.xw.wl_primary_mimes.is_empty()
+        if rt.x11wm is .Some(wm) {
+            assert wm.selection.wayland_primary_mimes.is_empty()
+            assert wm.selection.pending_wl_primary_bytes.is_empty()
+        } else {
+            assert false
+        }
+
+        // IPC clipboard.forget clears CLIPBOARD state and history.
+        rt.publish_clipboard_bytes(false, clip_mimes.clone(), xw_bytes("forget-me"), false, false)
+        rt.publish_clipboard_bytes(true, prim_mimes.clone(), xw_bytes("forget-prim"), false, false)
+        assert !rt.xw.clip_history.is_empty()
+        rt.handle_ipc_xwayland(mut state, 0u64, "{\"type\":\"clipboard.forget\"}", 500u64)
+        assert !rt.xw.clip_active
+        assert rt.xw.wl_clip_bytes.is_empty()
+        assert rt.xw.wl_clip_mimes.is_empty()
+        assert rt.xw.clip_history.is_empty()
+
+        xw_destroy_runtime(move rt)
+    }
+}
+
+test "xwayland source read pipes select MIME, assemble chunks, publish on EOF, and isolate selections" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = xw_new_runtime()?
+        let state = artery.tests.new_test_state()
+        rt.x11wm = .Some(xw_empty_wm())
+        rt.xw.xw_client_id = 0u64
+
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = rt.display.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+        assert cid != 0u64
+        let client_fd = fds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+
+        // Clipboard source preferring UTF-8 over an HTTP MIME; real pipe fd is
+        // delivered on the Wayland socket and assembled across two chunks.
+        let src1 = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_SOURCE, 1u32)
+        assert src1 != 0u64
+        let mimes1: Vec<str> = ["text/html", "text/plain;charset=utf-8"]
+        rt.handlers.selection.sources.push(vein.handlers.DataSourceRecord {
+            obj_id: src1, client_id: cid, iface_idx: vein.proto.IFACE_WL_DATA_SOURCE,
+            mimes: mimes1.clone(), dnd_actions: 0u32, used: false,
+        })
+        xw_handle_set_selection(mut rt, mut state, cid, 0u64, src1, false, 100u64)
+        assert rt.xw.pending_reads.len() == 1u64
+        assert rt.xw.pending_reads[0].fd >= 0i32
+        assert !rt.xw.pending_reads[0].is_primary
+        assert rt.xw.pending_reads[0].started_ms == 100u64
+        assert rt.xw.pending_reads[0].mimes == mimes1
+
+        let pkt1 = xw_recv_wire(client_fd)
+        assert pkt1.fds.len() == 1u64
+        assert pkt1.bytes.len() >= 12u64
+        assert xw_wire_opcode(pkt1.bytes.view_of()) == vein.proto.EV_WL_DATA_SOURCE_SEND
+        assert xw_wire_mime(pkt1.bytes.view_of()) == "text/plain;charset=utf-8"
+        let wfd1 = pkt1.fds[0]
+        assert wfd1 >= 0i32
+        for i in 1..pkt1.fds.len() {
+            xw_close_fd(pkt1.fds[i])
+        }
+
+        let chunk1 = xw_bytes("hello ")
+        let n1 = artery.sys.ArterySys.fd_write(wfd1, chunk1.view_of(), chunk1.len())
+        assert n1 == 6i64
+        rt.poll_xw_pending_reads(200u64, false)
+        assert rt.xw.pending_reads.len() == 1u64
+        assert rt.xw.pending_reads[0].buf.len() == 6u64
+        assert !rt.xw.clip_active
+        let chunk2 = xw_bytes("world")
+        let n2 = artery.sys.ArterySys.fd_write(wfd1, chunk2.view_of(), chunk2.len())
+        assert n2 == 5i64
+        xw_close_fd(wfd1)
+        rt.poll_xw_pending_reads(300u64, false)
+        assert rt.xw.pending_reads.is_empty()
+        assert rt.xw.clip_active
+        assert !rt.xw.clip_is_x11
+        assert rt.xw.wl_clip_bytes == xw_bytes("hello world")
+        assert rt.xw.wl_clip_mimes == mimes1
+        assert rt.xw.clip_history.len() == 1u64
+        assert rt.xw.clip_history[0].text == "hello world"
+
+        // Non-UTF8 list picks the first offered MIME as fallback.
+        let src2 = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_SOURCE, 1u32)
+        let mimes2: Vec<str> = ["image/png", "text/plain"]
+        rt.handlers.selection.sources.push(vein.handlers.DataSourceRecord {
+            obj_id: src2, client_id: cid, iface_idx: vein.proto.IFACE_WL_DATA_SOURCE,
+            mimes: mimes2.clone(), dnd_actions: 0u32, used: false,
+        })
+        xw_handle_set_selection(mut rt, mut state, cid, 0u64, src2, false, 400u64)
+        let pkt2 = xw_recv_wire(client_fd)
+        assert xw_wire_opcode(pkt2.bytes.view_of()) == vein.proto.EV_WL_DATA_SOURCE_SEND
+        assert xw_wire_mime(pkt2.bytes.view_of()) == "image/png"
+        assert pkt2.fds.len() == 1u64
+        let wfd2 = pkt2.fds[0]
+        let png_bytes = xw_bytes("PNG")
+        let n3 = artery.sys.ArterySys.fd_write(wfd2, png_bytes.view_of(), png_bytes.len())
+        assert n3 == 3i64
+        xw_close_fd(wfd2)
+        rt.poll_xw_pending_reads(500u64, false)
+        assert rt.xw.pending_reads.is_empty()
+        assert rt.xw.wl_clip_bytes == xw_bytes("PNG")
+        assert rt.xw.wl_clip_mimes == mimes2
+        assert rt.xw.clip_is_x11 == false
+
+        // Empty MIME offer falls back to text/plain;charset=utf-8.
+        let src3 = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_SOURCE, 1u32)
+        let empty_mimes: Vec<str> = []
+        rt.handlers.selection.sources.push(vein.handlers.DataSourceRecord {
+            obj_id: src3, client_id: cid, iface_idx: vein.proto.IFACE_WL_DATA_SOURCE,
+            mimes: empty_mimes, dnd_actions: 0u32, used: false,
+        })
+        xw_handle_set_selection(mut rt, mut state, cid, 0u64, src3, false, 600u64)
+        let pkt3 = xw_recv_wire(client_fd)
+        assert xw_wire_mime(pkt3.bytes.view_of()) == "text/plain;charset=utf-8"
+        assert pkt3.fds.len() == 1u64
+        let wfd3 = pkt3.fds[0]
+        let fallback_bytes = xw_bytes("empty")
+        let n4 = artery.sys.ArterySys.fd_write(wfd3, fallback_bytes.view_of(), fallback_bytes.len())
+        assert n4 == 5i64
+        xw_close_fd(wfd3)
+        rt.poll_xw_pending_reads(700u64, false)
+        assert rt.xw.pending_reads.is_empty()
+        assert rt.xw.wl_clip_bytes == xw_bytes("empty")
+        let fallback_mimes: Vec<str> = ["text/plain;charset=utf-8"]
+        assert rt.xw.wl_clip_mimes == fallback_mimes
+
+        // PRIMARY selection read uses a separate pending_reads entry and storage.
+        let src_p = vein.wl.create_server_resource(cid, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1, 1u32)
+        let prim_mimes: Vec<str> = ["text/plain"]
+        rt.handlers.selection.sources.push(vein.handlers.DataSourceRecord {
+            obj_id: src_p, client_id: cid, iface_idx: vein.proto.IFACE_ZWP_PRIMARY_SELECTION_SOURCE_V1,
+            mimes: prim_mimes.clone(), dnd_actions: 0u32, used: false,
+        })
+        xw_handle_set_selection(mut rt, mut state, cid, 0u64, src_p, true, 800u64)
+        assert rt.xw.pending_reads.len() == 1u64
+        assert rt.xw.pending_reads[0].is_primary
+        let pktp = xw_recv_wire(client_fd)
+        assert xw_wire_opcode(pktp.bytes.view_of()) == vein.proto.EV_ZWP_PRIMARY_SELECTION_SOURCE_V1_SEND
+        assert xw_wire_mime(pktp.bytes.view_of()) == "text/plain"
+        assert pktp.fds.len() == 1u64
+        let wfdp = pktp.fds[0]
+        let prim_bytes = xw_bytes("primary-data")
+        let np = artery.sys.ArterySys.fd_write(wfdp, prim_bytes.view_of(), prim_bytes.len())
+        assert np == 12i64
+        xw_close_fd(wfdp)
+        rt.poll_xw_pending_reads(900u64, false)
+        assert rt.xw.pending_reads.is_empty()
+        assert rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes == xw_bytes("primary-data")
+        assert rt.xw.wl_primary_mimes == prim_mimes
+        assert rt.xw.wl_clip_bytes == xw_bytes("empty")
+
+        // src_obj == 0 clears only the targeted selection (CLIPBOARD here).
+        xw_handle_set_selection(mut rt, mut state, cid, 0u64, 0u64, false, 1000u64)
+        assert !rt.xw.clip_active
+        assert rt.xw.wl_clip_bytes.is_empty()
+        assert rt.xw.wl_clip_mimes.is_empty()
+        assert rt.xw.primary_active
+        assert rt.xw.wl_primary_bytes == xw_bytes("primary-data")
+
+        // Timeout boundary (1500ms) keeps partial data pending, then removes it.
+        let (rfd_t, wfd_t) = xw_pipe_pair()
+        assert rfd_t >= 0i32 && wfd_t >= 0i32
+        let tp_bytes = xw_bytes("partial")
+        let nt = artery.sys.ArterySys.fd_write(wfd_t, tp_bytes.view_of(), tp_bytes.len())
+        assert nt == 7i64
+        rt.xw.pending_reads = []
+        rt.xw.pending_reads.push(PendingSourceRead {
+            fd: rfd_t,
+            is_primary: false,
+            mimes: fallback_mimes.clone(),
+            buf: [],
+            started_ms: 1000u64,
+        })
+        rt.poll_xw_pending_reads(2500u64, false)
+        assert rt.xw.pending_reads.len() == 1u64
+        assert rt.xw.pending_reads[0].buf.len() == 7u64
+        rt.poll_xw_pending_reads(2501u64, false)
+        assert rt.xw.pending_reads.is_empty()
+        xw_close_fd(wfd_t)
+
+        // Hard fd error does not publish partial/empty clipboard state.
+        let (rfd_e, wfd_e) = xw_pipe_pair()
+        assert rfd_e >= 0i32 && wfd_e >= 0i32
+        xw_close_vein_fd(rfd_e)
+        let before_err = rt.xw.wl_clip_bytes.clone()
+        rt.xw.pending_reads = []
+        rt.xw.pending_reads.push(PendingSourceRead {
+            fd: rfd_e,
+            is_primary: false,
+            mimes: fallback_mimes.clone(),
+            buf: [],
+            started_ms: 100u64,
+        })
+        rt.poll_xw_pending_reads(120u64, false)
+        assert rt.xw.wl_clip_bytes == before_err
+        xw_close_fd(wfd_e)
+        rt.xw.pending_reads = []
+
+        // SEL_MAX_BYTES cap: extra bytes beyond the buffer ceiling are dropped.
+        let (rfd_cap, wfd_cap) = xw_pipe_pair()
+        assert rfd_cap >= 0i32 && wfd_cap >= 0i32
+        let full_buf: Vec<u8> = std.Vec.filled(vein.xwayland.SEL_MAX_BYTES, 0u8)
+        rt.xw.pending_reads = []
+        rt.xw.pending_reads.push(PendingSourceRead {
+            fd: rfd_cap,
+            is_primary: true,
+            mimes: fallback_mimes.clone(),
+            buf: full_buf,
+            started_ms: 100u64,
+        })
+        let extra = xw_bytes("overflow-bytes")
+        let nx = artery.sys.ArterySys.fd_write(wfd_cap, extra.view_of(), extra.len())
+        assert nx == 14i64
+        rt.poll_xw_pending_reads(200u64, false)
+        assert rt.xw.pending_reads.len() == 1u64
+        assert rt.xw.pending_reads[0].buf.len() == vein.xwayland.SEL_MAX_BYTES
+        xw_close_vein_fd(rfd_cap)
+        xw_close_fd(wfd_cap)
+        rt.xw.pending_reads = []
+
+        // Two pending reads (CLIPBOARD + PRIMARY) complete independently.
+        let (rfd_a, wfd_a) = xw_pipe_pair()
+        let (rfd_b, wfd_b) = xw_pipe_pair()
+        assert rfd_a >= 0i32 && wfd_a >= 0i32 && rfd_b >= 0i32 && wfd_b >= 0i32
+        let ca = xw_bytes("clip-concurrent")
+        let cb = xw_bytes("prim-concurrent")
+        let _ = artery.sys.ArterySys.fd_write(wfd_a, ca.view_of(), ca.len())
+        let _ = artery.sys.ArterySys.fd_write(wfd_b, cb.view_of(), cb.len())
+        xw_close_fd(wfd_a)
+        xw_close_fd(wfd_b)
+        rt.xw.pending_reads = []
+        rt.xw.pending_reads.push(PendingSourceRead {
+            fd: rfd_a, is_primary: false, mimes: fallback_mimes.clone(), buf: [], started_ms: 20u64,
+        })
+        rt.xw.pending_reads.push(PendingSourceRead {
+            fd: rfd_b, is_primary: true, mimes: prim_mimes.clone(), buf: [], started_ms: 20u64,
+        })
+        rt.poll_xw_pending_reads(30u64, false)
+        assert rt.xw.pending_reads.is_empty()
+        assert rt.xw.wl_clip_bytes == xw_bytes("clip-concurrent")
+        assert rt.xw.wl_primary_bytes == xw_bytes("prim-concurrent")
+        assert rt.xw.wl_primary_mimes == prim_mimes
+
+        xw_close_fd(client_fd)
+        xw_destroy_runtime(move rt)
+    }
+}
+
+test "xwayland focus rules, has_no_focus_rule, ipc_pressed_flag, and view.focus runtime updates" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = xw_new_runtime()?
+
+        let no_rules: Vec<artery.config.rules.WindowRule> = []
+        assert x11_rule_allows_focus(no_rules.view_of(), "anything", "", "")
+
+        let rules: Vec<artery.config.rules.WindowRule> = [
+            artery.config.rules.WindowRule { app_id_pattern: .Some("ViewportGrab"), focus: .Some(false) },
+            artery.config.rules.WindowRule { title_pattern: .Some("Password"), focus: .Some(false) },
+            artery.config.rules.WindowRule { app_id_pattern: .Some("Arena"), title_pattern: .Some("Game"), focus: .Some(false) },
+            artery.config.rules.WindowRule { app_id_pattern: .Some("dup"), focus: .Some(true) },
+            artery.config.rules.WindowRule { app_id_pattern: .Some("dup"), focus: .Some(false) },
+            artery.config.rules.WindowRule { app_id_pattern: .Some("skip"), focus: .None },
+            artery.config.rules.WindowRule { app_id_pattern: .Some("skip"), focus: .Some(false) },
+        ]
+
+        // Mixed-case app_id and wm_class matches, default allow, combined patterns.
+        assert !x11_rule_allows_focus(rules.view_of(), "viewportgrab", "", "")
+        assert !x11_rule_allows_focus(rules.view_of(), "other", "VIEWPORTGRAB", "")
+        assert !x11_rule_allows_focus(rules.view_of(), "other", "", "my-password")
+        assert !x11_rule_allows_focus(rules.view_of(), "Arena", "", "Game")
+        assert x11_rule_allows_focus(rules.view_of(), "Arena", "", "Other")
+        assert x11_rule_allows_focus(rules.view_of(), "unmatched", "wm", "title")
+
+        // First matching focus rule wins; a matching rule with focus=None is skipped.
+        assert x11_rule_allows_focus(rules.view_of(), "dup", "", "")
+        assert !x11_rule_allows_focus(rules.view_of(), "skip", "", "")
+
+        // configure_xwayland_from_config derives has_no_focus_rule and scaling.
+        rt.configure_xwayland_from_config(artery.config.ConfigFile {})
+        assert !rt.xw.has_no_focus_rule
+        assert rt.xw.client_scale == 1i32
+        assert rt.xw.dpi == 0i32
+        assert !rt.xw.publish_xsettings
+
+        let rule_yes: Vec<artery.config.rules.WindowRule> = [
+            artery.config.rules.WindowRule { app_id_pattern: .Some("x"), focus: .Some(true) },
+            artery.config.rules.WindowRule { app_id_pattern: .Some("blocked"), focus: .Some(false) },
+        ]
+        rt.configure_xwayland_from_config(artery.config.ConfigFile { rules: rule_yes })
+        assert rt.xw.has_no_focus_rule
+
+        rt.configure_xwayland_from_config(artery.config.ConfigFile { xwayland_scale: .Some(2.0) })
+        assert rt.xw.client_scale == 2i32
+        assert rt.xw.dpi == 192i32
+        assert rt.xw.publish_xsettings
+        assert !rt.xw.has_no_focus_rule
+
+        for o in mut rt.space.outputs {
+            if o.id == 1u64 {
+                o.scale = 2i32
+            }
+        }
+        rt.configure_xwayland_from_config(artery.config.ConfigFile { xwayland_scale_auto: true })
+        assert rt.xw.client_scale == 2i32
+        assert rt.xw.dpi == 192i32
+        assert rt.xw.publish_xsettings
+
+        // ipc_pressed_flag: explicit bool wins; state strings map pressed/released.
+        assert ipc_pressed_flag(.Some(true), .None) is .Some(true)
+        assert ipc_pressed_flag(.Some(false), .Some("pressed")) is .Some(false)
+        assert ipc_pressed_flag(.None, .Some("pressed")) is .Some(true)
+        assert ipc_pressed_flag(.None, .Some("released")) is .Some(false)
+        assert ipc_pressed_flag(.None, .None) is .None
+
+        // IPC view.focus updates runtime focus state and X11 WM focus target.
+        let state = artery.tests.new_test_state()
+        rt.x11wm = .Some(xw_empty_wm())
+        let r1 = artery.state.views.Rect { x: 0, y: 0, width: 640, height: 480 }
+        let xvid = artery.tests.add_placed_view(mut state, 701u64, "xapp", "X Window", r1, true)
+        if state.views.find_index(xvid) is .Some(idx) {
+            state.views.items[idx].x11_win = 77u32
+        } else {
+            assert false
+        }
+        rt.handle_ipc_xwayland(mut state, 0u64, "{\"type\":\"view.focus\",\"id\":$xvid}", 10u64)
+        assert rt.xw.last_focused_view_id == xvid
+        assert rt.focused_wl_surface == 701u64
+        assert rt.xw.last_kbd_surface == 701u64
+        if rt.x11wm is .Some(wm) {
+            assert wm.focus == vein.xwayland.FocusTarget.X11 { window: 77u32 }
+        } else {
+            assert false
+        }
+
+        let r2 = artery.state.views.Rect { x: 700, y: 0, width: 640, height: 480 }
+        let wvid = artery.tests.add_placed_view(mut state, 702u64, "wapp", "Wayland Window", r2, false)
+        rt.handle_ipc_xwayland(mut state, 0u64, "{\"type\":\"view.focus\",\"id\":$wvid}", 20u64)
+        assert rt.xw.last_focused_view_id == wvid
+        assert rt.focused_wl_surface == 701u64
+        if rt.x11wm is .Some(wm) {
+            assert wm.focus == vein.xwayland.FocusTarget.None
+        } else {
+            assert false
+        }
+
+        // Unknown view id is ignored without clobbering last_focused_view_id.
+        rt.handle_ipc_xwayland(mut state, 0u64, "{\"type\":\"view.focus\",\"id\":9999}", 30u64)
+        assert rt.xw.last_focused_view_id == wvid
+
+        xw_destroy_runtime(move rt)
+    }
+}
+
+test "xwayland pointer enter serials validate per pointer/client and clear without clobbering other clients" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = xw_new_runtime()?
+        let state = artery.tests.new_test_state()
+        let ptr_a: u64 = 11u64
+        let ptr_b: u64 = 12u64
+        let cid_a: u64 = 21u64
+        let cid_b: u64 = 22u64
+
+        // Serial zero never records.
+        rt.note_pointer_enter_serial(ptr_a, cid_a, 0u32)
+        assert rt.xw.pointer_enter_serial == 0u32
+        assert rt.xw.last_ptr_enter_serial_by_ptr.lookup(ptr_a) is .None
+        assert rt.xw.last_ptr_enter_serial_by_client.lookup(cid_a) is .None
+
+        rt.note_pointer_enter_serial(ptr_a, cid_a, 10u32)
+        rt.note_pointer_enter_serial(ptr_b, cid_b, 20u32)
+        assert rt.xw.pointer_enter_serial == 20u32
+        assert rt.xw.last_ptr_enter_serial_by_ptr.get_cloned(ptr_a) == .Some(10u32)
+        assert rt.xw.last_ptr_enter_serial_by_ptr.get_cloned(ptr_b) == .Some(20u32)
+        assert rt.xw.last_ptr_enter_serial_by_client.get_cloned(cid_a) == .Some(10u32)
+        assert rt.xw.last_ptr_enter_serial_by_client.get_cloned(cid_b) == .Some(20u32)
+
+        // Exercise warp serial gating through the public warp_pointer handler.
+        let surf_id: u64 = 700u64
+        let warp_rect = artery.state.views.Rect { x: 100, y: 100, width: 800, height: 600 }
+        let _ = artery.tests.add_placed_view(mut state, surf_id, "app", "Warp", warp_rect, false)
+        xw_surface_commit_buf(mut rt, surf_id, 0u64, 800i32, 600i32)
+        rt.pointer_wl_surface = surf_id
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+
+        // Zero serial is always rejected.
+        let (z_x, z_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, cid_a, 0u32, 200i32, 150i32, 10u64)
+        assert z_x == 150.0 && z_y == 150.0
+
+        // Per-pointer entry matches (ptr_a, cid_a, 10) and rejects 20.
+        let (a_x, a_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, cid_a, 10u32, 200i32, 150i32, 11u64)
+        assert a_x == 300.0 && a_y == 250.0
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        let (aw_x, aw_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, cid_a, 20u32, 200i32, 150i32, 12u64)
+        assert aw_x == 150.0 && aw_y == 150.0
+
+        // Noting ptr_b did not clobber ptr_a's stored serial.
+        let (a2_x, a2_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, 0u64, 10u32, 200i32, 150i32, 13u64)
+        assert a2_x == 300.0 && a2_y == 250.0
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        let (a2w_x, a2w_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, 0u64, 20u32, 200i32, 150i32, 14u64)
+        assert a2w_x == 150.0 && a2w_y == 150.0
+
+        // Per-client fallback with ptr_obj=0 validates each client independently.
+        let (c_x, c_y) = xw_try_warp(mut rt, mut state, surf_id, 0u64, cid_a, 10u32, 200i32, 150i32, 15u64)
+        assert c_x == 300.0 && c_y == 250.0
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        let (cw_x, cw_y) = xw_try_warp(mut rt, mut state, surf_id, 0u64, cid_a, 20u32, 200i32, 150i32, 16u64)
+        assert cw_x == 150.0 && cw_y == 150.0
+        let (cb_x, cb_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_b, cid_b, 20u32, 200i32, 150i32, 17u64)
+        assert cb_x == 300.0 && cb_y == 250.0
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        let (cbw_x, cbw_y) = xw_try_warp(mut rt, mut state, surf_id, 0u64, cid_b, 10u32, 200i32, 150i32, 18u64)
+        assert cbw_x == 150.0 && cbw_y == 150.0
+
+        // Pointer-keyed lookup takes precedence over another client's serial.
+        rt.note_pointer_enter_serial(ptr_a, cid_b, 30u32)
+        assert rt.xw.last_ptr_enter_serial_by_ptr.get_cloned(ptr_a) == .Some(30u32)
+        let (p_x, p_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, cid_a, 10u32, 200i32, 150i32, 19u64)
+        assert p_x == 150.0 && p_y == 150.0
+        let (p2_x, p2_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, cid_b, 30u32, 200i32, 150i32, 20u64)
+        assert p2_x == 300.0 && p2_y == 250.0
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        rt.note_pointer_enter_serial(ptr_a, cid_a, 10u32)
+        rt.note_pointer_enter_serial(ptr_b, cid_b, 20u32)
+
+        // Clearing ptr_a zeros its entries but preserves ptr_b's remaining global serial and mappings.
+        rt.clear_pointer_enter_serial(ptr_a, cid_a)
+        assert rt.xw.pointer_enter_serial == 20u32
+        assert rt.xw.last_ptr_enter_serial_by_ptr.get_cloned(ptr_a) == .Some(0u32)
+        assert rt.xw.last_ptr_enter_serial_by_client.get_cloned(cid_a) == .Some(0u32)
+        let (cl_x, cl_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_a, cid_a, 10u32, 200i32, 150i32, 21u64)
+        assert cl_x == 150.0 && cl_y == 150.0
+        let (cl0_x, cl0_y) = xw_try_warp(mut rt, mut state, surf_id, 0u64, cid_a, 10u32, 200i32, 150i32, 22u64)
+        assert cl0_x == 150.0 && cl0_y == 150.0
+        assert rt.xw.last_ptr_enter_serial_by_ptr.get_cloned(ptr_b) == .Some(20u32)
+        assert rt.xw.last_ptr_enter_serial_by_client.get_cloned(cid_b) == .Some(20u32)
+        let (b_x, b_y) = xw_try_warp(mut rt, mut state, surf_id, ptr_b, cid_b, 20u32, 200i32, 150i32, 23u64)
+        assert b_x == 300.0 && b_y == 250.0
+
+        xw_destroy_runtime(move rt)
+    }
+}
+
+test "xwayland geometry helpers clamp hints, snap disjoint rects, and fall back across outputs" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = xw_new_runtime()?
+        let state = artery.tests.new_test_state()
+
+        // snap_point_to_rects: inside unchanged, nearest edge across disjoint rects.
+        let snap_rects: Vec<vein.util.RectI32> = [
+            vein.util.RectI32.new(0i32, 0i32, 100i32, 100i32),
+            vein.util.RectI32.new(200i32, 0i32, 100i32, 100i32),
+        ]
+        let (sx0, sy0) = snap_point_to_rects(snap_rects.view_of(), 0.0, 0.0, 1.0, 50.0, 50.0)
+        assert sx0 == 50.0 && sy0 == 50.0
+        let (sx1, sy1) = snap_point_to_rects(snap_rects.view_of(), 0.0, 0.0, 1.0, 150.0, 50.0)
+        assert sx1 == 200.0 && sy1 == 50.0
+        let (sx2, sy2) = snap_point_to_rects(snap_rects.view_of(), 0.0, 0.0, 1.0, 200.0, 150.0)
+        assert sx2 == 200.0 && sy2 == 99.0
+        let empty_snap: Vec<vein.util.RectI32> = []
+        let (ex, ey) = snap_point_to_rects(empty_snap.view_of(), 0.0, 0.0, 1.0, 7.0, 8.0)
+        assert ex == 7.0 && ey == 8.0
+        let zero_rects: Vec<vein.util.RectI32> = [vein.util.RectI32.new(0i32, 0i32, 0i32, 0i32)]
+        let (zx, zy) = snap_point_to_rects(zero_rects.view_of(), 0.0, 0.0, 1.0, 9.0, 10.0)
+        assert zx == 9.0 && zy == 10.0
+        // Offset + scale clamping.
+        let scaled_rects: Vec<vein.util.RectI32> = [vein.util.RectI32.new(1i32, 1i32, 2i32, 2i32)]
+        let (ox_s, oy_s) = snap_point_to_rects(scaled_rects.view_of(), 10.0, 20.0, 2.0, 100.0, 100.0)
+        assert ox_s == 15.0 && oy_s == 25.0
+
+        // hint_target through locked_pointer.set_cursor_position_hint:
+        // valid, out-of-bounds, locked session, and missing surface size fail closed.
+        let surf_id: u64 = 900u64
+        let hint_rect = artery.state.views.Rect { x: 100, y: 100, width: 800, height: 600 }
+        let _ = artery.tests.add_placed_view(mut state, surf_id, "app", "Hint", hint_rect, false)
+        xw_surface_commit_buf(mut rt, surf_id, 0u64, 800i32, 600i32)
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 950u64, client_id: 0u64, surface_id: surf_id, locked: true, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false, region_rects: [],
+            hint_x: 0.0, hint_y: 0.0, has_hint: false,
+        })
+        rt.xw.locked_pointer_obj = 950u64
+        rt.xw.locked_pointer_surface = surf_id
+        rt.xw.locked_pointer_active = true
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            xw_req_ev(
+                0u64, 950u64, 0u64,
+                vein.proto.IFACE_ZWP_LOCKED_POINTER_V1,
+                vein.proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+                [vein.wl.RawArg.fixed_raw(200i32 * 256i32), vein.wl.RawArg.fixed_raw(150i32 * 256i32)],
+            ),
+            100u64,
+        )
+        assert state.input.pointer_x == 300.0 && state.input.pointer_y == 250.0
+        assert rt.handlers.input_ext.pointer_constraints[0].has_hint
+        assert rt.handlers.input_ext.pointer_constraints[0].hint_x == 200.0
+        assert rt.xw.has_locked_hint
+        assert rt.xw.locked_hint_x == 200.0 && rt.xw.locked_hint_y == 150.0
+
+        // Out-of-bounds hint is ignored.
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        rt.handlers.input_ext.pointer_constraints[0].has_hint = false
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            xw_req_ev(
+                0u64, 950u64, 0u64,
+                vein.proto.IFACE_ZWP_LOCKED_POINTER_V1,
+                vein.proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+                [vein.wl.RawArg.fixed_raw(800i32 * 256i32), vein.wl.RawArg.fixed_raw(150i32 * 256i32)],
+            ),
+            110u64,
+        )
+        assert state.input.pointer_x == 150.0 && state.input.pointer_y == 150.0
+        assert !rt.handlers.input_ext.pointer_constraints[0].has_hint
+
+        // Locked session rejects hints even when valid.
+        state.lock_power.perform_lock_now()
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            xw_req_ev(
+                0u64, 950u64, 0u64,
+                vein.proto.IFACE_ZWP_LOCKED_POINTER_V1,
+                vein.proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+                [vein.wl.RawArg.fixed_raw(200i32 * 256i32), vein.wl.RawArg.fixed_raw(150i32 * 256i32)],
+            ),
+            120u64,
+        )
+        assert state.input.pointer_x == 150.0 && state.input.pointer_y == 150.0
+        state.lock_power.unlock()
+
+        // Missing committed surface size rejects the hint.
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 951u64, client_id: 0u64, surface_id: 9999u64, locked: true, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false, region_rects: [],
+            hint_x: 0.0, hint_y: 0.0, has_hint: false,
+        })
+        let _ = rt.handle_xwayland_wl_event(
+            mut state,
+            xw_req_ev(
+                0u64, 951u64, 0u64,
+                vein.proto.IFACE_ZWP_LOCKED_POINTER_V1,
+                vein.proto.REQ_ZWP_LOCKED_POINTER_V1_SET_CURSOR_POSITION_HINT,
+                [vein.wl.RawArg.fixed_raw(200i32 * 256i32), vein.wl.RawArg.fixed_raw(150i32 * 256i32)],
+            ),
+            130u64,
+        )
+        assert state.input.pointer_x == 150.0 && state.input.pointer_y == 150.0
+        assert !rt.handlers.input_ext.pointer_constraints[1].has_hint
+
+        // Refresh deactivation path: NaN and Inf stored hints are rejected (no move);
+        // a finite stored hint moves the pointer to the clamped layout target.
+        rt.handlers.input_ext.pointer_constraints = []
+        state.focused_view_id = 0u32
+        rt.focused_wl_surface = 0u64
+        rt.pointer_wl_surface = 0u64
+        rt.xw.locked_pointer_obj = 960u64
+        rt.xw.locked_pointer_active = true
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 960u64, client_id: 0u64, surface_id: surf_id, locked: true, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false, region_rects: [],
+            hint_x: 0.0 / 0.0, hint_y: 150.0, has_hint: true,
+        })
+        rt.refresh_pointer_constraints(mut state)
+        assert state.input.pointer_x == 150.0 && state.input.pointer_y == 150.0
+        assert !rt.handlers.input_ext.pointer_constraints[0].active
+
+        rt.handlers.input_ext.pointer_constraints = []
+        rt.xw.locked_pointer_obj = 961u64
+        rt.xw.locked_pointer_active = true
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 961u64, client_id: 0u64, surface_id: surf_id, locked: true, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false, region_rects: [],
+            hint_x: 200.0, hint_y: 1.0 / 0.0, has_hint: true,
+        })
+        rt.refresh_pointer_constraints(mut state)
+        assert state.input.pointer_x == 150.0 && state.input.pointer_y == 150.0
+
+        rt.handlers.input_ext.pointer_constraints = []
+        rt.xw.locked_pointer_obj = 962u64
+        rt.xw.locked_pointer_active = true
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 962u64, client_id: 0u64, surface_id: surf_id, locked: true, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false, region_rects: [],
+            hint_x: 200.0, hint_y: 150.0, has_hint: true,
+        })
+        rt.refresh_pointer_constraints(mut state)
+        assert state.input.pointer_x == 300.0 && state.input.pointer_y == 250.0
+        rt.handlers.input_ext.pointer_constraints = []
+
+        // clamp_to_outputs through public clamp_pointer_with_constraints:
+        // multi-output gap dead seam clamped to the origin output.
+        rt.space.outputs = []
+        let o1 = vein.desktop.Output.new(1u64, "DP-1", "Artery", "Test", "0001", 508i32, 286i32, 800i32, 600i32, 60000i32)
+        let o2 = vein.desktop.Output.new(2u64, "DP-2", "Artery", "Test", "0002", 508i32, 286i32, 800i32, 600i32, 60000i32)
+        o2.set_position(900i32, 0i32)
+        rt.space.add_output(move o1)
+        rt.space.add_output(move o2)
+
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        let (gx0, gy0) = rt.clamp_pointer_with_constraints(state, 850.0, 300.0)
+        assert gx0 == 799.0 && gy0 == 300.0
+        state.input.pointer_x = 1000.0
+        state.input.pointer_y = 300.0
+        let (gx1, gy1) = rt.clamp_pointer_with_constraints(state, 850.0, 300.0)
+        assert gx1 == 900.0 && gy1 == 300.0
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        let (gx2, gy2) = rt.clamp_pointer_with_constraints(state, 1000.0, 300.0)
+        assert gx2 == 1000.0 && gy2 == 300.0
+        let (gxn, gyn) = rt.clamp_pointer_with_constraints(state, 0.0 / 0.0, 300.0)
+        assert gxn == 0.0 && gyn == 300.0
+
+        // Disabled output is skipped.
+        for o in mut rt.space.outputs {
+            if o.id == 2u64 {
+                o.enabled = false
+            }
+        }
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        let (gxd, gyd) = rt.clamp_pointer_with_constraints(state, 1000.0, 300.0)
+        assert gxd == 799.0 && gyd == 300.0
+
+        // No enabled logical outputs -> DRM slot rect fallback.
+        rt.space.outputs = []
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 1u32, mode_idx: 0u32,
+            x: 10u32, y: 20u32, width: 300u32, height: 200u32, refresh_mhz: 60000i32, name: "DP-1",
+        })
+        state.input.pointer_x = 50.0
+        state.input.pointer_y = 50.0
+        let (gxdrm, gydrm) = rt.clamp_pointer_with_constraints(state, 500.0, 500.0)
+        assert gxdrm == 309.0 && gydrm == 219.0
+        let (gxin, gyin) = rt.clamp_pointer_with_constraints(state, 50.0, 50.0)
+        assert gxin == 50.0 && gyin == 50.0
+
+        // No DRM slots -> framebuffer fallback through warp geometry clamping.
+        rt.drm_outputs = []
+        rt.fb_width = 800u32
+        rt.fb_height = 600u32
+        rt.pointer_wl_surface = surf_id
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        // Unrecorded serial fails closed (no global fallback), leaving the pointer unchanged.
+        let (gxunrec, gyunrec) = xw_try_warp(mut rt, mut state, surf_id, 0u64, 0u64, 1u32, 700i32, 500i32, 139u64)
+        assert gxunrec == 150.0 && gyunrec == 150.0
+        rt.note_pointer_enter_serial(0u64, 77u64, 55u32)
+        let (gxfb, gyfb) = xw_try_warp(mut rt, mut state, surf_id, 0u64, 77u64, 55u32, 700i32, 500i32, 140u64)
+        assert gxfb == 799.0 && gyfb == 599.0
+        rt.fb_width = 0u32
+        rt.fb_height = 0u32
+        state.input.pointer_x = 150.0
+        state.input.pointer_y = 150.0
+        let (gxraw, gyraw) = xw_try_warp(mut rt, mut state, surf_id, 0u64, 77u64, 55u32, 700i32, 500i32, 150u64)
+        assert gxraw == 800.0 && gyraw == 600.0
+
+        xw_destroy_runtime(move rt)
+    }
+}
+
+test "xwayland client disconnect prunes bridge, offers, surfaces, grabs, serials, outputs, and constraints" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = xw_new_runtime()?
+        let state = artery.tests.new_test_state()
+
+        let fds_a: [i32; 2] = [-1i32, -1i32]
+        let fds_b: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds_a) == 0i32
+        assert artery.sys.ArterySys.socketpair(mut fds_b) == 0i32
+        let cid_a = rt.display.create_client_fd(fds_a[0], vein.wl.CAP_DEFAULT)
+        let cid_b = rt.display.create_client_fd(fds_b[0], vein.wl.CAP_DEFAULT)
+        assert cid_a != 0u64 && cid_b != 0u64
+        let client_a = fds_a[1]
+        let client_b = fds_b[1]
+
+        // Real per-client server resources so wl_obj_client() ownership is accurate.
+        let wl_dev_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_DATA_DEVICE, 1u32)
+        let wl_dev_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_DATA_DEVICE, 1u32)
+        let wlr_dc_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 1u32)
+        let wlr_dc_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_ZWLR_DATA_CONTROL_DEVICE_V1, 1u32)
+        let ext_dc_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32)
+        let ext_dc_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_EXT_DATA_CONTROL_DEVICE_V1, 1u32)
+        let zp_dev_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, 1u32)
+        let zp_dev_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_ZWP_PRIMARY_SELECTION_DEVICE_V1, 1u32)
+        let gtk_dev_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, 1u32)
+        let gtk_dev_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_GTK_PRIMARY_SELECTION_DEVICE, 1u32)
+        let offer_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_DATA_OFFER, 1u32)
+        let offer_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_DATA_OFFER, 1u32)
+        let surf_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_SURFACE, 1u32)
+        let surf_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_SURFACE, 1u32)
+        let ptr_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_WL_POINTER, 1u32)
+        let ptr_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_WL_POINTER, 1u32)
+        let xdg_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        let xdg_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_ZXDG_OUTPUT_V1, 3u32)
+        let grab_a = vein.wl.create_server_resource(cid_a, vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_V1, 1u32)
+        let grab_b = vein.wl.create_server_resource(cid_b, vein.proto.IFACE_ZWP_XWAYLAND_KEYBOARD_GRAB_V1, 1u32)
+        assert wl_dev_a != 0u64 && wl_dev_b != 0u64
+        assert surf_a != 0u64 && surf_b != 0u64 && ptr_a != 0u64 && ptr_b != 0u64
+        assert xdg_a != 0u64 && xdg_b != 0u64 && grab_a != 0u64 && grab_b != 0u64
+
+        rt.xw.wl_data_devices = [wl_dev_a, wl_dev_b]
+        rt.xw.wlr_dc_devices = [wlr_dc_a, wlr_dc_b]
+        rt.xw.ext_dc_devices = [ext_dc_a, ext_dc_b]
+        rt.xw.zwp_prim_devices = [zp_dev_a, zp_dev_b]
+        rt.xw.gtk_prim_devices = [gtk_dev_a, gtk_dev_b]
+        rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer_a, is_primary: false })
+        rt.xw.clip_offers.push(ClipOfferRecord { obj_id: offer_b, is_primary: true })
+
+        rt.xw.xw_surfaces.push(XwSurfaceSerial {
+            xw_surf_obj: 9101u64, wl_surface_id: surf_a, serial: 0x1111u64,
+            pending_serial: 0u64, associated: true, client_id: cid_a,
+        })
+        rt.xw.xw_surfaces.push(XwSurfaceSerial {
+            xw_surf_obj: 9102u64, wl_surface_id: surf_b, serial: 0x2222u64,
+            pending_serial: 0u64, associated: true, client_id: cid_b,
+        })
+        rt.xw.surface_by_serial.insert(0x1111u64, surf_a)
+        rt.xw.surface_by_serial.insert(0x2222u64, surf_b)
+        let _ = rt.xw.xw_surface_role_ids.insert(surf_a)
+        let _ = rt.xw.xw_surface_role_ids.insert(surf_b)
+
+        rt.handlers.input_ext.xw_grabs.push(vein.handlers.XwKeyboardGrabRecord { obj_id: grab_a, surface_id: surf_a })
+        rt.handlers.input_ext.xw_grabs.push(vein.handlers.XwKeyboardGrabRecord { obj_id: grab_b, surface_id: surf_b })
+        rt.handlers.input_ext.xw_grab_clients.insert(grab_a, cid_a)
+        rt.handlers.input_ext.xw_grab_clients.insert(grab_b, cid_b)
+
+        rt.wl_pointers = [ptr_a, ptr_b]
+        rt.ptr_clients.insert(ptr_a, cid_a)
+        rt.ptr_clients.insert(ptr_b, cid_b)
+        rt.xw.last_ptr_enter_serial_by_client.insert(cid_a, 10u32)
+        rt.xw.last_ptr_enter_serial_by_client.insert(cid_b, 20u32)
+        rt.xw.last_ptr_enter_serial_by_ptr.insert(ptr_a, 10u32)
+        rt.xw.last_ptr_enter_serial_by_ptr.insert(ptr_b, 20u32)
+
+        rt.xdg_outputs.push((xdg_a, 0u64))
+        rt.xdg_outputs.push((xdg_b, 0u64))
+        rt.xw.last_pointer_surface = surf_a
+        rt.xw.last_kbd_surface = surf_a
+
+        rt.xw.locked_pointer_obj = 501u64
+        rt.xw.locked_pointer_surface = surf_a
+        rt.xw.locked_pointer_active = true
+        rt.xw.has_locked_hint = true
+        rt.xw.active_lock_client_id = cid_a
+        let _ = rt.xw.defunct_oneshot_constraints.insert(501u64)
+        rt.xw.confined_pointer_obj = 502u64
+        rt.xw.confined_pointer_surface = surf_a
+        rt.xw.confined_pointer_active = true
+        let _ = rt.xw.defunct_oneshot_constraints.insert(502u64)
+
+        let handled = rt.handle_xwayland_wl_event(mut state, xw_disconnect_ev(cid_a), 1000u64)
+        assert !handled
+
+        assert rt.xw.wl_data_devices.len() == 1u64 && rt.xw.wl_data_devices[0] == wl_dev_b
+        assert rt.xw.wlr_dc_devices.len() == 1u64 && rt.xw.wlr_dc_devices[0] == wlr_dc_b
+        assert rt.xw.ext_dc_devices.len() == 1u64 && rt.xw.ext_dc_devices[0] == ext_dc_b
+        assert rt.xw.zwp_prim_devices.len() == 1u64 && rt.xw.zwp_prim_devices[0] == zp_dev_b
+        assert rt.xw.gtk_prim_devices.len() == 1u64 && rt.xw.gtk_prim_devices[0] == gtk_dev_b
+        assert rt.xw.clip_offers.len() == 1u64 && rt.xw.clip_offers[0].obj_id == offer_b
+        assert rt.xw.xw_surfaces.len() == 1u64 && rt.xw.xw_surfaces[0].client_id == cid_b
+        assert rt.xw.surface_by_serial.lookup(0x1111u64) is .None
+        assert rt.xw.surface_by_serial.lookup(0x2222u64) == .Some(surf_b)
+        assert !rt.xw.xw_surface_role_ids.contains(surf_a)
+        assert rt.xw.xw_surface_role_ids.contains(surf_b)
+        assert rt.handlers.input_ext.xw_grabs.len() == 1u64
+        assert rt.handlers.input_ext.xw_grabs[0].obj_id == grab_b
+        assert rt.handlers.input_ext.xw_grab_clients.lookup(grab_a) is .None
+        assert rt.handlers.input_ext.xw_grab_clients.get_cloned(grab_b) == .Some(cid_b)
+        assert rt.xw.last_ptr_enter_serial_by_client.lookup(cid_a) is .None
+        assert rt.xw.last_ptr_enter_serial_by_client.get_cloned(cid_b) == .Some(20u32)
+        assert rt.xw.last_ptr_enter_serial_by_ptr.lookup(ptr_a) is .None
+        assert rt.xw.last_ptr_enter_serial_by_ptr.get_cloned(ptr_b) == .Some(20u32)
+        assert rt.xdg_outputs.len() == 1u64 && rt.xdg_outputs[0].0 == xdg_b
+        assert rt.xw.last_pointer_surface == 0u64
+        assert rt.xw.last_kbd_surface == 0u64
+        assert !rt.xw.locked_pointer_active
+        assert rt.xw.locked_pointer_obj == 0u64
+        assert rt.xw.locked_pointer_surface == 0u64
+        assert !rt.xw.has_locked_hint
+        assert rt.xw.active_lock_client_id == 0u64
+        assert !rt.xw.defunct_oneshot_constraints.contains(501u64)
+        assert !rt.xw.confined_pointer_active
+        assert rt.xw.confined_pointer_obj == 0u64
+        assert rt.xw.confined_pointer_surface == 0u64
+        assert !rt.xw.defunct_oneshot_constraints.contains(502u64)
+
+        xw_close_fd(client_a)
+        xw_close_fd(client_b)
+        xw_destroy_runtime(move rt)
+    }
+}
+
+test "sync_x11_selections prunes dead toplevel handles and stale grabs when x11wm drops to none" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = xw_new_runtime()?
+        rt.x11wm = .None
+        let handles1: Vec<u64> = [101u64, 102u64]
+        let handles2: Vec<u64> = []
+        rt.xw.ft_handles_by_xwin.insert(10u32, move handles1)
+        rt.xw.ft_handles_by_xwin.insert(20u32, move handles2)
+        rt.handlers.input_ext.xw_grabs.push(vein.handlers.XwKeyboardGrabRecord { obj_id: 201u64, surface_id: 301u64 })
+        rt.handlers.input_ext.xw_grab_clients.insert(201u64, 500u64)
+
+        rt.sync_x11_selections(false)
+        assert rt.xw.ft_handles_by_xwin.len() == 0u64
+        assert rt.handlers.input_ext.xw_grabs.is_empty()
+        assert rt.handlers.input_ext.xw_grab_clients.lookup(201u64) is .None
+
+        xw_destroy_runtime(move rt)
+    }
+}

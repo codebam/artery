@@ -1,0 +1,261 @@
+namespace vein
+
+test "event loop create false destroy and empty poll timeout" {
+    provide { vein.loop.VeinLoopSys } {
+        let evloop = vein.loop.EventLoop.create(false)?
+        assert evloop.epfd >= 0i32
+        assert evloop.timer_fd >= 0i32
+        assert evloop.wake_fd >= 0i32
+        assert evloop.signal_fd == -1i32
+        assert evloop.next_token == 1u64
+
+        // No armed timer or registered fd -> both polls time out with zero events.
+        let zero_events = evloop.poll(0i32)?
+        assert zero_events.is_empty()
+        let timeout_events = evloop.poll(15i32)?
+        assert timeout_events.is_empty()
+
+        evloop.destroy()
+    }
+}
+
+test "event loop waker round trip drain and negative fd invalid" {
+    provide { vein.loop.VeinLoopSys } {
+        let evloop = vein.loop.EventLoop.create(false)?
+        let waker = evloop.waker()
+        assert waker.fd >= 0i32
+        assert waker.drain() == 0u64
+
+        // Repeated wakes accumulate in eventfd until drained.
+        waker.wake()?
+        waker.wake()?
+        assert waker.drain() == 2u64
+        assert waker.drain() == 0u64
+
+        // poll reports Wake and drains the eventfd count.
+        waker.wake()?
+        let events = evloop.poll(100i32)?
+        let saw_wake = false
+        for ev in events {
+            if ev.kind is .Wake && ev.timer_expirations >= 1u64 {
+                saw_wake = true
+            }
+        }
+        assert saw_wake
+        assert waker.drain() == 0u64
+
+        // Negative fd fails wake with InvalidFd and drains as zero.
+        let bad = vein.loop.Waker { fd: -1i32 }
+        assert bad.drain() == 0u64
+        let bad_rejected = try {
+            bad.wake()?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            _ => false,
+        }
+        assert bad_rejected
+
+        evloop.destroy()
+    }
+}
+
+test "event loop timer once zero coercion and disarm" {
+    provide { vein.loop.VeinLoopSys } {
+        let evloop = vein.loop.EventLoop.create(false)?
+
+        // 0ns is coerced to 1ns so the timer still fires.
+        evloop.arm_timer_once_ns(0u64)?
+        let events = evloop.poll(200i32)?
+        let expirations = 0u64
+        for ev in events {
+            if ev.kind is .Timer {
+                expirations += ev.timer_expirations
+            }
+        }
+        assert expirations >= 1u64
+
+        // One-shot timer is consumed after firing.
+        let after = evloop.poll(0i32)?
+        let saw_after = false
+        for ev in after {
+            if ev.kind is .Timer {
+                saw_after = true
+            }
+        }
+        assert !saw_after
+
+        // Disarming clears the pending timer before it fires.
+        evloop.arm_timer_once_ns(20u64 * util.NS_PER_MS)?
+        evloop.disarm_timer()?
+        let disarmed = evloop.poll(10i32)?
+        let saw_disarmed = false
+        for ev in disarmed {
+            if ev.kind is .Timer {
+                saw_disarmed = true
+            }
+        }
+        assert !saw_disarmed
+
+        evloop.destroy()
+    }
+}
+
+test "event loop periodic timer accumulates multiple expirations" {
+    provide { vein.loop.VeinLoopSys } {
+        let evloop = vein.loop.EventLoop.create(false)?
+        let sleeper = vein.loop.EventLoop.create(false)?
+
+        evloop.arm_timer_periodic_ns(2u64 * util.NS_PER_MS, 2u64 * util.NS_PER_MS)?
+
+        // Block on an independent loop so the periodic timer accumulates ticks.
+        let waited = sleeper.poll(40i32)?
+        assert waited.is_empty()
+
+        let events = evloop.poll(0i32)?
+        let expirations = 0u64
+        for ev in events {
+            if ev.kind is .Timer {
+                expirations += ev.timer_expirations
+            }
+        }
+        assert expirations >= 2u64
+
+        evloop.disarm_timer()?
+        let after = evloop.poll(0i32)?
+        let saw_after = false
+        for ev in after {
+            if ev.kind is .Timer {
+                saw_after = true
+            }
+        }
+        assert !saw_after
+
+        sleeper.destroy()
+        evloop.destroy()
+    }
+}
+
+test "event loop register mod del fd over socketpair preserves tokens" {
+    provide { vein.loop.VeinLoopSys } {
+        let evloop = vein.loop.EventLoop.create(false)?
+        let srv: i32 = -1i32
+        let cli: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv, mut cli) == 0i32
+
+        // Failed registration must not consume a token.
+        let bad_register = try {
+            let _ = evloop.register_fd(-1i32, vein.loop.MASK_IN)?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            vein.loop.LoopError.SyscallFailed { .. } => true,
+        }
+        assert bad_register
+        assert evloop.next_token == 1u64
+
+        let tok1 = evloop.register_fd(srv, vein.loop.MASK_IN)?
+        assert tok1 == 1u64
+        assert evloop.next_token == 2u64
+        let tok2 = evloop.register_fd(cli, vein.loop.MASK_IN)?
+        assert tok2 == 2u64
+        assert evloop.next_token == 3u64
+
+        // mod_fd rejects reserved tokens and tokens owned by another fd.
+        let mod_reserved = try {
+            evloop.mod_fd(srv, vein.loop.MASK_IN, vein.loop.TOKEN_WAKE)?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            _ => false,
+        }
+        assert mod_reserved
+        let mod_dup = try {
+            evloop.mod_fd(srv, vein.loop.MASK_IN, tok2)?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            _ => false,
+        }
+        assert mod_dup
+
+        // Valid mod updates the token for the fd, including same-token re-mod.
+        evloop.mod_fd(srv, vein.loop.MASK_IN | vein.loop.MASK_OUT, 7u64)?
+        evloop.mod_fd(srv, vein.loop.MASK_IN, 7u64)?
+
+        // Writing to cli makes srv readable and surfaces the updated token.
+        assert vein.loop.VeinLoopSys.test_shm_client_hello(cli) == 0i32
+        let events = evloop.poll(100i32)?
+        let saw_srv = false
+        for ev in events {
+            if ev.kind is .Fd && ev.fd == srv {
+                assert ev.token == 7u64
+                saw_srv = true
+            }
+        }
+        assert saw_srv
+
+        // del_fd releases token tracking so the token can be reused.
+        evloop.del_fd(srv)?
+        evloop.add_fd(srv, vein.loop.MASK_IN, 7u64)?
+        evloop.del_fd(srv)?
+        evloop.del_fd(cli)?
+
+        evloop.destroy()
+        vein.loop.VeinLoopSys.close_fd(srv)
+        vein.loop.VeinLoopSys.close_fd(cli)
+    }
+}
+
+test "event loop add_fd rejects reserved and duplicate tokens" {
+    provide { vein.loop.VeinLoopSys } {
+        let evloop = vein.loop.EventLoop.create(false)?
+        let srv: i32 = -1i32
+        let cli: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv, mut cli) == 0i32
+
+        let rej_timer = try {
+            evloop.add_fd(srv, vein.loop.MASK_IN, vein.loop.TOKEN_TIMER)?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            _ => false,
+        }
+        assert rej_timer
+
+        let rej_signal = try {
+            evloop.add_fd(srv, vein.loop.MASK_IN, vein.loop.TOKEN_SIGNAL)?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            _ => false,
+        }
+        assert rej_signal
+
+        let rej_wake = try {
+            evloop.add_fd(srv, vein.loop.MASK_IN, vein.loop.TOKEN_WAKE)?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            _ => false,
+        }
+        assert rej_wake
+
+        let tok = evloop.register_fd(srv, vein.loop.MASK_IN)?
+        assert tok == 1u64
+
+        let rej_duplicate = try {
+            evloop.add_fd(cli, vein.loop.MASK_IN, tok)?
+            false
+        } catch {
+            vein.loop.LoopError.InvalidFd => true,
+            _ => false,
+        }
+        assert rej_duplicate
+
+        evloop.del_fd(srv)?
+        evloop.destroy()
+        vein.loop.VeinLoopSys.close_fd(srv)
+        vein.loop.VeinLoopSys.close_fd(cli)
+    }
+}

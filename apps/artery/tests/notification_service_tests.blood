@@ -1,0 +1,414 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated unit and security regression tests for NotificationService.
+namespace artery.tests
+
+priv fn wrap_str_variant(s: str) -> artery_dbus.TlvEncoder {
+    let inner = artery_dbus.TlvEncoder.new()
+    inner.push_str(s)
+    make_variant("s", inner)
+}
+
+priv fn wrap_f64_variant(v: f64) -> artery_dbus.TlvEncoder {
+    let inner = artery_dbus.TlvEncoder.new()
+    inner.push_f64(v)
+    make_variant("d", inner)
+}
+
+priv fn make_variant(sig: str, inner: artery_dbus.TlvEncoder) -> artery_dbus.TlvEncoder {
+    let v = artery_dbus.TlvEncoder.new()
+    v.push_variant(sig, inner)
+    v
+}
+
+priv fn push_hint(mut arr: artery_dbus.TlvEncoder, key: str, v: artery_dbus.TlvEncoder) {
+    let k = artery_dbus.TlvEncoder.new()
+    k.push_str(key)
+    arr.push_dict_entry(k, v)
+}
+
+priv fn decode_hints(enc: artery_dbus.TlvEncoder) -> artery.services.NotificationHints {
+    let dec = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    artery.services.parse_notification_hints(mut dec)
+}
+
+priv fn send_simple(
+    mut svc: artery.services.NotificationService,
+    replaces_id: u32,
+    transient: bool,
+    sender: Option<str>,
+) -> (u32, Option<artery.services.SoundSpec>) {
+    svc.notify_at(
+        "app", replaces_id, "", "summary", "body", [], -1i32, 1u8,
+        "", "", false, transient, "", "", sender, 1000u64,
+    )
+}
+
+test "notification compute_expires_at saturates and honors urgency and timeout" {
+    assert artery.services.compute_expires_at(1000u64, 2u8, 5000i32) is .None
+    assert artery.services.compute_expires_at(1000u64, 9u8, 5000i32) is .None
+    assert artery.services.compute_expires_at(1000u64, 1u8, 0i32) is .None
+    assert artery.services.compute_expires_at(1000u64, 1u8, -1i32) is .Some(d) && d == 6000u64
+    assert artery.services.compute_expires_at(1000u64, 1u8, -500i32) is .Some(d) && d == 6000u64
+    assert artery.services.compute_expires_at(1000u64, 1u8, 250i32) is .Some(d) && d == 1250u64
+
+    // Near u64::MAX the deadline must saturate, never wrap to an immediate expiry.
+    let max_u64 = std.u64.MAX
+    assert artery.services.compute_expires_at(max_u64 - 10u64, 1u8, 5000i32) is .Some(d) && d == max_u64
+    assert artery.services.compute_expires_at(max_u64, 1u8, 1i32) is .Some(d) && d == max_u64
+    assert artery.services.compute_expires_at(max_u64 - 5000u64, 1u8, 5000i32) is .Some(d) && d == max_u64
+    assert artery.services.compute_expires_at(max_u64 - 5000u64, 1u8, -1i32) is .Some(d) && d == max_u64
+}
+
+test "notification parse_notification_hints handles variant types and aliases" {
+    // Byte, u32, and signed i32 urgency (negative i32 clamps to 0, never critical).
+    let u1 = artery_dbus.TlvEncoder.new(); u1.push_byte(0u8)
+    let u2 = artery_dbus.TlvEncoder.new(); u2.push_byte(2u8)
+    let u3 = artery_dbus.TlvEncoder.new(); u3.push_byte(255u8)
+    let u4 = artery_dbus.TlvEncoder.new(); u4.push_u32(2u32)
+    let u5 = artery_dbus.TlvEncoder.new(); u5.push_u32(77u32)
+    let u6 = artery_dbus.TlvEncoder.new(); u6.push_i32(-3i32)
+    let u7 = artery_dbus.TlvEncoder.new(); u7.push_i32(9i32)
+    assert decode_hints(hint_array_of("urgency", make_variant("y", u1))).urgency == 0u8
+    assert decode_hints(hint_array_of("urgency", make_variant("y", u2))).urgency == 2u8
+    assert decode_hints(hint_array_of("urgency", make_variant("y", u3))).urgency == 2u8
+    assert decode_hints(hint_array_of("urgency", make_variant("u", u4))).urgency == 2u8
+    assert decode_hints(hint_array_of("urgency", make_variant("u", u5))).urgency == 2u8
+    assert decode_hints(hint_array_of("urgency", make_variant("i", u6))).urgency == 0u8
+    assert decode_hints(hint_array_of("urgency", make_variant("i", u7))).urgency == 2u8
+
+    // Suppress-sound across bool, byte, u32, and i32 variants.
+    let b1 = artery_dbus.TlvEncoder.new(); b1.push_bool(true)
+    let b0 = artery_dbus.TlvEncoder.new(); b0.push_bool(false)
+    assert decode_hints(hint_array_of("suppress-sound", make_variant("b", b1))).suppress_sound
+    assert !decode_hints(hint_array_of("suppress-sound", make_variant("b", b0))).suppress_sound
+    let y1 = artery_dbus.TlvEncoder.new(); y1.push_byte(1u8)
+    assert decode_hints(hint_array_of("suppress-sound", make_variant("y", y1))).suppress_sound
+    let y0 = artery_dbus.TlvEncoder.new(); y0.push_byte(0u8)
+    assert !decode_hints(hint_array_of("suppress-sound", make_variant("y", y0))).suppress_sound
+    let n1 = artery_dbus.TlvEncoder.new(); n1.push_u32(42u32)
+    assert decode_hints(hint_array_of("suppress-sound", make_variant("u", n1))).suppress_sound
+    let n0 = artery_dbus.TlvEncoder.new(); n0.push_u32(0u32)
+    assert !decode_hints(hint_array_of("suppress-sound", make_variant("u", n0))).suppress_sound
+    let ineg = artery_dbus.TlvEncoder.new(); ineg.push_i32(-1i32)
+    assert decode_hints(hint_array_of("suppress-sound", make_variant("i", ineg))).suppress_sound
+
+    // Transient, sound-file, sound-name, and image-path / image_path alias together.
+    let all = artery_dbus.TlvEncoder.new()
+    let tr = artery_dbus.TlvEncoder.new(); tr.push_bool(true)
+    push_hint(mut all, "transient", make_variant("b", tr))
+    push_hint(mut all, "sound-file", wrap_str_variant("/tmp/s.wav"))
+    push_hint(mut all, "sound-name", wrap_str_variant("bell"))
+    push_hint(mut all, "image_path", wrap_str_variant("/tmp/a.png"))
+    let h = decode_hints(hint_array_enc(all))
+    assert h.transient
+    assert h.sound_file == "/tmp/s.wav"
+    assert h.sound_name == "bell"
+    assert h.image_path == "/tmp/a.png"
+
+    let hy = artery_dbus.TlvEncoder.new()
+    push_hint(mut hy, "image-path", wrap_str_variant("/tmp/hy.png"))
+    assert decode_hints(hint_array_enc(hy)).image_path == "/tmp/hy.png"
+
+    // Unknown hint keys and mismatched value types are skipped without losing later hints.
+    let mixed = artery_dbus.TlvEncoder.new()
+    push_hint(mut mixed, "unknown-hint", wrap_f64_variant(3.5f64))
+    let wrong_u = artery_dbus.TlvEncoder.new(); wrong_u.push_str("not-a-number")
+    push_hint(mut mixed, "urgency", make_variant("s", wrong_u))
+    push_hint(mut mixed, "transient", make_variant("b", b1))
+    let hm = decode_hints(hint_array_enc(mixed))
+    assert hm.urgency == 1u8
+    assert hm.transient
+}
+
+priv fn hint_array_of(key: str, val: artery_dbus.TlvEncoder) -> artery_dbus.TlvEncoder {
+    let arr = artery_dbus.TlvEncoder.new()
+    push_hint(mut arr, key, val)
+    hint_array_enc(arr)
+}
+
+priv fn hint_array_enc(arr: artery_dbus.TlvEncoder) -> artery_dbus.TlvEncoder {
+    let enc = artery_dbus.TlvEncoder.new()
+    enc.push_array("{sv}", arr)
+    enc
+}
+
+test "notification parse_notification_hints tolerates empty and truncated TLV" {
+    let empty = artery_dbus.TlvDecoder.new([])
+    let h0 = artery.services.parse_notification_hints(mut empty)
+    assert h0.urgency == 1u8 && !h0.suppress_sound && !h0.transient
+
+    let wrong = artery_dbus.TlvEncoder.new()
+    wrong.push_u32(123u32)
+    assert decode_hints(wrong).urgency == 1u8
+
+    // Two-entry array whose header declares 2 dict entries, truncated right after entry 1.
+    let first = artery_dbus.TlvEncoder.new()
+    let two_u = artery_dbus.TlvEncoder.new(); two_u.push_byte(2u8)
+    push_hint(mut first, "urgency", make_variant("y", two_u))
+    let both = artery_dbus.TlvEncoder.new()
+    push_hint(mut both, "urgency", make_variant("y", two_u))
+    push_hint(mut both, "sound-name", wrap_str_variant("bell-sound"))
+    let full_enc = hint_array_enc(both)
+    let prefix_enc = hint_array_enc(first)
+    let raw = full_enc.buf.view_of()
+    assert prefix_enc.buf.len() < raw.len()
+    let cut_bytes = raw[0..prefix_enc.buf.len()].to_vec()
+    let dec = artery_dbus.TlvDecoder.new(cut_bytes)
+    let partial = artery.services.parse_notification_hints(mut dec)
+    assert partial.urgency == 2u8
+    assert partial.sound_name == ""
+
+    // Mid-entry truncation still returns cleanly with default/clamped values.
+    let short_cut = raw[0..prefix_enc.buf.len() - 2].to_vec()
+    let dec2 = artery_dbus.TlvDecoder.new(short_cut)
+    let short_h = artery.services.parse_notification_hints(mut dec2)
+    assert short_h.urgency <= 2u8
+}
+
+test "notification capabilities and server_information" {
+    let plain = artery.services.NotificationService.new(0u64)
+    let caps0 = plain.capabilities()
+    assert caps0.contains("actions")
+    assert caps0.contains("sound")
+    assert !caps0.contains("persistence")
+
+    let persisted = artery.services.NotificationService.new(16u64)
+    let caps1 = persisted.capabilities()
+    assert caps1.contains("persistence")
+    assert caps1.len() == caps0.len() + 1u64
+
+    let (name, vendor, version, spec) = artery.services.server_information()
+    assert name == "artery"
+    assert vendor == "artery"
+    assert version == "0.13.0"
+    assert spec == "1.2"
+}
+
+test "notification resolve_id handles 0, owned, foreign, and wraparound" {
+    let svc = artery.services.NotificationService.new(16u64)
+    let id0 = svc.resolve_id(0u32, .Some(":1.a"))
+    assert id0 != 0u32
+
+    let (owned_id, _) = send_simple(mut svc, 0u32, false, .Some(":1.a"))
+    assert svc.resolve_id(owned_id, .Some(":1.a")) == owned_id
+    assert svc.resolve_id(owned_id, .Some(":1.b")) != owned_id
+    assert svc.resolve_id(owned_id, .None) == owned_id
+
+    let fresh = svc.resolve_id(777777u32, .Some(":1.a"))
+    assert fresh != 0u32 && fresh != 777777u32
+
+    // Wrapping next_id from u32::MAX skips 0 and returns non-zero ids.
+    svc.next_id = std.u32.MAX
+    let top = svc.resolve_id(0u32, .Some(":1.a"))
+    assert top == std.u32.MAX
+    let after_wrap = svc.resolve_id(0u32, .Some(":1.a"))
+    assert after_wrap == 1u32
+    assert svc.next_id == 2u32
+
+    // Saturated probe window: bounded loop terminates with a deterministic non-zero id.
+    let full = artery.services.NotificationService.new(0u64)
+    full.next_id = 1u32
+    for i in 1u64..(artery.services.MAX_OWNERS + 8u64) {
+        full.owners.insert(i.to_u32(), ":1.fill")
+    }
+    let fallback = full.resolve_id(0u32, .Some(":1.other"))
+    assert fallback != 0u32
+    assert full.next_id != 0u32
+}
+
+test "notification may_close distinguishes owner stranger and internal caller" {
+    let svc = artery.services.NotificationService.new(8u64)
+    let (id, _) = send_simple(mut svc, 0u32, false, .Some(":1.owner"))
+    assert svc.may_close(id, .Some(":1.owner"))
+    assert !svc.may_close(id, .Some(":1.stranger"))
+    assert svc.may_close(id, .None)
+}
+
+test "notification actions drop odd trailing element and cap count" {
+    let svc = artery.services.NotificationService.new(8u64)
+    let odd: Vec<str> = ["open", "Open window", "orphan"]
+    let _ = svc.notify_at(
+        "app", 0u32, "", "s", "b", odd.view_of(), -1i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.a"), 0u64,
+    )
+    assert svc.history.len() == 1u64
+    assert svc.history[0].actions.len() == 1u64
+    assert svc.history[0].actions[0].key == "open"
+    assert svc.history[0].actions[0].label == "Open window"
+
+    let many: Vec<str> = []
+    for i in 0u64..80u64 {
+        many.push("k_$i")
+        many.push("l_$i")
+    }
+    let _ = svc.notify_at(
+        "app", 0u32, "", "s", "b", many.view_of(), -1i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.a"), 0u64,
+    )
+    assert svc.history[1].actions.len() == artery.services.MAX_ACTIONS
+}
+
+test "notification sound precedence follows suppress file name default order" {
+    let svc = artery.services.NotificationService.new(8u64)
+    svc.default_sound = .Some(.Name("default-sound"))
+
+    // Suppress wins over everything.
+    let (_, s0) = svc.notify_at(
+        "app", 0u32, "", "s", "b", [], -1i32, 1u8,
+        "/tmp/a.wav", "bell", true, false, "", "", .Some(":1.a"), 0u64,
+    )
+    assert s0 is .None
+
+    // File beats Name.
+    let (_, s1) = svc.notify_at(
+        "app", 0u32, "", "s", "b", [], -1i32, 1u8,
+        "/tmp/a.wav", "bell", false, false, "", "", .Some(":1.a"), 0u64,
+    )
+    assert s1 is .Some(.File(p)) && p == "/tmp/a.wav"
+
+    // Name when no file.
+    let (_, s2) = svc.notify_at(
+        "app", 0u32, "", "s", "b", [], -1i32, 1u8,
+        "", "bell", false, false, "", "", .Some(":1.a"), 0u64,
+    )
+    assert s2 is .Some(.Name(n)) && n == "bell"
+
+    // Default when neither provided.
+    let (_, s3) = svc.notify_at(
+        "app", 0u32, "", "s", "b", [], -1i32, 1u8,
+        "", "", false, false, "", "", .Some(":1.a"), 0u64,
+    )
+    assert s3 is .Some(.Name(n)) && n == "default-sound"
+}
+
+test "notification FIFO history eviction cleans owners and replaces in place" {
+    let svc = artery.services.NotificationService.new(3u64)
+    let (id1, _) = send_simple(mut svc, 0u32, false, .Some(":1.a"))
+    let (id2, _) = send_simple(mut svc, 0u32, false, .Some(":1.b"))
+    let (id3, _) = send_simple(mut svc, 0u32, false, .Some(":1.c"))
+    assert svc.history.len() == 3u64
+    assert svc.owners.len() == 3u64
+
+    // In-place replacement does not grow history or evict siblings.
+    let (repl, _) = send_simple(mut svc, id2, false, .Some(":1.b"))
+    assert repl == id2
+    assert svc.history.len() == 3u64
+    assert svc.owners.contains(id1)
+
+    // Fourth distinct notification evicts oldest (id1) from both history and owners.
+    let (id4, _) = send_simple(mut svc, 0u32, false, .Some(":1.d"))
+    assert svc.history.len() == 3u64
+    assert !svc.owners.contains(id1)
+    assert svc.owners.contains(id2) && svc.owners.contains(id3) && svc.owners.contains(id4)
+    for r in svc.history {
+        assert r.id != id1
+    }
+}
+
+test "notification transient replace removes stale history and cleans owners" {
+    let svc = artery.services.NotificationService.new(16u64)
+    let (pid, _) = send_simple(mut svc, 0u32, false, .Some(":1.app"))
+    assert svc.history.len() == 1u64 && svc.owners.contains(pid)
+
+    // Replacing persistent with transient=true removes the old history record.
+    let (tid, _) = send_simple(mut svc, pid, true, .Some(":1.app"))
+    assert tid == pid
+    assert svc.history.is_empty()
+    assert svc.owners.contains(tid)
+    assert svc.transient_ids.contains(tid)
+
+    // Closing an active transient popup cleans its owner entry and FIFO tracking.
+    assert svc.close_notification(tid, .Some(":1.app"))
+    assert !svc.owners.contains(tid)
+    assert !svc.transient_ids.contains(tid)
+    assert !svc.close_notification(tid, .Some(":1.app"))
+
+    // Transient owner entries cannot grow without bound under spam (history_limit = 0).
+    let flood = artery.services.NotificationService.new(0u64)
+    let extra = 20u64
+    let total = artery.services.MAX_OWNERS + extra
+    let first_ids: Vec<u32> = []
+    for i in 0u64..total {
+        let (fid, _) = send_simple(mut flood, 0u32, true, .Some(":1.flood"))
+        if i < extra {
+            first_ids.push(fid)
+        }
+    }
+    assert flood.history.is_empty()
+    assert flood.owners.len() == artery.services.MAX_OWNERS
+    assert flood.transient_ids.len() <= artery.services.MAX_OWNERS
+    for fid in first_ids {
+        assert !flood.owners.contains(fid)
+    }
+
+    // MAX_OWNERS pressure evicts at most one victim rather than wiping all owners.
+    let cap = artery.services.NotificationService.new(0u64)
+    for i in 1u64..(artery.services.MAX_OWNERS + 1u64) {
+        cap.owners.insert(i.to_u32(), ":1.existing")
+    }
+    let _ = send_simple(mut cap, 0u32, false, .Some(":1.new"))
+    assert cap.owners.len() == artery.services.MAX_OWNERS
+}
+
+test "notification close_notification returns true only on actual removal" {
+    let svc = artery.services.NotificationService.new(8u64)
+    assert !svc.close_notification(99999u32, .None)
+    assert !svc.close_notification(0u32, .Some(":1.a"))
+
+    let (id, _) = send_simple(mut svc, 0u32, false, .Some(":1.owner"))
+    // Unauthorized caller cannot close and does not remove anything.
+    assert !svc.close_notification(id, .Some(":1.stranger"))
+    assert svc.owners.contains(id) && svc.history.len() == 1u64
+
+    // Owner close removes from both history and owners, then returns false on repeat.
+    assert svc.close_notification(id, .Some(":1.owner"))
+    assert !svc.owners.contains(id) && svc.history.is_empty()
+    assert !svc.close_notification(id, .Some(":1.owner"))
+
+    // Entry present only in history (owner entry already gone) still counts as removed
+    // for a privileged (.None) caller; sender-authenticated close fails closed.
+    let (hid, _) = send_simple(mut svc, 0u32, false, .Some(":1.owner"))
+    let _ = svc.owners.remove(hid)
+    assert !svc.close_notification(hid, .Some(":1.owner"))
+    assert svc.close_notification(hid, .None)
+    assert svc.history.is_empty()
+}
+
+test "notification truncate_utf8 respects multibyte character boundaries" {
+    assert artery.services.truncate_utf8("hello", 10u64) == "hello"
+    let emoji = "🙂🙂🙂" // 3 * 4-byte codepoints = 12 bytes
+    assert artery.services.truncate_utf8(emoji, 1u64) == ""
+    assert artery.services.truncate_utf8(emoji, 2u64) == ""
+    assert artery.services.truncate_utf8(emoji, 3u64) == ""
+    assert artery.services.truncate_utf8(emoji, 4u64) == "🙂"
+    assert artery.services.truncate_utf8(emoji, 7u64) == "🙂"
+    assert artery.services.truncate_utf8(emoji, 8u64) == "🙂🙂"
+    assert artery.services.truncate_utf8(emoji, 12u64) == emoji
+
+    // 2-byte char: "aé" is 3 bytes, "é" alone is 2 bytes.
+    assert artery.services.truncate_utf8("éclair", 1u64) == ""
+    assert artery.services.truncate_utf8("éclair", 2u64) == "é"
+    assert artery.services.truncate_utf8("éclair", 3u64) == "éc"
+    assert artery.services.truncate_utf8("aé🙂", 4u64) == "aé"
+}
+
+test "notification CloseReason codes and signal encoders roundtrip" {
+    let expired: artery.services.CloseReason = .Expired
+    let dismissed: artery.services.CloseReason = .Dismissed
+    let by_req: artery.services.CloseReason = .ByRequest
+    assert expired.code() == 1u32
+    assert dismissed.code() == 2u32
+    assert by_req.code() == 3u32
+
+    let closed = artery.services.encode_notification_closed(42u32, .Dismissed)
+    let d1 = artery_dbus.TlvDecoder.new(closed.buf.view_of().to_vec())
+    assert d1.read_u32()? == 42u32
+    assert d1.read_u32()? == 2u32
+    assert d1.remaining() == 0u64
+
+    let act = artery.services.encode_action_invoked(7u32, "open-link")
+    let d2 = artery_dbus.TlvDecoder.new(act.buf.view_of().to_vec())
+    assert d2.read_u32()? == 7u32
+    assert d2.read_str()? == "open-link"
+    assert d2.remaining() == 0u64
+}

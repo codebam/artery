@@ -1,0 +1,404 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Security regressions for `handle_ipc_xwayland` (`input.pointer`, `input.button`, `input.key`):
+/// - `input.button` is scoped to the pointer-focused client (never broadcast).
+/// - `input.key` is scoped to the target client and never broadcasts when unfocused.
+/// - All three synthetic input types are refused while locked (built-in or ext_session_lock_v1).
+/// - `input.pointer` uses full hit-testing (minimized, layer-shell, shell overlays) and constraints.
+namespace artery.tests
+
+priv struct IpcWireEv {
+    obj_id: u32
+    opcode: u32
+    body: Vec<u8>
+}
+
+priv fn ipc_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_client_wire(mut d: vein.wl.Display, client_fd: i32) -> Vec<IpcWireEv> needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let _ = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 5i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = artery.sys.ArterySys.fd_read(client_fd, mut scratch, 4096u64)
+        if n <= 0 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let out: Vec<IpcWireEv> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let obj_id = ipc_read_u32_le(raw.view_of(), pos)
+        let word1 = ipc_read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        out.push(IpcWireEv { obj_id, opcode, body: raw.view_of()[pos + 8u64..pos + size].to_vec() })
+        pos += size
+    }
+    out
+}
+
+priv fn count_ipc_opcode(evs: [IpcWireEv], opcode: u32) -> u64 {
+    let n: u64 = 0u64
+    for ev in evs {
+        if ev.opcode == opcode { n += 1u64 }
+    }
+    n
+}
+
+priv fn ipc_test_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-xw-ipc-input",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn destroy_ipc_test_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn add_ipc_surface_buf(mut rt: artery.runtime.ArteryRuntime, surf_id: u64, client_id: u64, w: i32, h: i32) {
+    let st = vein.compositor.SurfaceState.new(surf_id, client_id)
+    st.current.buffer_size = vein.util.SizeI32.new(w, h)
+    st.current.buffer_scale = 1i32
+    rt.compositor.surfaces.insert(surf_id, move st)
+    rt.lc.surface_has_committed_buf.insert(surf_id, true)
+}
+
+priv struct IpcClientRig {
+    fd: i32
+    cid: u64
+    surf: u64
+    ptr: u64
+    kbd: u64
+}
+
+priv fn make_ipc_client_rig(mut rt: artery.runtime.ArteryRuntime, mut state: artery.state.ArteryState, rect: artery.state.views.Rect) -> IpcClientRig needs { vein.VeinSys, artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+    let cid = rt.display.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+    assert cid != 0u64
+    let surf = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_SURFACE, 4u32)
+    let ptr = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_POINTER, 5u32)
+    let kbd = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_KEYBOARD, 4u32)
+    assert surf != 0u64 && ptr != 0u64 && kbd != 0u64
+    rt.wl_pointers.push(ptr)
+    rt.ptr_clients.insert(ptr, cid)
+    rt.wl_keyboards.push(kbd)
+    rt.lc.kbd_clients.insert(kbd, cid)
+    add_ipc_surface_buf(mut rt, surf, cid, rect.width, rect.height)
+    let vid = add_placed_view(mut state, surf, "app", "app", rect, false)
+    assert state.views.find_index(vid).is_some()
+    IpcClientRig { fd: fds[1], cid, surf, ptr, kbd }
+}
+
+priv fn drop_ipc_client_rig(r: IpcClientRig) needs { artery.sys.ArterySys } {
+    let _ = artery.sys.ArterySys.fd_close(r.fd)
+}
+
+test "xwayland IPC input.button and motion reach only the pointer-focused client" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = ipc_test_runtime()?
+        let state = new_test_state()
+        let ra = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 100, y: 100, width: 400, height: 300 })
+        let rb = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 800, y: 400, width: 300, height: 200 })
+
+        // No pointer enter surface: button must not fall back to broadcasting to anyone.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":272,\"pressed\":true}", 100u64)
+        assert count_ipc_opcode(read_client_wire(mut rt.display, ra.fd).view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        // Move over A: A enters surf_a with local (50, 60); B gets no motion/enter/frame events at all.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":150.0,\"y\":160.0}", 101u64)
+        let evs_a1 = read_client_wire(mut rt.display, ra.fd)
+        assert count_ipc_opcode(evs_a1.view_of(), vein.proto.EV_WL_POINTER_ENTER) == 1u64
+        assert count_ipc_opcode(evs_a1.view_of(), vein.proto.EV_WL_POINTER_MOTION) == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+        let mut_wire_surf_a: u32 = 0u32
+        for ev in evs_a1 {
+            if ev.opcode == vein.proto.EV_WL_POINTER_ENTER {
+                assert ev.body.len() >= 16u64
+                mut_wire_surf_a = ipc_read_u32_le(ev.body.view_of(), 4u64)
+                assert mut_wire_surf_a != 0u32
+                assert ipc_read_u32_le(ev.body.view_of(), 8u64) == 50u32 * 256u32
+                assert ipc_read_u32_le(ev.body.view_of(), 12u64) == 60u32 * 256u32
+            }
+        }
+
+        // Button press + release go ONLY to A.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":272,\"pressed\":true}", 102u64)
+        let btn_a = read_client_wire(mut rt.display, ra.fd)
+        assert count_ipc_opcode(btn_a.view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 1u64
+        for ev in btn_a {
+            if ev.opcode == vein.proto.EV_WL_POINTER_BUTTON {
+                assert ipc_read_u32_le(ev.body.view_of(), 8u64) == 272u32
+                assert ipc_read_u32_le(ev.body.view_of(), 12u64) == 1u32
+            }
+        }
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":272,\"state\":\"released\"}", 103u64)
+        assert count_ipc_opcode(read_client_wire(mut rt.display, ra.fd).view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 1u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        // Motion within A emits zero pointer events/frames to B.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":200.0,\"y\":210.0}", 104u64)
+        assert count_ipc_opcode(read_client_wire(mut rt.display, ra.fd).view_of(), vein.proto.EV_WL_POINTER_MOTION) == 1u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        // Switch pointer focus to B: now buttons go ONLY to B, never A.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":900.0,\"y\":450.0}", 105u64)
+        let evs_a2 = read_client_wire(mut rt.display, ra.fd)
+        assert count_ipc_opcode(evs_a2.view_of(), vein.proto.EV_WL_POINTER_LEAVE) == 1u64
+        assert count_ipc_opcode(evs_a2.view_of(), vein.proto.EV_WL_POINTER_ENTER) == 0u64
+        let evs_b2 = read_client_wire(mut rt.display, rb.fd)
+        assert count_ipc_opcode(evs_b2.view_of(), vein.proto.EV_WL_POINTER_ENTER) == 1u64
+        for ev in evs_b2 {
+            if ev.opcode == vein.proto.EV_WL_POINTER_ENTER {
+                assert ipc_read_u32_le(ev.body.view_of(), 4u64) != 0u32
+            }
+        }
+
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":273,\"pressed\":true}", 106u64)
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert count_ipc_opcode(read_client_wire(mut rt.display, rb.fd).view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 1u64
+
+        drop_ipc_client_rig(ra)
+        drop_ipc_client_rig(rb)
+        destroy_ipc_test_runtime(move rt)
+    }
+}
+
+test "xwayland IPC input.key never broadcasts and targets only the keyboard-focused client" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = ipc_test_runtime()?
+        let state = new_test_state()
+        let ra = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 100, y: 100, width: 400, height: 300 })
+        let rb = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 800, y: 400, width: 300, height: 200 })
+
+        rt.xw.last_kbd_surface = ra.surf
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.key\",\"keycode\":30,\"pressed\":true}", 200u64)
+        let ka1 = read_client_wire(mut rt.display, ra.fd)
+        assert count_ipc_opcode(ka1.view_of(), vein.proto.EV_WL_KEYBOARD_KEY) == 1u64
+        for ev in ka1 {
+            if ev.opcode == vein.proto.EV_WL_KEYBOARD_KEY {
+                assert ipc_read_u32_le(ev.body.view_of(), 8u64) == 30u32
+                assert ipc_read_u32_le(ev.body.view_of(), 12u64) == 1u32
+            }
+        }
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        rt.xw.last_kbd_surface = rb.surf
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.key\",\"keycode\":31,\"pressed\":false}", 201u64)
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert count_ipc_opcode(read_client_wire(mut rt.display, rb.fd).view_of(), vein.proto.EV_WL_KEYBOARD_KEY) == 1u64
+
+        // Unfocused (both last_kbd_surface and focused_wl_surface zero) must NEVER broadcast,
+        // even when xw_client_id points at a live client (old fallback leaked to xw_client_id / everyone).
+        rt.xw.last_kbd_surface = 0u64
+        rt.focused_wl_surface = 0u64
+        rt.xw.xw_client_id = ra.cid
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.key\",\"keycode\":32,\"pressed\":true}", 202u64)
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        // When last_kbd_surface is unset but focused_wl_surface is set, use focused_wl_surface's client.
+        rt.focused_wl_surface = ra.surf
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.key\",\"keycode\":33,\"pressed\":true}", 203u64)
+        assert count_ipc_opcode(read_client_wire(mut rt.display, ra.fd).view_of(), vein.proto.EV_WL_KEYBOARD_KEY) == 1u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        drop_ipc_client_rig(ra)
+        drop_ipc_client_rig(rb)
+        destroy_ipc_test_runtime(move rt)
+    }
+}
+
+test "xwayland IPC synthetic input is blocked during builtin and external session lock" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = ipc_test_runtime()?
+        let state = new_test_state()
+        let ra = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 100, y: 100, width: 400, height: 300 })
+        let rb = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 800, y: 400, width: 300, height: 200 })
+
+        // Establish unlocked focus and baseline delivery.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":150.0,\"y\":150.0}", 300u64)
+        let _ = read_client_wire(mut rt.display, ra.fd)
+        rt.xw.last_kbd_surface = ra.surf
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":272,\"pressed\":true}", 301u64)
+        assert count_ipc_opcode(read_client_wire(mut rt.display, ra.fd).view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 1u64
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.key\",\"keycode\":30,\"pressed\":true}", 302u64)
+        assert count_ipc_opcode(read_client_wire(mut rt.display, ra.fd).view_of(), vein.proto.EV_WL_KEYBOARD_KEY) == 1u64
+
+        // Built-in shell lock.
+        state.lock_power.perform_lock_now()
+        let px_before = state.input.pointer_x
+        let py_before = state.input.pointer_y
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":900.0,\"y\":450.0}", 303u64)
+        assert state.input.pointer_x == px_before
+        assert state.input.pointer_y == py_before
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":272,\"pressed\":true}", 304u64)
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.key\",\"keycode\":30,\"pressed\":true}", 305u64)
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+        state.lock_power.unlock()
+
+        // External ext_session_lock_v1 (lock_power.locked is false — gates.blood alone misses this!).
+        assert !state.lock_power.locked
+        rt.handlers.session_lock.locked = true
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":950.0,\"y\":500.0}", 306u64)
+        assert state.input.pointer_x == px_before
+        assert state.input.pointer_y == py_before
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":272,\"pressed\":false}", 307u64)
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.key\",\"keycode\":30,\"pressed\":false}", 308u64)
+        assert read_client_wire(mut rt.display, ra.fd).len() == 0u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+        rt.handlers.session_lock.locked = false
+
+        // Sanity: delivery resumes after unlock.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.button\",\"button\":272,\"pressed\":true}", 309u64)
+        assert count_ipc_opcode(read_client_wire(mut rt.display, ra.fd).view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 1u64
+        assert read_client_wire(mut rt.display, rb.fd).len() == 0u64
+
+        drop_ipc_client_rig(ra)
+        drop_ipc_client_rig(rb)
+        destroy_ipc_test_runtime(move rt)
+    }
+}
+
+test "xwayland IPC input.pointer honors minimized, layer-shell, overlays, and confinement" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = ipc_test_runtime()?
+        let state = new_test_state()
+        let ra = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 200, y: 150, width: 600, height: 400 })
+        let rb = make_ipc_client_rig(mut rt, mut state, artery.state.views.Rect { x: 1200, y: 700, width: 200, height: 200 })
+        let vid_a = state.stack_order[0]
+
+        // Baseline enter on surf_a to learn its wire surface id.
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":300.0,\"y\":220.0}", 400u64)
+        assert rt.pointer_wl_surface == ra.surf
+        let wire_surf_a: u32 = 0u32
+        let evs_a0 = read_client_wire(mut rt.display, ra.fd)
+        for ev in evs_a0 {
+            if ev.opcode == vein.proto.EV_WL_POINTER_ENTER {
+                wire_surf_a = ipc_read_u32_le(ev.body.view_of(), 4u64)
+            }
+        }
+        assert wire_surf_a != 0u32
+        let _ = read_client_wire(mut rt.display, rb.fd)
+
+        // Minimized view must not be hit-tested.
+        if state.views.find_index(vid_a) is .Some(vidx) {
+            state.views.items[vidx].minimized = true
+        }
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":301.0,\"y\":221.0}", 401u64)
+        assert rt.pointer_wl_surface != ra.surf
+        let _ = read_client_wire(mut rt.display, ra.fd)
+        let _ = read_client_wire(mut rt.display, rb.fd)
+        if state.views.find_index(vid_a) is .Some(vidx) {
+            state.views.items[vidx].minimized = false
+        }
+
+        // Layer-shell Overlay above view A: point (250, 40) is inside layer (0,0,600,80) and outside view A,
+        // then test overlapping point (250, 180) after expanding layer height to 200.
+        let layer_surf = vein.wl.create_server_resource(rb.cid, vein.proto.IFACE_WL_SURFACE, 4u32)
+        assert layer_surf != 0u64
+        add_ipc_surface_buf(mut rt, layer_surf, rb.cid, 600, 200)
+        let ls = vein.desktop.LayerSurface.new(77u64, layer_surf, 1u64, .Overlay, "test-layer")
+        ls.mapped = true
+        ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 600i32, 200i32)
+        rt.space.layer_maps[0].layers.push(move ls)
+
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":250.0,\"y\":180.0}", 402u64)
+        assert rt.pointer_wl_surface == layer_surf
+        let evs_b_layer = read_client_wire(mut rt.display, rb.fd)
+        let saw_layer_enter = false
+        for ev in evs_b_layer {
+            if ev.opcode == vein.proto.EV_WL_POINTER_ENTER {
+                saw_layer_enter = true
+                assert ipc_read_u32_le(ev.body.view_of(), 4u64) != 0u32
+                assert ipc_read_u32_le(ev.body.view_of(), 8u64) == 250u32 * 256u32
+                assert ipc_read_u32_le(ev.body.view_of(), 12u64) == 180u32 * 256u32
+            }
+        }
+        assert saw_layer_enter
+        let _ = read_client_wire(mut rt.display, ra.fd)
+        rt.space.layer_maps[0].layers = []
+
+        // Non-passthrough shell overlay beats underlying view A; passthrough passes through to view A.
+        let shell_surf = vein.wl.create_server_resource(rb.cid, vein.proto.IFACE_WL_SURFACE, 4u32)
+        assert shell_surf != 0u64
+        add_ipc_surface_buf(mut rt, shell_surf, rb.cid, 1920, 1080)
+        rt.shell_surface_id = shell_surf
+        state.overlays.push(artery.state.render_frame.ShellOverlayRect {
+            rect: artery.state.views.Rect { x: 220, y: 160, width: 150, height: 60 },
+            blur: false,
+            keep_focus: false,
+            passthrough: false,
+        })
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":250.0,\"y\":180.0}", 403u64)
+        assert rt.pointer_wl_surface == shell_surf
+        let _ = read_client_wire(mut rt.display, rb.fd)
+        let _ = read_client_wire(mut rt.display, ra.fd)
+
+        state.overlays[0].passthrough = true
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":251.0,\"y\":181.0}", 404u64)
+        assert rt.pointer_wl_surface == ra.surf
+        let _ = read_client_wire(mut rt.display, ra.fd)
+        let _ = read_client_wire(mut rt.display, rb.fd)
+        state.overlays = []
+        rt.shell_surface_id = 0u64
+
+        // Active zwp_confined_pointer_v1 region (50,50,200,100) on surf_a (box 200,150):
+        // target (900, 500) must be clamped to region max (449, 299) before hit-testing & enter/motion.
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 850u64, client_id: ra.cid, surface_id: ra.surf, locked: false, lifetime: 2u32,
+            active: true, pending_region_obj_id: 0u64, has_pending_region: false,
+            region_rects: [vein.util.RectI32.new(50i32, 50i32, 200i32, 100i32)],
+            hint_x: 0.0, hint_y: 0.0, has_hint: false,
+        })
+        rt.handle_ipc_xwayland(mut state, 1u64, "{\"type\":\"input.pointer\",\"x\":900.0,\"y\":500.0}", 405u64)
+        assert state.input.pointer_x == 449.0
+        assert state.input.pointer_y == 299.0
+        assert rt.pointer_wl_surface == ra.surf
+
+        drop_ipc_client_rig(ra)
+        drop_ipc_client_rig(rb)
+        destroy_ipc_test_runtime(move rt)
+    }
+}

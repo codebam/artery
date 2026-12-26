@@ -1,0 +1,211 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Regression tests for `artery_sys_unix_listen` TOCTOU / socket mode hardening and
+/// runtime-dir resolution without a predictable `/tmp/artery-runtime-<euid>` fallback.
+///
+/// Covers `apps/artery/c/artery_sys.c` `artery_sys_unix_listen` (0600 socket mode,
+/// symlink/non-socket unlink refusal under `unlink_existing != 0`, world-writable
+/// parent directory refusal) and public socket path resolution with `XDG_RUNTIME_DIR`
+/// unset or empty (`artery.ipc.server.default_socket_path` and `artery.msg.socket.discover`).
+///
+/// Note: `runtime_base_dir` in `runtime_dbus.blood` is `priv`; its `/tmp/artery-runtime-<euid>`
+/// fallback removal and C `unix_listen` parent-mode check are tracked by `t_c8baca3a`.
+namespace artery.tests
+
+priv fn rt_toctou_listen(path: str, backlog: i32, unlink_existing: i32) -> i32 needs { artery.sys.ArterySys } {
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -22i32 }
+        artery.sys.ArterySys.unix_listen(cp, backlog, unlink_existing)
+    }
+}
+
+priv fn rt_toctou_validate_socket(path: str) -> i32 needs { artery.sys.ArterySys } {
+    let uid: [u32; 1] = [0u32]
+    let mode: [u32; 1] = [0u32]
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -22i32 }
+        artery.sys.ArterySys.validate_unix_socket(cp, mut uid, mut mode)
+    }
+}
+
+priv fn rt_toctou_lstat_mode(path: str) -> Option<u32> needs { std.os.Libc } {
+    let st = std.os.lstat(path) catch { std.os.Errno { .. } => return .None }
+    .Some(std.sys.stat_mode(st).to_u32())
+}
+
+priv fn rt_toctou_chmod_path(path: str, mode: u32) -> bool needs { std.os.Libc, artery.sys.ArterySys } {
+    let fd = std.os.Libc.open(path, 0i32, 0u32) catch { std.os.Errno { .. } => return false }
+    let ok = try {
+        std.os.fchmod(fd, mode)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let _ = artery.sys.ArterySys.fd_close(fd)
+    ok
+}
+
+priv fn rt_toctou_mkdir_private(path: str) -> bool needs { std.os.Libc, artery.sys.ArterySys } {
+    std.os.mkdir(path, 0o700u32) catch { std.os.Errno { .. } => return false }
+    rt_toctou_chmod_path(path, 0o700u32)
+}
+
+priv fn rt_toctou_write_fixture(path: str, content: str) -> i32 needs { artery.sys.ArterySys } {
+    let bytes = std.bytes.of_str(content)
+    provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -22i32 }
+        artery.sys.ArterySys.write_file(cp, bytes.view_of(), bytes.len())
+    }
+}
+
+priv fn rt_toctou_read_fixture(path: str) -> str needs { std.os.Libc, artery.sys.ArterySys } {
+    let fd = std.os.Libc.open(path, 0i32, 0u32) catch { std.os.Errno { .. } => return "" }
+    let buf: [u8; 512] = [0u8; 512]
+    let n = artery.sys.ArterySys.fd_read(fd, mut buf, 512u64)
+    let _ = artery.sys.ArterySys.fd_close(fd)
+    if n <= 0i64 {
+        return ""
+    }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) catch { std.Malformed { .. } => "" }
+}
+
+priv fn rt_toctou_unlink_quiet(path: str) needs { std.os.Libc } {
+    std.os.unlink_quiet(path)
+}
+
+priv fn rt_toctou_rmdir_quiet(path: str) needs { std.os.Libc } {
+    std.os.rmdir(path) catch { std.os.Errno { .. } => () }
+}
+
+test "sec_unix_listen_creates_private_0600_socket" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let base = make_runtime_dir_path("sec-sock-mode")
+        assert rt_toctou_mkdir_private(base)
+        let sock = std.path.join(base, "ctl.sock")
+        let fd = rt_toctou_listen(sock, 64i32, 0i32)
+        assert fd >= 0i32
+        if fd >= 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(fd)
+        }
+        assert rt_toctou_validate_socket(sock) == 0i32
+        if rt_toctou_lstat_mode(sock) is .Some(m) {
+            assert (m & 0o777u32) == 0o600u32
+        } else {
+            assert false
+        }
+        rt_toctou_unlink_quiet(sock)
+        rt_toctou_rmdir_quiet(base)
+    }
+}
+
+test "sec_unix_listen_refuses_symlink_target_under_unlink_existing" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let base = make_runtime_dir_path("sec-sock-symlink")
+        assert rt_toctou_mkdir_private(base)
+        let victim = std.path.join(base, "victim.txt")
+        let link = std.path.join(base, "ctl.sock")
+        assert rt_toctou_write_fixture(victim, "do-not-clobber") == 0i32
+        std.os.symlink(victim, link) catch { std.os.Errno { .. } => assert false }
+
+        // Production IpcServer.listen passes unlink_existing=1; symlink must not be unlinked/replaced.
+        let fd = rt_toctou_listen(link, 64i32, 1i32)
+        if fd >= 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(fd)
+        }
+        assert fd < 0i32
+
+        // The symlink itself and its target must remain intact.
+        if rt_toctou_lstat_mode(link) is .Some(m) {
+            assert (m & 0o170000u32) == 0o120000u32
+        } else {
+            assert false
+        }
+        assert rt_toctou_read_fixture(victim) == "do-not-clobber"
+
+        rt_toctou_unlink_quiet(link)
+        rt_toctou_unlink_quiet(victim)
+        rt_toctou_rmdir_quiet(base)
+    }
+}
+
+test "sec_unix_listen_refuses_regular_file_unlink_target" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let base = make_runtime_dir_path("sec-sock-regfile")
+        assert rt_toctou_mkdir_private(base)
+        let target = std.path.join(base, "existing.sock")
+        assert rt_toctou_write_fixture(target, "regular-file-marker") == 0i32
+
+        let fd = rt_toctou_listen(target, 64i32, 1i32)
+        if fd >= 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(fd)
+        }
+        assert fd < 0i32
+        if rt_toctou_lstat_mode(target) is .Some(m) {
+            assert (m & 0o170000u32) == 0o100000u32
+        } else {
+            assert false
+        }
+        assert rt_toctou_read_fixture(target) == "regular-file-marker"
+
+        rt_toctou_unlink_quiet(target)
+        rt_toctou_rmdir_quiet(base)
+    }
+}
+
+test "sec_unix_listen_refuses_world_writable_parent_dir" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let base = make_runtime_dir_path("sec-sock-wwparent")
+        assert rt_toctou_mkdir_private(base)
+        let world_dir = std.path.join(base, "world")
+        assert rt_toctou_mkdir_private(world_dir)
+        assert rt_toctou_chmod_path(world_dir, 0o777u32)
+        if rt_toctou_lstat_mode(world_dir) is .Some(m) {
+            assert (m & 0o777u32) == 0o777u32
+        }
+
+        let sock = std.path.join(world_dir, "ctl.sock")
+        let fd = rt_toctou_listen(sock, 64i32, 0i32)
+        if fd >= 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(fd)
+        }
+        assert fd < 0i32
+
+        rt_toctou_unlink_quiet(sock)
+        assert rt_toctou_chmod_path(world_dir, 0o700u32)
+        rt_toctou_rmdir_quiet(world_dir)
+        rt_toctou_rmdir_quiet(base)
+    }
+}
+
+test "sec_runtime_dir_unset_refuses_tmp_fallback_in_socket_resolution" {
+    provide { artery.sys.ArterySys, std.os.Libc } {
+        let base = make_runtime_dir_path("sec-xdg-runtime")
+        assert rt_toctou_mkdir_private(base)
+        let fallback_prefix = "/tmp/artery-runtime-"
+
+        provide { std.sys.Env.Test, std.sys.SystemFs } {
+            std.sys.Env.Test.unset("XDG_RUNTIME_DIR")
+            std.sys.Env.Test.unset("ARTERY_SOCKET")
+            std.sys.Env.Test.unset("VIEWPORT_SOCKET")
+            std.sys.Env.Test.unset("WAYLAND_DISPLAY")
+
+            // Unset XDG_RUNTIME_DIR: refuse rather than synthesizing a /tmp path.
+            assert artery.ipc.server.default_socket_path() is .None
+            assert artery.msg.socket.discover() is .Err(_)
+
+            // Empty XDG_RUNTIME_DIR is treated identically to unset.
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", "")
+            assert artery.ipc.server.default_socket_path() is .None
+            assert artery.msg.socket.discover() is .Err(_)
+
+            // Setting a valid private XDG_RUNTIME_DIR uses that directory, never the fallback.
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", base)
+            if artery.ipc.server.default_socket_path() is .Some(p) {
+                assert p.starts_with(base)
+                assert !p.starts_with(fallback_prefix)
+            } else {
+                assert false
+            }
+        }
+        rt_toctou_rmdir_quiet(base)
+    }
+}

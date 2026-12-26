@@ -24,13 +24,19 @@ LOCK_CLIENT=${2:?}
 CAPTURE_CLIENT=${3:?}
 PAINT_CLIENT=${4:?}
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 2
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 PAINT_PID=
+CLEANUP_DONE=
 
 cleanup() {
-	[ -n "$PAINT_PID" ] && kill "$PAINT_PID" 2>/dev/null
+	[ -n "$CLEANUP_DONE" ] && return
+	CLEANUP_DONE=1
+	if [ -n "$PAINT_PID" ]; then
+		kill "$PAINT_PID" 2>/dev/null
+		wait "$PAINT_PID" 2>/dev/null
+	fi
 	if [ -n "$COMPOSITOR_PID" ] && kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 		kill -TERM "$COMPOSITOR_PID" 2>/dev/null
 		# By pid, never by name: this runs on developer machines where the
@@ -41,9 +47,12 @@ cleanup() {
 		done
 		kill -KILL "$COMPOSITOR_PID" 2>/dev/null
 	fi
+	if [ -n "$COMPOSITOR_PID" ]; then
+		wait "$COMPOSITOR_PID" 2>/dev/null
+	fi
 	rm -rf "$WORK"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 # Off whatever session is already running: this starts its own compositor and
 # must not join, or be joined to, the one the developer is sitting in. The
@@ -140,19 +149,38 @@ if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
 fi
 echo "ok   the compositor survives the locker"
 
-# Give it a moment to notice the client is gone and repaint.
-sleep 1
+# Give it a bounded moment to notice the client is gone and repaint. The log
+# line saying the session stays locked is written when the compositor clears
+# the dropped locker's surfaces, so wait for that rather than sleeping a
+# fixed second.
+for _ in $(seq 100); do
+	grep -q "session lock client exited without unlocking; session stays locked" "$LOG" 2>/dev/null && break
+	kill -0 "$COMPOSITOR_PID" 2>/dev/null || break
+	sleep 0.1
+done
 
 # The whole point: what is on the screen now.
 #
 # With the unlocked half above this is the pair that pins both halves of the
 # fix: unlocked captures carry the desktop (2c1ccd45) and locked ones are
 # black (85d0e676) — the pre-fix in between had exactly one of the two right.
-if "$CAPTURE_CLIENT" --output 000000; then
+# Ask the capture client until it answers black, bounded, so a repaint that
+# has not landed yet is waited for rather than raced.
+covered=
+for _ in $(seq 50); do
+	if "$CAPTURE_CLIENT" --output 000000 >"$WORK/capture.log" 2>&1; then
+		covered=yes
+		break
+	fi
+	kill -0 "$COMPOSITOR_PID" 2>/dev/null || break
+	sleep 0.1
+done
+if [ -n "$covered" ]; then
 	echo "ok   the screen stays covered after the locker dies"
 	status=0
 else
 	echo "FAIL the screen is not covered after the locker dies"
+	"$CAPTURE_CLIENT" --output 000000
 	status=1
 fi
 

@@ -1,0 +1,455 @@
+namespace vein
+
+// Deterministic PRNG helpers (splitmix64) so the property tests are reproducible.
+priv fn slot_hash64(input: u64) -> u64 {
+    let z = std.u64.wrapping_add(input, 0x9E3779B97F4A7C15u64)
+    let a = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58476D1CE4E5B9u64)
+    let b = std.u64.wrapping_mul(a ^ (a >> 27u64), 0x94D049BB133111EBu64)
+    b ^ (b >> 31u64)
+}
+
+priv fn slot_rand64(seed: u64, slot: u64) -> u64 {
+    let stream = std.u64.wrapping_add(seed, std.u64.wrapping_mul(slot, 0x9E3779B97F4A7C15u64))
+    slot_hash64(stream)
+}
+
+test "util SlotTable handles pack roundtrip and basic lifecycle" {
+    assert util.handle_pack(1u32, 0u32) == (1u64 << 32u64)
+    assert util.handle_pack(0u32, 0u32) == 0u64
+    assert util.handle_gen(util.handle_pack(7u32, 9u32)) == 7u32
+    assert util.handle_idx(util.handle_pack(7u32, 9u32)) == 9u32
+
+    let seed = 0x5107AB1Eu64
+    for i in 0..128u64 {
+        let g = slot_rand64(seed, i * 2u64 + 1u64).to_u32()
+        let idx = slot_rand64(seed, i * 2u64 + 2u64).to_u32()
+        let h = util.handle_pack(g, idx)
+        assert util.handle_gen(h) == g
+        assert util.handle_idx(h) == idx
+        assert util.handle_pack(util.handle_gen(h), util.handle_idx(h)) == h
+    }
+
+    let t: util.SlotTable<u64> = util.SlotTable.new()
+    assert t.len() == 0u64
+    assert t.is_empty()
+    assert t.active_count == 0u64
+    assert !t.contains(0u64)
+    assert t.get_view(0u64).is_none()
+    assert t.remove(0u64).is_none()
+    assert !t.contains(util.handle_pack(1u32, 5u32))
+    assert t.get_view(util.handle_pack(1u32, 5u32)).is_none()
+    assert t.remove(util.handle_pack(1u32, 5u32)).is_none()
+
+    let h1 = t.insert(101u64)
+    let h2 = t.insert(202u64)
+    assert h1 != 0u64 && h2 != 0u64
+    assert util.handle_gen(h1) == 1u32 && util.handle_idx(h1) == 0u32
+    assert util.handle_gen(h2) == 1u32 && util.handle_idx(h2) == 1u32
+    assert t.len() == 2u64 && t.active_count == 2u64 && !t.is_empty()
+    assert t.contains(h1) && t.contains(h2)
+    if t.get_view(h1) is .Some(v) {
+        assert v == 101u64
+    } else {
+        assert false
+    }
+    if t.get_view(h2) is .Some(v) {
+        assert v == 202u64
+    } else {
+        assert false
+    }
+
+    if t.remove(h1) is .Some(v) {
+        assert v == 101u64
+    } else {
+        assert false
+    }
+    assert t.len() == 1u64 && t.active_count == 1u64
+    assert !t.contains(h1)
+    assert t.get_view(h1).is_none()
+    assert t.remove(h1).is_none()
+    assert t.active_count == 1u64
+
+    // Reusing the free slot bumps the generation so the old handle stays stale.
+    let h3 = t.insert(303u64)
+    assert h3 != 0u64
+    assert util.handle_idx(h3) == util.handle_idx(h1)
+    assert util.handle_gen(h3) != util.handle_gen(h1)
+    assert util.handle_gen(h3) == 2u32
+    assert !t.contains(h1)
+    assert t.contains(h3)
+    if t.get_view(h3) is .Some(v) {
+        assert v == 303u64
+    } else {
+        assert false
+    }
+    if t.get_view(h2) is .Some(v) {
+        assert v == 202u64
+    } else {
+        assert false
+    }
+    assert t.len() == 2u64
+
+    // Out-of-range index and wrong generation handles are rejected.
+    assert !t.contains(util.handle_pack(1u32, 99u32))
+    assert t.get_view(util.handle_pack(1u32, 99u32)).is_none()
+    assert t.remove(util.handle_pack(1u32, 99u32)).is_none()
+    assert !t.contains(util.handle_pack(2u32, util.handle_idx(h2)))
+    assert t.get_view(util.handle_pack(2u32, util.handle_idx(h2))).is_none()
+
+    t.clear()
+    assert t.is_empty() && t.len() == 0u64 && t.active_count == 0u64
+    assert !t.contains(h2) && !t.contains(h3)
+    assert t.get_view(h2).is_none() && t.get_view(h3).is_none()
+
+    // Insert after clear reuses the last freed slot with a bumped generation.
+    let h4 = t.insert(404u64)
+    assert h4 != 0u64
+    assert util.handle_gen(h4) != 0u32
+    assert util.handle_idx(h4) == util.handle_idx(h2)
+    assert util.handle_gen(h4) != util.handle_gen(h2)
+    assert !t.contains(h2) && t.contains(h4)
+    assert t.len() == 1u64 && t.active_count == 1u64
+    if t.get_view(h4) is .Some(v) {
+        assert v == 404u64
+    } else {
+        assert false
+    }
+}
+
+test "util SlotTable model-checked random insert remove clear" {
+    let t: util.SlotTable<u64> = util.SlotTable.new()
+    let active_handles: Vec<u64> = []
+    let active_values: Vec<u64> = []
+    let stale_handles: Vec<u64> = []
+    let seed = 0x5107AB1E5EEDu64
+    let next_value = 1u64
+    let inserts = 0u64
+    let removes = 0u64
+    let clears = 0u64
+    let iters = 256u64
+
+    for i in 0..iters {
+        let r = slot_rand64(seed, i)
+        let op = r % 12u64
+        if op < 5u64 {
+            let val = next_value
+            let h = t.insert(val)
+            assert h != 0u64
+            assert util.handle_gen(h) != 0u32
+            assert util.handle_idx(h).to_u64() < t.entries.len()
+            assert util.handle_pack(util.handle_gen(h), util.handle_idx(h)) == h
+            assert !active_handles.contains(h)
+            assert t.contains(h)
+            if t.get_view(h) is .Some(v) {
+                assert v == val
+            } else {
+                assert false
+            }
+            active_handles.push(h)
+            active_values.push(val)
+            next_value += 1u64
+            inserts += 1u64
+        } else if op < 10u64 {
+            if active_handles.len() > 0u64 {
+                let idx = (r >> 32u64) % active_handles.len()
+                let h = active_handles[idx]
+                let val = active_values[idx]
+                let last = active_handles.len() - 1u64
+                if idx != last {
+                    active_handles[idx] = active_handles[last]
+                    active_values[idx] = active_values[last]
+                }
+                let new_len = active_handles.len() - 1u64
+                active_handles.truncate(new_len)
+                active_values.truncate(new_len)
+
+                if t.remove(h) is .Some(v) {
+                    assert v == val
+                } else {
+                    assert false
+                }
+                assert !t.contains(h)
+                assert t.get_view(h).is_none()
+                assert t.remove(h).is_none()
+                stale_handles.push(h)
+                removes += 1u64
+            }
+        } else {
+            for j in 0..active_handles.len() {
+                stale_handles.push(active_handles[j])
+            }
+            active_handles.clear()
+            active_values.clear()
+            t.clear()
+            assert t.is_empty() && t.len() == 0u64 && t.active_count == 0u64
+            clears += 1u64
+        }
+
+        // Model-check every invariant after each mutation.
+        assert t.active_count == active_handles.len()
+        assert t.len() == active_handles.len()
+        assert t.is_empty() == (active_handles.len() == 0u64)
+        for j in 0..active_handles.len() {
+            let hj = active_handles[j]
+            let vj = active_values[j]
+            assert hj != 0u64
+            assert util.handle_gen(hj) != 0u32
+            assert util.handle_pack(util.handle_gen(hj), util.handle_idx(hj)) == hj
+            assert t.contains(hj)
+            if t.get_view(hj) is .Some(v) {
+                assert v == vj
+            } else {
+                assert false
+            }
+        }
+        for j in 0..stale_handles.len() {
+            let hs = stale_handles[j]
+            assert !t.contains(hs)
+            assert t.get_view(hs).is_none()
+            assert t.remove(hs).is_none()
+        }
+    }
+
+    assert inserts > 0u64 && removes > 0u64 && clears > 0u64
+    assert next_value == inserts + 1u64
+    t.clear()
+    assert t.is_empty() && t.active_count == 0u64
+}
+
+test "util SlotTable u32 generation wrap skips zero" {
+    let t: util.SlotTable<u64> = util.SlotTable.new()
+    let h1 = t.insert(11u64)
+    assert util.handle_gen(h1) == 1u32
+    assert util.handle_idx(h1) == 0u32
+
+    // Removing an entry at generation u32::MAX wraps to 1, never 0.
+    t.entries[0u64].gen = std.u32.MAX
+    let max_handle = util.handle_pack(std.u32.MAX, 0u32)
+    assert t.contains(max_handle)
+    if t.get_view(max_handle) is .Some(v) {
+        assert v == 11u64
+    } else {
+        assert false
+    }
+    assert !t.contains(h1)
+    if t.remove(max_handle) is .Some(v) {
+        assert v == 11u64
+    } else {
+        assert false
+    }
+    assert t.active_count == 0u64
+    assert t.entries[0u64].gen == 1u32
+    assert t.entries[0u64].gen != 0u32
+    assert !t.contains(max_handle)
+
+    let h2 = t.insert(22u64)
+    assert h2 != 0u64
+    assert util.handle_gen(h2) == 1u32
+    assert util.handle_gen(h2) != 0u32
+    assert util.handle_idx(h2) == 0u32
+    assert t.contains(h2)
+    if t.get_view(h2) is .Some(v) {
+        assert v == 22u64
+    } else {
+        assert false
+    }
+
+    // A free entry left at generation 0 is bumped to 1 on reuse.
+    let t2: util.SlotTable<u64> = util.SlotTable.new()
+    let a = t2.insert(7u64)
+    let _ = t2.remove(a)
+    t2.entries[0u64].gen = 0u32
+    let b = t2.insert(8u64)
+    assert b != 0u64
+    assert util.handle_gen(b) == 1u32
+    assert util.handle_gen(b) != 0u32
+    assert util.handle_idx(b) == 0u32
+    assert t2.contains(b)
+
+    // clear() applies the same generation-wrap guard.
+    let t3: util.SlotTable<u64> = util.SlotTable.new()
+    let c = t3.insert(9u64)
+    assert util.handle_gen(c) == 1u32
+    t3.entries[0u64].gen = std.u32.MAX
+    t3.clear()
+    assert t3.is_empty()
+    assert t3.entries[0u64].gen == 1u32
+    assert t3.entries[0u64].gen != 0u32
+}
+
+test "util MonotonicTime conversions round trips and saturation" {
+    let z = util.MonotonicTime.zero()
+    assert z.as_ns() == 0u64
+    assert util.MonotonicTime.from_ns(0u64) == z
+
+    let n = util.MonotonicTime.from_ns(1234567890123u64)
+    assert n.as_ns() == 1234567890123u64
+    let nmax = util.MonotonicTime.from_ns(std.u64.MAX)
+    assert nmax.as_ns() == std.u64.MAX
+
+    // from_ms exact conversion and upper saturation boundary.
+    assert util.MonotonicTime.from_ms(0u64).as_ns() == 0u64
+    assert util.MonotonicTime.from_ms(1u64).as_ns() == util.NS_PER_MS
+    assert util.MonotonicTime.from_ms(1234u64).as_ns() == 1_234_000_000u64
+    assert util.MonotonicTime.from_ms(18_446_744_073_709u64).as_ns() == 18_446_744_073_709_000_000u64
+    assert util.MonotonicTime.from_ms(18_446_744_073_710u64).as_ns() == std.u64.MAX
+    assert util.MonotonicTime.from_ms(std.u64.MAX).as_ns() == std.u64.MAX
+
+    // from_sec_nsec: high 32-bit seconds, nsec >= NS_PER_SEC, and saturation.
+    assert util.MonotonicTime.from_sec_nsec(0u32, 0u32, 0u32).as_ns() == 0u64
+    assert util.MonotonicTime.from_sec_nsec(0u32, 1u32, 0u32).as_ns() == util.NS_PER_SEC
+    let big = util.MonotonicTime.from_sec_nsec(1u32, 705_032_704u32, 123_456_789u32)
+    assert big.as_ns() == 5_000_000_000_123_456_789u64
+    assert big.tv_sec_hi() == 1u32
+    assert big.tv_sec_lo() == 705_032_704u32
+    assert big.tv_nsec() == 123_456_789u32
+
+    let unnorm = util.MonotonicTime.from_sec_nsec(0u32, 3u32, 2_500_000_000u32)
+    assert unnorm.as_ns() == 5_500_000_000u64
+    assert unnorm.tv_sec_hi() == 0u32
+    assert unnorm.tv_sec_lo() == 5u32
+    assert unnorm.tv_nsec() == 500_000_000u32
+
+    let high_sec = util.MonotonicTime.from_sec_nsec(1u32, 0u32, 42u32)
+    assert high_sec.as_ns() == 4_294_967_296_000_000_042u64
+    assert high_sec.tv_sec_hi() == 1u32
+    assert high_sec.tv_sec_lo() == 0u32
+    assert high_sec.tv_nsec() == 42u32
+
+    // Exact u64::MAX boundary and both saturation paths.
+    let exact_max = util.MonotonicTime.from_sec_nsec(4u32, 1_266_874_889u32, 709_551_615u32)
+    assert exact_max.as_ns() == std.u64.MAX
+    assert exact_max.tv_sec_hi() == 4u32
+    assert exact_max.tv_sec_lo() == 1_266_874_889u32
+    assert exact_max.tv_nsec() == 709_551_615u32
+    assert util.MonotonicTime.from_sec_nsec(4u32, 1_266_874_889u32, 709_551_616u32).as_ns() == std.u64.MAX
+    assert util.MonotonicTime.from_sec_nsec(4u32, 1_266_874_890u32, 0u32).as_ns() == std.u64.MAX
+    assert util.MonotonicTime.from_sec_nsec(std.u32.MAX, std.u32.MAX, std.u32.MAX).as_ns() == std.u64.MAX
+
+    // Near-boundary conversion that still fits must stay exact.
+    let sec_fit = 18_446_744_072u64
+    let hi_fit = (sec_fit >> 32u64).to_u32()
+    let lo_fit = (sec_fit & 0xFFFF_FFFFu64).to_u32()
+    let fit = util.MonotonicTime.from_sec_nsec(hi_fit, lo_fit, 999_999_999u32)
+    assert fit.as_ns() == sec_fit * util.NS_PER_SEC + 999_999_999u64
+    assert fit.tv_sec_hi() == hi_fit
+    assert fit.tv_sec_lo() == lo_fit
+    assert fit.tv_nsec() == 999_999_999u32
+
+    // as_ms truncates instead of rounding.
+    assert z.as_ms() == 0u64
+    assert util.MonotonicTime.from_ns(999_999u64).as_ms() == 0u64
+    assert util.MonotonicTime.from_ns(1_000_000u64).as_ms() == 1u64
+    assert util.MonotonicTime.from_ns(1_999_999u64).as_ms() == 1u64
+    assert util.MonotonicTime.from_ns(1_999_999_999u64).as_ms() == 1999u64
+    assert util.MonotonicTime.from_ns(1_234_567_890u64).as_ms() == 1234u64
+    assert nmax.as_ms() == 18_446_744_073_709u64
+
+    // tv_* decomposition at zero, 1.999999999s, and u64::MAX.
+    assert z.tv_sec_hi() == 0u32 && z.tv_sec_lo() == 0u32 && z.tv_nsec() == 0u32
+    let almost_two = util.MonotonicTime.from_ns(1_999_999_999u64)
+    assert almost_two.tv_sec_hi() == 0u32 && almost_two.tv_sec_lo() == 1u32
+    assert almost_two.tv_nsec() == 999_999_999u32
+    assert nmax.tv_sec_hi() == 4u32
+    assert nmax.tv_sec_lo() == 1_266_874_889u32
+    assert nmax.tv_nsec() == 709_551_615u32
+
+    // PRNG sweep across >2^32 second timestamps and exact ms conversions.
+    let iters = 192u64
+    let seed = 0xC10C4A11u64
+    for i in 0..iters {
+        let base = i * 4u64
+        let r1 = slot_rand64(seed, base + 1u64)
+        let r2 = slot_rand64(seed, base + 2u64)
+        let sec = r1 % 18_000_000_000u64
+        let nsec = r2 % 1_000_000_000u64
+        let hi = (sec >> 32u64).to_u32()
+        let lo = (sec & 0xFFFF_FFFFu64).to_u32()
+        let t = util.MonotonicTime.from_sec_nsec(hi, lo, nsec.to_u32())
+        let expected_ns = sec * util.NS_PER_SEC + nsec
+        assert t.as_ns() == expected_ns
+        assert t.tv_sec_hi() == hi
+        assert t.tv_sec_lo() == lo
+        assert t.tv_nsec() == nsec.to_u32()
+        assert t.as_ms() == expected_ns / util.NS_PER_MS
+
+        let ms = slot_rand64(seed, base + 3u64) % 18_000_000_000_000u64
+        let tm = util.MonotonicTime.from_ms(ms)
+        assert tm.as_ns() == ms * util.NS_PER_MS
+        assert tm.as_ms() == ms
+
+        let raw_ns = slot_rand64(seed, base + 4u64)
+        assert util.MonotonicTime.from_ns(raw_ns).as_ns() == raw_ns
+    }
+}
+
+test "util MonotonicTime arithmetic saturation and predicates" {
+    let z = util.MonotonicTime.zero()
+    let nmax = util.MonotonicTime.from_ns(std.u64.MAX)
+
+    // add_ns normal and saturation.
+    assert z.add_ns(0u64).as_ns() == 0u64
+    assert z.add_ns(5u64).as_ns() == 5u64
+    assert util.MonotonicTime.from_ns(100u64).add_ns(23u64).as_ns() == 123u64
+    assert nmax.add_ns(0u64).as_ns() == std.u64.MAX
+    assert nmax.add_ns(1u64).as_ns() == std.u64.MAX
+    assert util.MonotonicTime.from_ns(std.u64.MAX - 1u64).add_ns(1u64).as_ns() == std.u64.MAX
+    assert util.MonotonicTime.from_ns(std.u64.MAX - 1u64).add_ns(2u64).as_ns() == std.u64.MAX
+
+    // add_ms normal and saturation (both delta and sum paths).
+    assert z.add_ms(0u64).as_ns() == 0u64
+    assert z.add_ms(1u64).as_ns() == util.NS_PER_MS
+    assert util.MonotonicTime.from_ns(500u64).add_ms(2u64).as_ns() == 2_000_500u64
+    assert nmax.add_ms(1u64).as_ns() == std.u64.MAX
+    assert z.add_ms(std.u64.MAX).as_ns() == std.u64.MAX
+    assert util.MonotonicTime.from_ns(std.u64.MAX - util.NS_PER_MS).add_ms(1u64).as_ns() == std.u64.MAX
+    assert util.MonotonicTime.from_ns(std.u64.MAX - util.NS_PER_MS - 1u64).add_ms(1u64).as_ns() == std.u64.MAX - 1u64
+    assert util.MonotonicTime.from_ns(std.u64.MAX - util.NS_PER_MS + 1u64).add_ms(1u64).as_ns() == std.u64.MAX
+
+    // saturating_sub_ns covers a<b, a==b, a>b.
+    let a100 = util.MonotonicTime.from_ns(100u64)
+    let b40 = util.MonotonicTime.from_ns(40u64)
+    assert a100.saturating_sub_ns(b40) == 60u64
+    assert a100.saturating_sub_ns(a100) == 0u64
+    assert b40.saturating_sub_ns(a100) == 0u64
+    assert z.saturating_sub_ns(z) == 0u64
+    assert nmax.saturating_sub_ns(z) == std.u64.MAX
+    assert nmax.saturating_sub_ns(nmax) == 0u64
+    assert z.saturating_sub_ns(nmax) == 0u64
+
+    // has_reached is inclusive and monotonic.
+    assert z.has_reached(z)
+    assert a100.has_reached(b40)
+    assert !b40.has_reached(a100)
+    assert a100.has_reached(a100)
+    assert nmax.has_reached(nmax)
+    assert nmax.has_reached(a100)
+    assert !a100.has_reached(nmax)
+    assert z.has_reached(util.MonotonicTime.from_ns(0u64))
+
+    let iters = 256u64
+    let seed = 0xC10C4A71u64
+    for i in 0..iters {
+        let a_raw = slot_rand64(seed, i * 4u64 + 1u64)
+        let b_raw = slot_rand64(seed, i * 4u64 + 2u64)
+        let ta = util.MonotonicTime.from_ns(a_raw)
+        let tb = util.MonotonicTime.from_ns(b_raw)
+
+        let exp_sub = if a_raw >= b_raw { a_raw - b_raw } else { 0u64 }
+        assert ta.saturating_sub_ns(tb) == exp_sub
+        assert ta.has_reached(tb) == (a_raw >= b_raw)
+
+        let rem = std.u64.MAX - a_raw
+        let exp_add_ns = if b_raw > rem { std.u64.MAX } else { a_raw + b_raw }
+        assert ta.add_ns(b_raw).as_ns() == exp_add_ns
+
+        let delta_ms = b_raw % 1_000_000_000u64
+        let delta_ns = delta_ms * util.NS_PER_MS
+        let exp_add_ms = if delta_ns > rem { std.u64.MAX } else { a_raw + delta_ns }
+        assert ta.add_ms(delta_ms).as_ns() == exp_add_ms
+
+        assert ta.as_ns() == a_raw
+        assert ta.as_ms() == a_raw / util.NS_PER_MS
+        assert tb.as_ns() == b_raw
+    }
+}

@@ -20,8 +20,47 @@ function formatBytes(n) {
   if (!Number.isFinite(n) || n <= 0) return '0B';
   const units = ['B', 'K', 'M', 'G', 'T'];
   let i = 0;
-  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-  return `${n < 10 ? n.toFixed(1) : Math.round(n)}${units[i]}`;
+  /* Carry into the next unit when rounding this one would print 1024. */
+  while (i < units.length - 1) {
+    const rounded = n >= 9.95 ? Math.round(n) : Math.round(n * 10) / 10;
+    if (rounded < 1024) break;
+    n /= 1024;
+    i++;
+  }
+  return `${n >= 9.95 ? Math.round(n) : n.toFixed(1)}${units[i]}`;
+}
+
+/* Small DOM helpers shared by the bar's builders. New elements are made in one
+ * place, and in-place writes are guarded so a repaint touches only what
+ * changed. */
+function makeEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function setAttr(node, name, value) {
+  if (!node) return;
+  if (value === null || value === undefined) {
+    if (node.getAttribute?.(name) !== null) node.removeAttribute?.(name);
+  } else if (node.getAttribute?.(name) !== String(value)) {
+    node.setAttribute?.(name, String(value));
+  }
+}
+
+/* Keep a list of child elements by position: create missing ones, update all
+ * in place, remove leftovers. `nodes` may be `container.children` or a
+ * separate list for a container that holds other elements too. */
+function syncElements(container, nodes, items, create, update) {
+  for (let i = nodes.length; i < items.length; i++) {
+    nodes.push(create(items[i], i));
+    container.append(nodes[i]);
+  }
+  for (let i = 0; i < items.length; i++) update(nodes[i], items[i], i);
+  for (let i = items.length; i < nodes.length; i++) nodes[i]?.remove();
+  nodes.length = items.length;
+  return nodes;
 }
 
 /* The bar is drawn in two halves, because they change at wildly different
@@ -90,10 +129,13 @@ function showStatusOsd(status) {
   /* Expose the live region before changing its accessible text, so the first
      update is announced as reliably as subsequent updates. */
   el.hidden = false;
-  el.querySelector('.status-osd-icon').textContent = icon;
-  el.querySelector('.status-osd-level').style.width = `${muted ? 0 : percent}%`;
-  el.querySelector('.status-osd-value').textContent = `${percent}%`;
-  el.setAttribute('aria-label', `${label}${muted ? ' muted' : ''}, ${percent} percent`);
+  const iconEl = el.querySelector('.status-osd-icon');
+  if (iconEl) iconEl.textContent = icon;
+  const levelEl = el.querySelector('.status-osd-level');
+  if (levelEl) levelEl.style.width = `${muted ? 0 : percent}%`;
+  const valueEl = el.querySelector('.status-osd-value');
+  if (valueEl) valueEl.textContent = `${percent}%`;
+  setAttr(el, 'aria-label', `${label}${muted ? ' muted' : ''}, ${percent} percent`);
   setOverlay(`osd:${name}`, el, { passthrough: true });
 
   if (statusOsdTimer !== null) clearTimeout(statusOsdTimer);
@@ -108,43 +150,26 @@ function showStatusOsd(status) {
 /* ------------------------------------------------------------------------
  * More to show than fits
  *
- * A bar with more workspaces or windows on it than it has room for used to
- * simply run off the end of the strip: the last buttons were laid out past the
- * edge and painted over the modules on the right, or clipped away with nothing
- * to say anything was missing. What happens instead is one rule, and it is the
- * same for both halves of the chrome — the strip draws a window of its items
- * and exactly one carrier stands for the rest, so a bar that cannot show
- * everything says how much it is not showing.
- *
- * The cost of one button is estimated from the text it is about to carry
- * rather than measured. Measuring is getBoundingClientRect per button, which is
- * a synchronous reflow, and the chrome is re-synced from a relayout — which a
- * divider drag runs once per mousemove. What the estimate is made of is what
- * shell.css already says about the bar: around 7px a glyph, the button's own
- * padding, a 4px gap between buttons, and 16rem — the taskbar's `max-width` —
- * as the ceiling for one entry. It is a budget, not a layout: it decides only
- * whether there is more to say than room to say it, and by how much.
+ * A strip that cannot show everything draws a contiguous window of its items
+ * plus one carrier button standing for the rest. One button is priced from
+ * its text (around 7px a glyph, 22px padding, capped at the 16rem CSS limit
+ * and 4px apart) rather than measured, so a chrome sync stays free of
+ * synchronous reflows. The estimate decides only whether something is hidden,
+ * not the exact pixel layout.
  * --------------------------------------------------------------------- */
 
-const BAR_GLYPH_PX = 7;
-const BAR_ITEM_PAD_PX = 22;
 const BAR_ITEM_GAP_PX = 4;
-/* `.taskbar button { max-width: 16rem }` — and, since the pill cap, every
- * `.workspaces button` too — at the 16px root the bar is set in. */
+/* `.taskbar button { max-width: 16rem }` — and every `.workspaces button` —
+ * at the 16px root the bar is set in. */
 const BAR_ITEM_MAX_PX = 16 * 16;
-/* How much of the output the left half of the bar — workspaces and taskbar —
- * may claim at all. The modules on the right have widths of their own and
- * nothing here can shrink them, so the chrome is the half that yields. */
+/* How much of the output the left half of the bar may claim at all. */
 const BAR_CHROME_SHARE = 0.6;
-/* And how much of that the workspace pills may claim before the taskbar gets
- * any: the pills are one digit each on a default desktop, so a strip that
- * eats the whole left half would be a bar showing thirty workspace numbers and
- * no window titles. */
+/* And how much of that the workspace pills may claim before the taskbar. */
 const BAR_WORKSPACE_SHARE = 0.5;
 
 function barItemWidth(item) {
   const text = typeof item?.text === 'string' ? item.text : '';
-  return Math.min(BAR_ITEM_MAX_PX, text.length * BAR_GLYPH_PX + BAR_ITEM_PAD_PX);
+  return Math.min(BAR_ITEM_MAX_PX, text.length * 7 + 22);
 }
 
 function barItemsWidth(items) {
@@ -153,95 +178,57 @@ function barItemsWidth(items) {
     + BAR_ITEM_GAP_PX * (items.length - 1);
 }
 
-/* The width one output's chrome is allowed to claim, or Infinity when the
- * output has not been measured yet — an unbounded bar draws everything, which
- * is the old behaviour and the right answer before there is a screen. */
+/* Width one output's chrome may claim; Infinity until the output is measured. */
 function barChromeBudget(output) {
   const width = output?.rect?.width;
-  if (!Number.isFinite(width) || width <= 0) return Infinity;
-  return Math.floor(width * BAR_CHROME_SHARE);
+  return Number.isFinite(width) && width > 0
+    ? Math.floor(width * BAR_CHROME_SHARE) : Infinity;
 }
 
-/* The items a strip can draw within `budget` pixels.
- *
- * Every item fits: the list comes back untouched. Otherwise a contiguous
- * window of it does, and one carrier is added whose text is how many items the
- * window leaves out:
- *
- *  - an item marked `keep` is never left out. That is the pill of the
- *    workspace this output is showing and the taskbar entry with the
- *    keyboard, and they are the two things the strip exists to report. At most
- *    one of each is marked, which is why a single item is honoured here rather
- *    than a set of them;
- *  - the window is contiguous, so the order of what is drawn is the list's own
- *    order and a strip never looks shuffled;
- *  - when the window starts at the first item the carrier sits after it, which
- *    is the ordinary case: a strip that is too long loses its tail;
- *  - when the window had to be slid along to reach a `keep` item further out,
- *    the carrier sits in front of it instead and one count covers both ends —
- *    only one carrier, always, because a bar with two "+" buttons is a puzzle
- *    rather than a count;
- *  - a single item is never replaced by a carrier. There is nothing hidden, so
- *    there is no count to show, and a lone window's title clipped is worth
- *    more than a "+0".
- *
- * The budget is a soft one in exactly one respect: the item that has to stay
- * visible is drawn even when it alone is wider than the strip. Something over
- * the edge is a bar that looks full; losing the focused window is a bar that
- * lies. */
+/* Fit `items` into `budget` pixels. A `keep` item (the active workspace pill
+ * or focused window) is never hidden and the window grows right first, then
+ * left, to include it. Exactly one carrier reports how many items were left
+ * out: after the window when it starts at the head of the list, before it
+ * otherwise. A single item is never replaced by a carrier, and a keep item
+ * wider than the budget is drawn anyway. */
 function fitBarItems(items, budget, noun = 'items') {
-  if (!Array.isArray(items) || items.length < 2) return items;
-  if (!Number.isFinite(budget)) return items;
-  if (barItemsWidth(items) <= budget) return items;
+  if (!Array.isArray(items) || items.length < 2 || !Number.isFinite(budget)) {
+    return items;
+  }
+  const widths = items.map(barItemWidth);
+  const total = widths.reduce((a, b) => a + b, 0)
+    + BAR_ITEM_GAP_PX * (items.length - 1);
+  if (total <= budget) return items;
 
-  let last = items.length - 1;
+  let keep = items.length - 1;
   for (let i = items.length - 1; i >= 0; i--) {
-    if (items[i].keep) { last = i; break; }
+    if (items[i].keep) { keep = i; break; }
   }
 
-  /* The carrier's slot is reserved before the window is chosen, and reserved
-     at its widest: the count is not known until the window is, and a window
-     chosen against a narrower carrier than the one finally drawn could print
-     a count that does not fit. */
+  /* Reserve the widest possible carrier so a later count always fits. */
   const reserve = barItemWidth({ text: `+${items.length}` }) + BAR_ITEM_GAP_PX;
-
-  /* The window grows outward from the item that has to stay: to the right
-     first, because a strip that is too long loses its tail — that is the
-     ordinary case and the entries nearest the one that matters are the ones
-     worth keeping — and then to the left for whatever room is left. */
-  let start = last;
-  let end = last;
-  let used = barItemWidth(items[last]);
-  for (let i = last + 1; i < items.length; i++) {
-    const width = barItemWidth(items[i]) + BAR_ITEM_GAP_PX;
-    if (used + width + reserve > budget) break;
-    used += width;
-    end = i;
+  let start = keep;
+  let end = keep;
+  let used = widths[keep] + reserve;
+  while (end + 1 < items.length && used + widths[end + 1] + BAR_ITEM_GAP_PX <= budget) {
+    used += widths[++end] + BAR_ITEM_GAP_PX;
   }
-  for (let i = last - 1; i >= 0; i--) {
-    const width = barItemWidth(items[i]) + BAR_ITEM_GAP_PX;
-    if (used + width + reserve > budget) break;
-    used += width;
-    start = i;
+  while (start > 0 && used + widths[start - 1] + BAR_ITEM_GAP_PX <= budget) {
+    used += widths[--start] + BAR_ITEM_GAP_PX;
   }
 
-  const hidden = items.length - (end - start + 1);
+  const hidden = start + (items.length - 1 - end);
   if (hidden <= 0) return items;
-
   const carrier = {
     key: 'overflow',
     text: `+${hidden}`,
     className: 'overflow',
     label: `${hidden} more ${noun}`,
     current: false,
-    /* Read back by syncButtons' one click listener: a carrier stands for items
-       it cannot name, so there is nothing for a click on it to activate. */
+    /* Read back by syncButtons' click listener: nothing to activate. */
     carrier: true,
   };
   const shown = items.slice(start, end + 1);
-  /* Where it sits: after the window when the window is the head of the list —
-     the tail is what went — and in front of it when items went off the left
-     edge too. One carrier either way, because one count covers both ends. */
   return start === 0 ? [...shown, carrier] : [carrier, ...shown];
 }
 
@@ -259,59 +246,28 @@ function fitBarItems(items, budget, noun = 'items') {
  * window it was made for. It reads that back off the element instead, which is
  * also what makes one listener per button enough for the life of the bar. */
 function syncButtons(container, items, activate) {
-  const existing = [...container.children];
-
-  for (let i = 0; i < items.length; i++) {
-    let button = existing[i];
-    if (button === undefined) {
-      button = document.createElement('button');
-      /* One listener for the life of the element, so it cannot close over the
-         item it was made for — it reads the key off the element instead. A
-         carrier (see fitBarItems) has no item behind its key: it stands for
-         what is hidden, and there is nothing there to activate. */
+  syncElements(container, [...container.children], items,
+    () => {
+      const button = makeEl('button');
+      /* One listener for the life of the element, reading its key and carrier
+         flag off the element instead of closing over an item. */
       button.addEventListener('click', () => {
         if (button._carrier) return;
         activate(button.dataset.key);
       });
-      container.append(button);
-    }
-    const item = items[i];
-    /* Not guarded, unlike everything below: a plain property write dirties no
-       element, and this one has to change with the position — the last slot
-       before a strip shrinks is the carrier's and becomes a real item's. */
-    button._carrier = item.carrier === true;
-    /* Guarded exactly as renderBarModules() guards its strings: an assignment
-       dirties the element whether or not the value is new, and a dirty element
-       is a repaint of a bar that mostly has nothing to say. */
-    if (button.dataset.key !== item.key) button.dataset.key = item.key;
-    if (button.textContent !== item.text) button.textContent = item.text;
-    if (button.className !== item.className) button.className = item.className;
-    /* Named and stated for a reader, guarded the same way. A workspace button
-       is the digit and nothing else — "3" read aloud says nothing about what
-       it is or whether you are on it — and the taskbar's `focused` class is
-       the only thing that says which window has the keyboard. */
-    if (item.label && button.getAttribute?.('aria-label') !== item.label) {
-      button.setAttribute?.('aria-label', item.label);
-    }
-    /* The tooltip, for the same reason the tabs carry one (tiling.js): the
-       taskbar ellipsises (`.taskbar button` in shell.css, capped at 16rem),
-       so a long title's tail is reachable only by hover — `aria-label` alone
-       is invisible to a pointer. `label` is the full text for every item
-       here: the workspace pill's is the workspace name, a taskbar entry's
-       the window title (with ", floating" appended for a floating window —
-       the tooltip saying so is correct). The carrier's label says how much
-       is hidden, which is what its tooltip should say too. */
-    if (item.label && button.title !== item.label) button.title = item.label;
-    if (item.current !== undefined) {
-      const current = item.current ? 'true' : 'false';
-      if (button.getAttribute?.('aria-current') !== current) {
-        button.setAttribute?.('aria-current', current);
-      }
-    }
-  }
-
-  /* Whatever the last render needed and this one does not. */
-  for (let i = items.length; i < existing.length; i++) existing[i].remove();
+      return button;
+    },
+    (button, item) => {
+      /* _carrier decides whether a click activates, so it follows position. */
+      button._carrier = item.carrier === true;
+      if (button.dataset.key !== item.key) button.dataset.key = item.key;
+      setModule(button, item.text);
+      if (button.className !== item.className) button.className = item.className;
+      setAttr(button, 'aria-label', item.label || null);
+      setModuleTitle(button, item.label || '');
+      setAttr(button, 'aria-current',
+        item.current !== undefined ? (item.current ? 'true' : 'false') : null);
+    });
 }
 
 function renderBarChrome(name) {
@@ -381,8 +337,7 @@ function renderBarChrome(name) {
  * outright — it will be redrawn by the relayout that reveals it. */
 function renderBarModules(name) {
   const output = outputs.get(name);
-  if (!output) return;
-  if (output.el.classList.contains('bar-hidden')) return;
+  if (!output || !barOnScreen(output)) return;
 
   /* Show the active binding mode, as sway's bar does — without it there is no
    * way to tell that hjkl has stopped moving focus and started resizing.
@@ -394,7 +349,9 @@ function renderBarModules(name) {
    * badge; only draw it if an element is actually standing there. */
   const labels = [];
   if (output.hdr) labels.push('HDR');
-  if (currentMode !== 'default') labels.push(currentMode.toUpperCase());
+  if (typeof currentMode === 'string' && currentMode !== 'default') {
+    labels.push(currentMode.toUpperCase());
+  }
 
   if (output.modeEl) {
     const modeText = labels.join(' · ');
@@ -411,32 +368,23 @@ function renderBarModules(name) {
     }
   }
 
-  const s = lastStatus;
-  const m = output.modules;
+  const s = lastStatus || {};
+  const m = output.modules || {};
+  const nonNeg = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
   /* The clock is cached by the boundary it was formatted for, so a status
      sample between ticks does not format it again — and the cache lookup is
      behind `if (m.clock)`, because a `bar_items` override can leave no clock
      standing on this output at all. */
   if (m.clock) setModule(m.clock, clockTextCached());
-  setModule(m.cpu, s.cpu >= 0 ? ` ${Math.round(s.cpu)}%` : '');
-  setModule(m.memory, s.memory >= 0 ? `󰍛 ${Math.round(s.memory)}%` : '');
-  setModule(m.load, s.load !== undefined ? `󰓅 ${s.load.toFixed(2)}` : '');
+  setModule(m.cpu, nonNeg(s.cpu) ? ` ${Math.round(s.cpu)}%` : '');
+  setModule(m.memory, nonNeg(s.memory) ? `󰍛 ${Math.round(s.memory)}%` : '');
+  setModule(m.load, nonNeg(s.load) ? `󰓅 ${s.load.toFixed(2)}` : '');
   /* `-1` is the compositor's "statvfs failed" sentinel; a filesystem with no
      free space reports exactly 0 and must still draw "0B" — that is the one
      reading the module exists for. */
-  setModule(m.disk, s.disk_free >= 0 ? `󰋊 ${formatBytes(s.disk_free)}` : '');
-  setModule(m.net, s.net_rx !== undefined
+  setModule(m.disk, nonNeg(s.disk_free) ? `󰋊 ${formatBytes(s.disk_free)}` : '');
+  setModule(m.net, nonNeg(s.net_rx) && nonNeg(s.net_tx)
     ? `󰇚 ${formatBytes(s.net_rx)}/s 󰕒 ${formatBytes(s.net_tx)}/s` : '');
-  /* The throughput stays the number on the bar — it is what a status bar's
-     network module has always been — and which network it is goes in the
-     tooltip. Two figures and a name would not fit, and the name is the part
-     somebody looks up rather than watches. Only once the picker has been
-     opened at least once: nothing talks to NetworkManager before that, so
-     until then there is nothing truthful to say. */
-  setModuleTitle(m.net, networkTitle());
-  /* Not a status sample: nothing in `lastStatus` moves when the chord is
-     pressed, so the toggle is drawn from its own state. */
-  updateDndToggle(m.dnd);
   syncTray(output);
   renderBarWidgets(output);
 }
@@ -450,113 +398,6 @@ function setModule(el, text) {
  * sample. */
 function setModuleTitle(el, title) {
   if (el && el.title !== title) el.title = title;
-}
-
-/* What the network module's tooltip says. The wired case matters: a desktop on
- * a cable is online with no network joined, and a tooltip that said "not
- * connected" would be wrong in the way that sends somebody looking for a
- * fault. */
-function networkTitle() {
-  if (!networkState?.available) return 'network';
-  /* Sanitized (see state.js): this is the name a tooltip vouches for, and
-     a bidi override in it would reorder the trusted name into a spoof. */
-  if (networkState.ssid) return `network — ${displaySsid(networkState.ssid)}`;
-  if (networkState.wired) return 'network — wired';
-  return 'network — not connected';
-}
-
-/* ------------------------------------------------------------------------
- * Do not disturb
- * --------------------------------------------------------------------- */
-
-/* The bar's half of the toggle: the glyph, its state and its input. The state
- * itself is notifications.js's (see setNotificationDnd there), because that is
- * the file that knows what a suppressed popup means. This draws it and asks
- * for the change; it never decides one.
- *
- * A button on the bar rather than only the chord, because the chord is the
- * wrong shape for this: `Mod4+Shift+i` is how somebody already at the keyboard
- * goes quiet, and a switch that is on needs to be visible while it is on —
- * otherwise the desktop is silent and there is nothing on screen saying why. */
-const DND_OFF_GLYPH = '󰂚';
-const DND_ON_GLYPH = '󰂛';
-
-/* Bound once per element. The elements outlive the state — a status sample
- * updates them in place — so a listener rebound per render would be a leak for
- * no gain. */
-function wireDndToggle(el) {
-  if (!el || el._dndWired) return;
-  el._dndWired = true;
-  /* The same shape the tray's own buttons use: a click that is this toggle
-     stops at it, so the document's close-everything listener does not treat
-     the press as a click that missed a picker. Gated on the element's
-     current module: the elements are kept by position across a `bar_items`
-     change, so an element wired as `dnd` can be standing for `net` or
-     `clock` by the next click — and its module handler (wireWidget, bound
-     once like this one) reads `el._module` back at click time for exactly
-     that reason. Without the gate, such a reused element toggled DND on
-     every click beside its new action. The shipped `<button>` has no
-     `_module` — it is never reused — so it is asked whether it is the
-     toggle instead: the class the markup gives it. */
-  el.addEventListener('click', (e) => {
-    if (el._module !== undefined ? el._module !== 'dnd'
-      : !el.classList.contains('dnd')) return;
-    e.stopPropagation?.();
-    toggleNotificationDnd();
-  });
-  /* A `bar_items` override builds a plain span where the shipped markup has
-     a button, and `updateDndToggle` gives it `role="button"` and
-     `tabindex="0"` — so it is announced as a button and can take the
-     keyboard, but a span has no native activation and Enter/Space would do
-     nothing. Answer them here, the way a button does (the keys `keyNavKey`
-     activates on): toggle, and stop the press doing anything else — Space
-     would otherwise scroll. A real `<button>` already activates on these
-     keys and fires the click above, so wiring them there too would toggle
-     twice, once on the press and once on the click. A held key repeats;
-     one press is one toggle. Gated on the element's current module for the
-     click handler's reason: an element reused away from `dnd` must not
-     toggle on its new module's keys either. */
-  if (String(el.tagName ?? '').toLowerCase() !== 'button') {
-    el.addEventListener('keydown', (e) => {
-      if (el._module !== 'dnd') return;
-      if (e.key !== 'Enter' && e.key !== ' ') return;
-      if (isRepeatKeydown(e)) return;
-      e.preventDefault?.();
-      toggleNotificationDnd();
-    });
-  }
-}
-
-/* Guarded like every other write in this file: this runs on every status
- * sample, and assigning a glyph the element already has is a repaint of the
- * whole desktop. `aria-pressed` and the label change with it, so the state is
- * readable without seeing the colour or the glyph. */
-function updateDndToggle(el) {
-  if (!el) return;
-  const on = notificationDndManual;
-  const glyph = on ? DND_ON_GLYPH : DND_OFF_GLYPH;
-  if (el.textContent !== glyph) el.textContent = glyph;
-  if (el.classList.contains('active') !== on) el.classList.toggle('active', on);
-  /* A `bar_items` override builds a plain span where the shipped markup has a
-     button; the attributes make the two the same thing to a reader. */
-  if (el.getAttribute?.('role') !== 'button') el.setAttribute?.('role', 'button');
-  if (el.getAttribute?.('tabindex') !== '0') el.setAttribute?.('tabindex', '0');
-  const pressed = on ? 'true' : 'false';
-  if (el.getAttribute?.('aria-pressed') !== pressed) {
-    el.setAttribute?.('aria-pressed', pressed);
-  }
-  const label = on ? 'Do not disturb, on' : 'Do not disturb, off';
-  if (el.getAttribute?.('aria-label') !== label) {
-    el.setAttribute?.('aria-label', label);
-  }
-  if (el.title !== label) el.title = label;
-}
-
-/* Every bar that is showing one. Called when the state changes and from the
- * module pass, so a bar revealed after a change (its modules are skipped while
- * hidden) still draws the state it is in. */
-function renderDndToggles() {
-  for (const output of outputs.values()) updateDndToggle(output.modules?.dnd);
 }
 
 /* ------------------------------------------------------------------------
@@ -577,11 +418,33 @@ function renderDndToggles() {
  * it: a scheme outside `data:` and `https:` is treated as no icon at all, so
  * a backend that ever passed a raw app-supplied URL through could not make
  * the shell page issue requests on an application's behalf. Mirrors the
- * scheme check the wallpaper path does in commands.js (wallpaperVideoUrl). */
+ * scheme check the wallpaper path does in commands.js (wallpaperVideoUrl).
+ *
+ * A `data:` URL is an image only when its media type says so and its payload
+ * is base64: `data:text/html` and `data:image/svg+xml` would let an
+ * application run script from the shell's own origin. An `https:` URL is
+ * parsed with `URL` so the scheme is https and any embedded credentials are
+ * rejected, since userinfo could otherwise point the fetch somewhere the
+ * string does not appear to name. */
+const SAFE_IMAGE_DATA_URL =
+  /^data:image\/(png|jpeg|webp|gif|bmp|avif|x-icon);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_SAFE_IMAGE_URL_LENGTH = 8 * 1024 * 1024;
+
 function safeImageUrl(value) {
   if (typeof value !== 'string') return null;
   const url = value.trim();
-  return /^data:/i.test(url) || /^https:\/\//i.test(url) ? url : null;
+  if (url.length === 0 || url.length > MAX_SAFE_IMAGE_URL_LENGTH) return null;
+  if (SAFE_IMAGE_DATA_URL.test(url)) return url;
+  if (!/^https:\/\//i.test(url)) return null;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username !== '' || parsed.password !== '') return null;
+  return url;
 }
 
 /* The tray, replaced whole whenever the compositor sends one.
@@ -622,50 +485,46 @@ function syncTray(output) {
   const container = trayElement(output);
   if (!container) return;
 
-  const existing = [...container.children];
-  for (let i = 0; i < trayItems.length; i++) {
-    let el = existing[i];
-    if (el === undefined) {
-      el = document.createElement('button');
-      el.className = 'tray-item';
+  const items = (Array.isArray(trayItems) ? trayItems : [])
+    .filter((item) => item !== null && typeof item === 'object' && !Array.isArray(item));
+  syncElements(container, [...container.children], items,
+    () => {
+      const el = makeEl('button', 'tray-item');
       wireTrayItem(el);
-      container.append(el);
-    }
-    const item = trayItems[i];
-    el._tray = item;
+      return el;
+    },
+    (el, item) => {
+      el._tray = item;
 
-    /* The image element exists only while there is an icon to put in it. An
-       <img> with no source is a broken image in some engines and a request for
-       the page's own URL in others, and neither is a thing to leave on the
-       bar. A string that is not a scheme this page fetches is no icon, and
-       falls through to the letter below. */
-    const icon = safeImageUrl(item.icon);
-    if (icon) {
-      let img = el._img;
-      if (img === undefined) {
-        img = el._img = document.createElement('img');
-        el.append(img);
+      /* The image element exists only while there is an icon to put in it. An
+         <img> with no source is a broken image in some engines and a request
+         for the page's own URL in others. A string that is not a scheme this
+         page fetches is no icon and falls through to the letter below. */
+      const icon = safeImageUrl(item.icon);
+      if (icon) {
+        let img = el._img;
+        if (img === undefined) {
+          img = el._img = makeEl('img');
+          el.append(img);
+        }
+        if (img.src !== icon) img.src = icon;
+      } else if (el._img) {
+        el._img.remove();
+        el._img = undefined;
       }
-      /* Guarded like every other write in this file: assigning a src the
-         element already has is a fetch, a decode and a repaint of the whole
-         desktop. */
-      if (img.src !== icon) img.src = icon;
-    } else if (el._img) {
-      el._img.remove();
-      el._img = undefined;
-    }
-    /* An item with no icon draws its own first letter, so a program that
-       publishes nothing this shell can show is still something to click. */
-    const fallback = icon ? '' : (item.title || '?').slice(0, 1).toUpperCase();
-    if (el.dataset.fallback !== fallback) el.dataset.fallback = fallback;
+      const itemTitle = item.title == null ? '' : String(item.title);
+      const itemTooltip = item.tooltip == null ? '' : String(item.tooltip);
+      /* An item with no icon draws its own first letter, so a program that
+         publishes nothing this shell can show is still something to click. */
+      const fallback = icon ? '' : (itemTitle || '?').slice(0, 1).toUpperCase();
+      if (el.dataset.fallback !== fallback) el.dataset.fallback = fallback;
 
-    const title = item.tooltip || item.title || '';
-    if (el.title !== title) el.title = title;
-    const className = `tray-item ${item.status || 'active'}`;
-    if (el.className !== className) el.className = className;
-  }
-
-  for (let i = trayItems.length; i < existing.length; i++) existing[i].remove();
+      setModuleTitle(el, itemTooltip || itemTitle || '');
+      const status = item.status === 'passive' || item.status === 'needs-attention'
+        ? item.status : 'active';
+      const className = `tray-item ${status}`;
+      if (el.className !== className) el.className = className;
+    });
 }
 
 /* ------------------------------------------------------------------------
@@ -709,7 +568,8 @@ function trayItemElement(id) {
 function positionTrayMenuAt(x, y, bounds) {
   const width = 240;
   const left = snapI32(Math.max(bounds.left, Math.min(x, bounds.right - width))) ?? 0;
-  const top = snapI32(y) ?? 0;
+  const maxTop = Math.max(bounds.top, bounds.bottom - 120);
+  const top = snapI32(Math.max(bounds.top, Math.min(y, maxTop))) ?? 0;
   const maxHeight = Math.max(120, Math.round(bounds.bottom - top - 8));
   trayMenuEl.style.left = `${left}px`;
   trayMenuEl.style.top = `${top}px`;
@@ -718,7 +578,8 @@ function positionTrayMenuAt(x, y, bounds) {
 }
 
 function showTrayMenu(message) {
-  if (!message || !Number.isFinite(message.x) || !Number.isFinite(message.y)
+  if (!message || typeof message.id !== 'string' || message.id === ''
+      || !Number.isFinite(message.x) || !Number.isFinite(message.y)
       || outputs.size === 0) {
     return;
   }
@@ -736,13 +597,11 @@ function showTrayMenu(message) {
   trayMenuEl.replaceChildren();
   trayMenuEl.hidden = false;
 
-  const list = document.createElement('div');
-  list.className = 'tray-menu-list';
-  list.setAttribute('role', 'menu');
+  const list = makeEl('div', 'tray-menu-list');
   buildTrayMenuRows(list, message.items ?? [], 0);
   trayMenuEl.append(list);
-  trayMenuEl.setAttribute('role', 'dialog');
-  trayMenuEl.setAttribute('aria-label', 'Tray menu');
+  setAttr(trayMenuEl, 'role', 'menu');
+  setAttr(trayMenuEl, 'aria-label', 'Tray menu');
 
   /* Under the icon that was clicked, and inside the screen: a menu opened by
      the rightmost icon on the bar would otherwise run off the edge, and the
@@ -882,67 +741,73 @@ function redockTrayMenu() {
 /* One level of rows, and everything under it, indented.
  *
  * A row that has children is a toggle rather than a command: dbusmenu says so
- * by giving it children, and clicking one sends nothing to the application. */
-function buildTrayMenuRows(list, items, depth) {
+ * by giving it children, and clicking one sends nothing to the application.
+ * The tree comes from an application, so both its depth and its total node
+ * count are capped: a recursive menu cannot be allowed to grow the DOM until
+ * the shell wedges, and a string or array where a row or a child list belongs
+ * is ignored rather than treated as data. */
+const MAX_TRAY_MENU_DEPTH = 8;
+const MAX_TRAY_MENU_NODES = 500;
+
+function buildTrayMenuRows(list, items, depth, budget) {
+  if (!Array.isArray(items)) return;
+  if (!budget || !Number.isFinite(budget.remaining)) {
+    budget = { remaining: MAX_TRAY_MENU_NODES };
+  }
+  const depthNum = Number.isFinite(depth) ? Math.trunc(depth) : 0;
+  const clampedDepth = Math.max(0, Math.min(depthNum, MAX_TRAY_MENU_DEPTH));
+  const canDescend = depthNum < MAX_TRAY_MENU_DEPTH;
   for (const item of items) {
+    if (budget.remaining <= 0) return;
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue;
     if (item.kind === 'separator') {
-      const line = document.createElement('div');
-      line.className = 'tray-menu-separator';
-      list.append(line);
+      budget.remaining -= 1;
+      list.append(makeEl('div', 'tray-menu-separator'));
       continue;
     }
+    budget.remaining -= 1;
 
-    const row = document.createElement('button');
-    row.className = 'tray-menu-row';
+    const row = makeEl('button', 'tray-menu-row');
     /* The application's own id, so what the keyboard reports about a row —
        hovered, opened, chosen — can name it rather than a position. */
     row._itemId = item.id;
-    keyNavRowEl(row, item.label);
-    /* A menu's rows are menu items, not list options — the difference matters
-       to a reader, which announces "menu item 3 of 9" for one and "option" for
-       the other. keyNavRowEl sets the list-shaped role every other surface
-       here wants; this is the one that wants the other. */
-    row.setAttribute('role', item.toggle === 'radio' ? 'menuitemradio'
+    const labelText = String(item.label ?? '');
+    keyNavRowEl(row, labelText);
+    /* A menu's rows are menu items, not list options. keyNavRowEl sets the
+       list-shaped role every other surface wants; this one sets its own. */
+    setAttr(row, 'role', item.toggle === 'radio' ? 'menuitemradio'
       : item.toggle ? 'menuitemcheckbox' : 'menuitem');
-    if (item.toggle) row.setAttribute('aria-checked', item.checked ? 'true' : 'false');
-    if (item.children?.length) row.setAttribute('aria-haspopup', 'true');
-    if (!item.enabled) row.classList.add('disabled');
-    if (!item.enabled) row.setAttribute('aria-disabled', 'true');
+    if (item.toggle) setAttr(row, 'aria-checked', item.checked ? 'true' : 'false');
+    const children = canDescend && Array.isArray(item.children) ? item.children : [];
+    const hasChildren = children.length > 0;
+    if (hasChildren) {
+      setAttr(row, 'aria-haspopup', 'true');
+      row.classList.add('parent');
+    }
+    if (!item.enabled) {
+      row.classList.add('disabled');
+      setAttr(row, 'aria-disabled', 'true');
+    }
     if (item.checked) row.classList.add('checked');
-    if (item.children?.length) row.classList.add('parent');
-    if (depth > 0) row.style.paddingLeft = `${8 + depth * 14}px`;
+    if (clampedDepth > 0) row.style.paddingLeft = `${8 + clampedDepth * 14}px`;
 
-    /* The icon is fetched through the same allowlist the tray's own icons
-       are: see safeImageUrl. */
+    /* The icon is fetched through the same allowlist as the tray's icons. */
     const icon = safeImageUrl(item.icon);
     if (icon) {
-      const img = document.createElement('img');
+      const img = makeEl('img');
       img.src = icon;
       row.append(img);
     }
 
-    const label = document.createElement('span');
-    label.className = 'tray-menu-label';
     /* A ticked row says so with a mark rather than with colour alone, which
-       is the one part of a menu a stylesheet cannot supply: the state is the
-       application's and has to be visible without one. */
+       is the one part of a menu a stylesheet cannot supply. */
     const mark = item.toggle === 'radio' ? '◉' : '✓';
-    label.textContent = item.checked ? `${mark} ${item.label}` : item.label;
-    row.append(label);
+    row.append(makeEl('span', 'tray-menu-label',
+      item.checked ? `${mark} ${labelText}` : labelText));
+    if (hasChildren) row.append(makeEl('span', 'tray-menu-chevron', '▸'));
 
-    if (item.children?.length) {
-      const chevron = document.createElement('span');
-      chevron.className = 'tray-menu-chevron';
-      chevron.textContent = '▸';
-      row.append(chevron);
-    }
-
-    /* The pointer landing on a row is what `hovered` answers for, and the
-       compositor only ever heard about the keyboard's moves. Rows are
-       reported as they are entered — the compositor deduplicates against
-       the highlight it already holds, so a row the keyboard is already on
-       is not said twice — and a disabled row is a dead end the pointer can
-       rest on without the application being told anything it could act on. */
+    /* The pointer landing on a row is what `hovered` answers for. Disabled
+       rows say nothing — they are a dead end the application cannot act on. */
     if (item.enabled) {
       row.addEventListener('mouseenter', () => {
         if (trayMenuOpen === null) return;
@@ -951,52 +816,42 @@ function buildTrayMenuRows(list, items, depth) {
     }
 
     row.addEventListener('click', (e) => {
-      /* The document closes the menu on any click that is not in it; this is
-         in it. */
+      /* The document closes the menu on any click that is not in it. */
       e.stopPropagation?.();
       if (!item.enabled) return;
-      if (item.children?.length) {
-        /* Open in place. The rectangle the compositor was given grows with
-           the menu, so it is re-reported after the rows appear. The
-           application is told the same thing the keyboard would have told it
-           — a submenu opened or closed on this row — so a menu driven by the
-           pointer and one driven by the arrow keys reach it alike. */
+      if (hasChildren) {
+        /* Open in place; re-report the grown rectangle and tell the
+           application the same thing the keyboard would have. */
         const open = row.classList.contains('open');
         row.classList.toggle('open', !open);
         for (const child of [...list.children]) {
           if (child._parentRow === row) child.hidden = open;
         }
-        row.setAttribute('aria-expanded', open ? 'false' : 'true');
+        setAttr(row, 'aria-expanded', open ? 'false' : 'true');
         send({
           type: 'tray.menu.key',
           id: trayMenuOpen,
           key: open ? 'left' : 'right',
           item: item.id,
         });
-        /* The rows the keyboard can stop at just changed — a run of them
-           appeared or went — so the highlight is clamped back onto the list
-           that now exists. */
         keyNavRefresh('tray-menu');
         setOverlay('tray-menu', trayMenuEl);
         return;
       }
       send({ type: 'tray.menu.click', id: trayMenuOpen, item: item.id });
-      /* Chosen, so no `tray.menu.closed` from here: the compositor answers
-         this click by telling the application both that the row was clicked
-         and that the root menu closed. `notify` off is what leaves that to it;
-         `release` still hands the keyboard back from a menu that is going. */
+      /* Chosen: the compositor tells the application the row was clicked and
+         the root menu closed. `release` still hands the keyboard back. */
       closeTrayMenu(false, true);
     });
     list.append(row);
 
-    if (item.children?.length) {
+    if (hasChildren) {
       const before = list.children.length;
-      buildTrayMenuRows(list, item.children, depth + 1);
+      buildTrayMenuRows(list, children, depthNum + 1, budget);
       for (let i = before; i < list.children.length; i++) {
         const child = list.children[i];
         /* Which parent a row belongs to, so opening one shows exactly its own
-           descendants. Written on the element rather than kept in a map: the
-           menu is rebuilt from scratch every time it opens. */
+           descendants. Written on the element: the menu is rebuilt each open. */
         if (child._parentRow === undefined) child._parentRow = row;
         child.hidden = true;
       }
@@ -1089,14 +944,18 @@ function wireTrayItem(el) {
   el.addEventListener('wheel', (e) => {
     const item = el._tray;
     if (!item) return;
-    e.preventDefault();
     /* One step per notch, in whichever axis turned. A volume applet is the
-       usual consumer and it wants the sign, not the pixel delta. */
+       usual consumer and it wants the sign, not the pixel delta. A synthetic
+       or collapsed wheel event has no active delta and must not look like a
+       downward notch. */
     const horizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+    const delta = horizontal ? e.deltaX : e.deltaY;
+    if (!Number.isFinite(delta) || delta === 0) return;
+    e.preventDefault();
     send({
       type: 'tray.scroll',
       id: item.id,
-      delta: (horizontal ? e.deltaX : e.deltaY) < 0 ? 1 : -1,
+      delta: delta < 0 ? 1 : -1,
       orientation: horizontal ? 'horizontal' : 'vertical',
     });
   });
@@ -1141,188 +1000,29 @@ function setBarItems(items) {
 /* Apply both bar lists as one Config carries them. Each list is keyed by its
  * serialised value so an unchanged re-application (the Config reply to
  * `view.query` after every layer-shell announcement) rebuilds nothing, and
- * when one or both did change the bars render once rather than once per list.
- * `force` is for the async extension pass that arrives after a widget script
- * finished loading: the list is unchanged but a newly registered descriptor
- * still has to mount on the next sync. */
-function applyBarConfig(widgets, items, { force = false } = {}) {
+ * when one or both did change the bars render once rather than once per list. */
+function applyBarConfig(widgets, items) {
   const widgetsChanged = setBarWidgets(widgets);
   const itemsChanged = setBarItems(items);
-  if (!force && !widgetsChanged && !itemsChanged) return false;
+  if (!widgetsChanged && !itemsChanged) return false;
   renderBars();
   refreshWeather();
   return true;
 }
 
-/* Called when the compositor sends them with the config. The elements are
- * built on the next chrome render, which every output hits when it is laid
- * out; the weather fetch is kicked off here because it owes nothing to any
- * output. */
-function applyBarWidgets(widgets) {
-  if (!setBarWidgets(widgets)) return false;
-  renderBars();
-  refreshWeather();
-  return true;
+function widgetKey(w) {
+  return `${w.type}:${w.path || w.location || ''}`;
 }
 
-/* A full bar override, or the default bar when `items` is absent. Present but
- * empty draws nothing on the right — the user asked for no contents at all. */
-function applyBarItems(items) {
-  if (!setBarItems(items)) return false;
-  renderBars();
-  refreshWeather();
-  return true;
-}
-
-/* A widget definition's options, never null: the contract hands the ctx an
- * object even when the config omitted `options`, and a widget that reached for
- * `ctx.options.foo` should get `undefined` rather than a throw. */
-function widgetOptions(options) {
-  return options && typeof options === 'object' ? options : {};
-}
-
-/* The frozen context a custom widget is handed. One is built per mount and
- * kept on the element (`el._customCtx`) so `update` and `destroy` see the same
- * object `mount` did — including the same `options` snapshot. `tick` is the
- * widget asking for a redraw of the custom widgets now, which is what a widget
- * fed by a fetch or its own timer needs rather than waiting for the next
- * periodic status sample. `el` is the element the widget is drawn into; it
- * is passed for symmetry with mount/update/destroy and is where a widget's own
- * children live. */
-function widgetContext(name, options, el) {
-  return Object.freeze({
-    name,
-    options,
-    get status() { return lastStatus; },
-    send,
-    exec: (command) => send({ type: 'shell.exec', command }),
-    tick: () => renderBarsWidgets(),
-  });
-}
-
-/* One custom widget's (name, options) identity on an element. A change in
- * either is a different widget as far as the descriptor is concerned, so it is
- * torn down and mounted again; the serialised options make the key cheap to
- * compare on every render without keeping a deep copy around. */
-function customWidgetKey(w) {
-  return `custom:${w.name}:${JSON.stringify(w.options ?? null)}`;
-}
-
-/* Run one phase of a custom widget's code — mount, update or destroy —
- * containing whatever it throws.
- *
- * A widget extension is user-installed JavaScript running inline in the shell
- * page, and every call into it is on a path the desktop depends on: `mount`
- * runs inside the `config` message that opens the initial-config gate, and an
- * uncaught throw there aborts the message before finishLayoutConfig ever runs,
- * so every later view message queues in pendingViewReplay forever — the
- * desktop comes up with no windows and stays that way, because the next config
- * throws at the same place. `update` runs on every status sample, where a
- * throw would take the rest of the bar's widgets down with it, and `destroy`
- * runs while the bar is being re-synced. The extension's error is logged and
- * its widget left undrawn; an extension must not be able to take the shell
- * down with it. */
-function runCustomWidgetPhase(name, descriptor, phase, el, ctx) {
-  const fn = descriptor[phase];
-  if (typeof fn !== 'function') return;
-  try {
-    fn.call(descriptor, el, ctx);
-  } catch (error) {
-    console.error(`custom widget "${name}" ${phase}: ${error?.message ?? error}`);
-  }
-}
-
-/* Run a mounted custom widget's teardown, if it has one. */
-function destroyCustomWidget(el, mounted) {
-  runCustomWidgetPhase(mounted.name, mounted.descriptor, 'destroy',
-    el, mounted.ctx);
-}
-
-/* Take any custom widget off an element and forget it — when its position is
- * reused for a built-in module, or the element is about to leave the bar.
- * Destroy runs first, so a widget that owns timers or listeners can stop them
- * against the same context it was mounted with. */
-function clearCustomWidget(el) {
-  const mounted = el._custom;
-  if (!mounted) return;
-  destroyCustomWidget(el, mounted);
-  el._custom = undefined;
-  el._customCtx = undefined;
-  el._customKey = undefined;
-  el._customWarned = undefined;
-  if (el.dataset.widget?.startsWith('custom:')) delete el.dataset.widget;
-}
-
-/* Mount, update, or leave alone the custom widget one element stands for. The
- * descriptor is looked up fresh every sync so an extension script that only
- * registered after the first render — the config was applied immediately, the
- * script was still loading — mounts on the next one; that is why the
- * descriptor identity is part of the remount condition and not just the key.
- * `el._custom` remembers what is mounted so the same (name, options) is never
- * mounted twice. */
-function syncCustomWidget(el, w) {
-  const descriptor = widgetRegistry.get(w.name) ?? null;
-  const key = customWidgetKey(w);
-  const mounted = el._custom;
-  if (!mounted || mounted.name !== w.name || mounted.descriptor !== descriptor
-      || el._customKey !== key) {
-    if (mounted) destroyCustomWidget(el, mounted);
-    el._custom = undefined;
-    el._customCtx = undefined;
-    el._customKey = key;
-    if (descriptor) {
-      const ctx = widgetContext(w.name, widgetOptions(w.options), el);
-      el._custom = { name: w.name, descriptor };
-      el._customCtx = ctx;
-      /* mount once, then update right after, so a widget that draws only in
-         `update` still shows something the first time. Both contained: see
-         runCustomWidgetPhase for why an extension throw is never fatal. */
-      runCustomWidgetPhase(w.name, descriptor, 'mount', el, ctx);
-      runCustomWidgetPhase(w.name, descriptor, 'update', el, ctx);
-    }
-  }
-  /* A widget with no script yet leaves its element empty and says so once per
-   * (name, options) rather than on every relayout that re-syncs it. */
-  if (!descriptor) {
-    if (el._customWarned !== key) {
-      el._customWarned = key;
-      console.error(`custom widget "${w.name}" is not registered`);
-    }
-  } else if (el._customWarned) {
-    el._customWarned = undefined;
-  }
-  /* The shell owns what every widget element carries — the data attribute and
-     the tooltip — so a custom widget never writes them and a built-in landing
-     on the same element cannot inherit them. */
-  const widget = `custom:${w.name}`;
-  if (el.dataset.widget !== widget) el.dataset.widget = widget;
-  const title = descriptor ? widgetTitle(w, el._customCtx) : '';
-  if (el.title !== title) el.title = title;
-}
-
-function widgetTitle(w, ctx) {
+function widgetTitle(w) {
   switch (w.type) {
     case 'disk': return `free on ${w.path || '/'}`;
-    case 'weather': return `weather for ${(w.location || '').trim()}`.trim();
+    case 'weather': return `weather for ${(typeof w.location === 'string' ? w.location : '').trim()}`.trim();
     case 'volume': return 'volume';
     case 'mic': return 'microphone';
     /* The media widget writes its own, from what is playing. */
     case 'mpris': return '';
     case 'battery': return 'battery';
-    case 'ai': return `${w.provider || 'AI'} usage`;
-    /* A custom widget's tooltip is its own: the descriptor carries a fixed
-       string or a function of its context. Anything else leaves the tooltip
-       empty rather than letting the string "undefined" reach the bar. */
-    case 'custom': {
-      const descriptor = widgetRegistry.get(w.name);
-      if (!descriptor) return '';
-      if (typeof descriptor.title === 'function') {
-        const fallback = widgetContext(w.name, widgetOptions(w.options), null);
-        const value = descriptor.title(ctx ?? fallback);
-        return typeof value === 'string' ? value : '';
-      }
-      return typeof descriptor.title === 'string' ? descriptor.title : '';
-    }
   }
   return '';
 }
@@ -1330,8 +1030,7 @@ function widgetTitle(w, ctx) {
 function moduleTitle(name) {
   switch (name) {
     case 'tray': return '';
-    case 'dnd': return 'do not disturb';
-    case 'clock': return 'calendar';
+    case 'clock': return 'clock';
     case 'net': return 'network';
     case 'disk': return 'free on /';
     case 'cpu': return 'cpu';
@@ -1377,69 +1076,59 @@ function wireWidget(el) {
   el.addEventListener('click', (e) => {
     const w = el._widget;
     if (!w) {
-      /* A module rather than a widget. Only one of them answers a click: the
-         network module opens the picker, the way the battery widget opens the
-         profile list. Stopped here so the document's own listener — which
-         closes every picker — does not close the one this just opened. */
-      if (el._module === 'net') {
-        e.stopPropagation?.();
-        toggleNetworkPicker();
-      } else if (el._module === 'clock') {
-        /* And the clock, which opens the calendar under itself — stopped for
-           the same reason: the document's listener closes every dropdown, and
-           the click that opened this one would be the click that closed it.
-           The element is handed over so the panel hangs off the clock that was
-           pressed, which on a two-monitor desk is not the same as the first
-           one the shell knows about. */
-        e.stopPropagation?.();
-        toggleCalendar(el);
-      }
+      /* A module rather than a widget; none of them answers a click. */
       return;
     }
     if (w.type === 'mpris') {
       /* A click that missed the buttons — on the cover or the title — is the
-         same as pressing play. */
+         same as pressing play, but only when there is a player that says it
+         can honour the toggle. */
+      const player = mprisPlayer;
+      const canToggle = player
+        && (player.status === 'playing' ? player.can_pause : player.can_play);
+      if (!canToggle) return;
       send({ type: 'mpris.control', action: 'play-pause' });
-    } else if (w.type === 'battery') {
-      /* Stopped for the same reason the network module above is: without it
-         the document's listener — the one that closes every picker — would
-         close the one this click just opened. */
-      e.stopPropagation?.();
-      togglePowerPicker();
-    } else if (w.type === 'ai' && w.provider === 'openai') {
-      const auth = aiAuth.get('openai');
-      if (auth?.state === 'pending' && auth.url) {
-        cmd(`xdg-open ${shQuote(auth.url)}`);
-      } else if (!aiUsage.has('openai')) {
-        send({ type: 'ai.login', provider: 'openai' });
-      }
     } else if (w.type === 'disk') {
       /* Open the mount in the default file manager — for this user that is
          a terminal at the directory. `xdg-open` respects the system default,
-         whichever it is. */
-      cmd(`xdg-open ${shQuote(w.path || '/')}`);
+         whichever it is. `--` ends option parsing so a path starting with
+         `-` is a path rather than an `xdg-open` flag. */
+      cmd(`xdg-open -- ${shQuote(w.path || '/')}`);
     } else if (w.type === 'weather') {
-      const loc = (w.location || '').trim();
+      const loc = String(w.location ?? '').trim();
       if (!loc) return;
-      /* Open the place in a browser, pointed at where it is. */
-      cmd(`xdg-open ${shQuote(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(loc)}`)}`);
+      /* Open the place in a browser, pointed at where it is. Parse the URL
+         back so only an https: map URL can reach `xdg-open`, and end option
+         parsing before the argument. */
+      let mapsUrl;
+      try {
+        mapsUrl = new URL(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(loc)}`);
+      } catch {
+        return;
+      }
+      if (mapsUrl.protocol !== 'https:' || !mapsUrl.hostname) return;
+      cmd(`xdg-open -- ${shQuote(mapsUrl.href)}`);
     }
   });
   el.addEventListener('wheel', (e) => {
     const w = el._widget;
     if (w?.type === 'mpris') {
+      const delta = e.deltaY;
+      if (!Number.isFinite(delta) || delta === 0) return;
       e.preventDefault();
       /* Scrolling a media widget skips, which is what every bar that has one
          does: up for the track before, down for the one after. */
-      send({ type: 'mpris.control', action: e.deltaY < 0 ? 'previous' : 'next' });
+      send({ type: 'mpris.control', action: delta < 0 ? 'previous' : 'next' });
       return;
     }
     if (!w || (w.type !== 'volume' && w.type !== 'mic')) return;
+    const delta = e.deltaY;
+    if (!Number.isFinite(delta) || delta === 0) return;
     e.preventDefault();
     /* Scrolling is the natural volume gesture: up to raise, down to lower,
        in 5% steps. `deltaY < 0` is wheel-up on a normal wheel. A mic widget
        drives the microphone rather than the speakers. */
-    audio(w, { delta: e.deltaY < 0 ? 5 : -5 });
+    audio(w, { delta: delta < 0 ? 5 : -5 });
   });
   el.addEventListener('contextmenu', (e) => {
     const w = el._widget;
@@ -1458,42 +1147,20 @@ function wireWidget(el) {
 function syncBarWidgets(output) {
   const container = output.barEl.querySelector('.bar-right');
   const els = output.widgetsEls ?? (output.widgetsEls = []);
-
-  for (let i = 0; i < barWidgets.length; i++) {
-    let el = els[i];
-    if (el === undefined) {
-      el = document.createElement('span');
-      el.className = 'module widget';
+  const defs = (Array.isArray(barWidgets) ? barWidgets : [])
+    .filter((w) => w !== null && typeof w === 'object' && !Array.isArray(w));
+  syncElements(container, els, defs,
+    () => {
+      const el = makeEl('span', 'module widget');
       wireWidget(el);
-      container.append(el);
-      els[i] = el;
-    }
-    const w = barWidgets[i];
-    el._widget = w;
-    /* A custom widget is a different machine: it mounts, owns its own children
-       and is kept by (name, options) rather than by the string key below. An
-       element reused from a built-in kind has to have the custom widget taken
-       off first. */
-    if (w.type === 'custom') {
-      syncCustomWidget(el, w);
-      continue;
-    }
-    clearCustomWidget(el);
-    const key = `${w.type}:${w.path || w.location || w.provider || ''}`;
-    if (el.dataset.widget !== key) el.dataset.widget = key;
-    const title = widgetTitle(w);
-    if (el.title !== title) el.title = title;
-  }
-  /* Whatever the last config wanted and this one does not. A custom widget
-     gets its destroy before its element leaves the bar. */
-  for (let i = barWidgets.length; i < els.length; i++) {
-    if (els[i]) {
-      clearCustomWidget(els[i]);
-      els[i].remove();
-    }
-    els[i] = undefined;
-  }
-  output.widgetsEls = els.filter(Boolean);
+      return el;
+    },
+    (el, w) => {
+      el._widget = w;
+      const key = widgetKey(w);
+      if (el.dataset.widget !== key) el.dataset.widget = key;
+      setModuleTitle(el, widgetTitle(w));
+    });
 }
 
 /* The module name a right-side element answers to, or null if it is a widget.
@@ -1522,23 +1189,14 @@ function syncBarRight(output) {
      bar_widgets additions are appended after them. If a previous config did
      override the bar, take those elements off first so the default shape is
      clean. */
-  if (barItems === null) {
+  if (!Array.isArray(barItems)) {
     if (output.barItemsEls) {
-      for (const el of output.barItemsEls) {
-        clearCustomWidget(el);
-        el.remove();
-      }
+      for (const el of output.barItemsEls) el.remove();
       output.barItemsEls = undefined;
-      /* The widget elements the override built went out with it, so the
-         default path builds its own rather than reusing detached ones — and
-         its widget defs go with them. */
       output.widgetsEls = undefined;
       output.barItemsWidgets = undefined;
-      /* The shipped markup was detached rather than dropped when the first
-         override was built (below), so put it back — a querySelector cannot
-         find an element that is no longer in the document, and a bar that had
-         once been overridden would have kept an empty right side and null
-         module refs for the rest of the session. */
+      /* Put the shipped markup back; it was detached, not dropped, when the
+         first override replaced it. */
       if (output.barDefaultEls) {
         for (const el of output.barDefaultEls) container.append(el);
         output.barDefaultEls = undefined;
@@ -1546,7 +1204,6 @@ function syncBarRight(output) {
       /* The default module refs come back from the markup; see outputs.js. */
       output.modules = {
         tray: container.querySelector('.tray'),
-        dnd: container.querySelector('.dnd'),
         clock: container.querySelector('.clock'),
         cpu: container.querySelector('.cpu'),
         memory: container.querySelector('.memory'),
@@ -1557,114 +1214,74 @@ function syncBarRight(output) {
       output.modeEl = container.querySelector('.mode');
     }
     syncBarWidgets(output);
-    /* The shipped toggle is a button in the markup, so its click is bound
-       here rather than by wireWidget — which only ever sees elements this file
-       created. Guarded per element inside. */
-    wireDndToggle(container.querySelector('.dnd'));
     return;
   }
 
-  /* First time an override is drawn: the shipped modules sit in the markup
-     (index.html) and the override replaces all of them, so empty the right
-     side before building. Only on the first build — after that the elements
-     are ours and kept by position. Check BEFORE binding the fresh array
-     below, or the guard would never see it was undefined. */
+  /* First build of an override: detach the shipped modules so dropping
+     `bar_items` later can restore them. After that the elements are ours and
+     kept by position. */
   const firstBuild = output.barItemsEls === undefined;
   const els = output.barItemsEls ?? (output.barItemsEls = []);
-  const widgetDefs = [];
 
   if (firstBuild) {
-    /* Detached, not dropped: the shipped modules are the only copy of the
-       default bar this output has, and a config that later drops `bar_items`
-       has to be able to put them back. The widgets the default path appended
-       are not part of that markup, so they go for good and the override
-       builds its own. */
     const widgets = new Set(output.widgetsEls || []);
     const children = [...container.children];
     if (output.barDefaultEls === undefined) {
       output.barDefaultEls = children.filter((el) => !widgets.has(el));
     }
-    for (const child of children) {
-      clearCustomWidget(child);
-      child.remove();
-    }
+    for (const child of children) child.remove();
     output.widgetsEls = undefined;
   }
 
-  for (let i = 0; i < barItems.length; i++) {
-    let el = els[i];
-    if (el === undefined) {
-      el = document.createElement('span');
+  const items = barItems.filter((it) => typeof it === 'string'
+    || (it !== null && typeof it === 'object' && !Array.isArray(it)));
+  const widgetDefs = [];
+  const widgetEls = [];
+  syncElements(container, els, items,
+    () => {
+      const el = makeEl('span');
       wireWidget(el);
-      container.append(el);
-      els[i] = el;
-    }
-    const item = barItems[i];
-    const cls = rightElementClass(item);
-    if (el.className !== cls) el.className = cls;
-
-    if (typeof item === 'string') {
-      el._widget = null;
-      /* Which built-in module this element is standing for, read back by the
-         click handler: the elements are kept by position and a config change
-         can move a different module onto this one. */
-      el._module = item;
-      /* An element reused from a custom widget drops it before becoming a
-         module. */
-      clearCustomWidget(el);
-      /* The do-not-disturb override row is the same toggle as the shipped
-         one, in a plain span; wireDndToggle is what makes it press. */
-      if (item === 'dnd') wireDndToggle(el);
-      const title = moduleTitle(item);
-      if (el.title !== title) el.title = title;
-    } else {
-      el._widget = item;
-      el._module = null;
-      if (item.type === 'custom') {
-        syncCustomWidget(el, item);
+      return el;
+    },
+    (el, item) => {
+      const cls = rightElementClass(item);
+      if (el.className !== cls) el.className = cls;
+      if (typeof item === 'string') {
+        el._widget = null;
+        /* Which built-in module this element stands for; read back by the
+           click handler and re-pointed when a config reorders the list. */
+        el._module = item;
+        /* An element reused from a widget drops its widget marker before
+           becoming a module. */
+        if (el.dataset) delete el.dataset.widget;
+        setModuleTitle(el, moduleTitle(item));
       } else {
-        clearCustomWidget(el);
-        const key = `${item.type}:${item.path || item.location || item.provider || ''}`;
+        el._widget = item;
+        el._module = null;
+        const key = widgetKey(item);
         if (el.dataset.widget !== key) el.dataset.widget = key;
-        const title = widgetTitle(item);
-        if (el.title !== title) el.title = title;
+        setModuleTitle(el, widgetTitle(item));
+        widgetDefs.push(item);
+        widgetEls.push(el);
       }
-      /* Keep the widget's own definition, in order, so the render pass below
-         and the weather fetch can reach it. */
-      widgetDefs[widgetDefs.length] = item;
-    }
-  }
+    });
 
-  /* Whatever the previous override asked for and this one does not. A custom
-     widget gets its destroy before its element leaves the bar. */
-  for (let i = barItems.length; i < els.length; i++) {
-    if (els[i]) {
-      clearCustomWidget(els[i]);
-      els[i].remove();
-    }
-    els[i] = undefined;
-  }
-  output.barItemsEls = els.filter(Boolean);
-
-  /* Re-point the module refs the render pass reads, so the built-in modules
-     drawn from the override land on their own elements. */
+  /* Re-point the module refs the render pass reads, so built-in modules in
+     the override land on their own elements. First wins on duplicates. */
   const modules = {};
-  for (let i = 0; i < barItems.length; i++) {
-    const item = barItems[i];
-    if (typeof item === 'string' && item !== 'mode') modules[item] = els[i];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (typeof item === 'string' && item !== 'mode' && !(item in modules)) {
+      modules[item] = els[i];
+    }
   }
   output.modules = modules;
-  output.modeEl = els[barItems.findIndex((it) => it === 'mode')] ?? null;
-
-  /* Widgets render through the shared widget path regardless of which shape
-     built them, but the override's list is kept on the output rather than
-     written to the global: `bar_widgets` is a config of its own, applied
-     before this one (commands.js), and overwriting it here left a config that
-     dropped `bar_items` and added `bar_widgets` drawing the old override's
-     widgets instead of the ones it asked for. */
+  const modeIndex = items.findIndex((it) => it === 'mode');
+  output.modeEl = modeIndex >= 0 ? (els[modeIndex] ?? null) : null;
+  /* The override's widget list stays on the output: `bar_widgets` is a
+     separate config applied before this one (commands.js). */
   output.barItemsWidgets = widgetDefs;
-  output.widgetsEls = els.filter((_, i) => barItems[i] !== undefined &&
-    typeof barItems[i] !== 'string');
+  output.widgetsEls = widgetEls;
 }
 
 /* Each widget is a short string drawn from the status sample (disk, volume)
@@ -1672,31 +1289,21 @@ function syncBarRight(output) {
  * assignment to textContent dirties the element whether or not the string is
  * new, and a dirty element is a repaint. */
 function renderBarWidgets(output) {
-  const s = lastStatus;
+  const s = lastStatus || {};
   /* An overridden bar draws the widgets its own `bar_items` named; a default
      one draws the shared `bar_widgets`. Either way the list is in the same
      order the elements were built in. */
-  const defs = output.barItemsWidgets || barWidgets;
+  const defs = output.barItemsWidgets
+    || (Array.isArray(barWidgets) ? barWidgets : [])
+      .filter((w) => w !== null && typeof w === 'object' && !Array.isArray(w));
   (output.widgetsEls || []).forEach((el, i) => {
     const w = defs[i];
-    if (!w) return;
-    /* A custom widget draws its own contents; its only job here is the
-       per-tick update, and the assignment below must not run or it would throw
-       children the widget built away. */
-    if (w.type === 'custom') {
-      const mounted = el._custom;
-      if (mounted) {
-        /* Contained: one throwing widget must not stop the tick from
-           updating every widget after it. See runCustomWidgetPhase. */
-        runCustomWidgetPhase(mounted.name, mounted.descriptor, 'update',
-          el, el._customCtx);
-      }
-      return;
-    }
+    if (!w || typeof w !== 'object' || !el) return;
     let text = '';
     if (w.type === 'disk') {
       const path = w.path || '/';
-      const mount = (s.mounts || []).find((m) => m.path === path);
+      const mounts = Array.isArray(s.mounts) ? s.mounts : [];
+      const mount = mounts.find((m) => m && typeof m === 'object' && m.path === path);
       if (mount && mount.total > 0) text = `󰋊 ${path} ${formatBytes(mount.free)}`;
     } else if (w.type === 'volume' || w.type === 'mic') {
       /* The two audio widgets render the same way — a glyph and a percentage
@@ -1706,8 +1313,8 @@ function renderBarWidgets(output) {
       const isMic = w.type === 'mic';
       const vol = isMic ? s.mic_volume : s.volume;
       const muted = isMic ? s.mic_muted : s.muted;
-      if (vol >= 0) {
-        const pct = Math.round(vol * 100);
+      if (typeof vol === 'number' && Number.isFinite(vol) && vol >= 0) {
+        const pct = Math.round(Math.max(0, Math.min(1, vol)) * 100);
         /* md-microphone/md-microphone_off (U+F036C/U+F036D) and
            md-volume_high/md-volume_off. The mic drew U+F02DB and U+F02DC,
            which are md-hololens and md-home — a headset and a house where a
@@ -1726,88 +1333,39 @@ function renderBarWidgets(output) {
       return;
     } else if (w.type === 'battery') {
       text = batteryText();
-    } else if (w.type === 'ai') {
-      text = aiUsageText(w.provider);
-      const title = aiUsageTitle(w.provider);
-      if (el.title !== title) el.title = title;
     }
-    if (el.textContent !== text) el.textContent = text;
+    setModule(el, text);
   });
 }
 
-function aiUsageText(provider) {
-  const usage = aiUsage.get(provider);
-  if (!usage) {
-    const auth = aiAuth.get(provider);
-    if (provider === 'openai' && auth?.state === 'pending') {
-      return `OpenAI ${auth.code || 'signing in'}`;
-    }
-    return provider === 'openai' ? 'OpenAI sign in' : '';
-  }
-  const name = provider === 'openai' ? 'OpenAI'
-    : provider === 'openrouter' ? 'OpenRouter' : 'Claude';
-  if (Number.isFinite(usage.remaining)) {
-    return `${name} $${usage.remaining.toFixed(2)}`;
-  }
-  const windows = [];
-  if (Number.isFinite(usage.primary)) {
-    windows.push(`${aiWindowLabel(usage.primary_seconds)} ${Math.round(usage.primary)}%`);
-  }
-  if (Number.isFinite(usage.secondary)) {
-    windows.push(`${aiWindowLabel(usage.secondary_seconds)} ${Math.round(usage.secondary)}%`);
-  }
-  return windows.length ? `${name} ${windows.join(' ')}` : '';
-}
-
-function aiWindowLabel(seconds) {
-  if (!Number.isFinite(seconds)) return 'usage';
-  if (seconds % 86400 === 0) return `${seconds / 86400}d`;
-  if (seconds % 3600 === 0) return `${seconds / 3600}h`;
-  return 'usage';
-}
-
-function aiUsageTitle(provider) {
-  const usage = aiUsage.get(provider);
-  if (!usage) {
-    const auth = aiAuth.get(provider);
-    if (auth?.state === 'pending') {
-      return `Enter ${auth.code} at ${auth.url}`;
-    }
-    if (auth?.state === 'error') return auth.message || 'OpenAI sign-in failed';
-    return provider === 'openai' ? 'Click to sign in with OpenAI'
-      : `${provider || 'AI'} usage`;
-  }
-  if (Number.isFinite(usage.remaining)) return 'OpenRouter credits remaining';
-  const reset = (value) => {
-    if (!value) return '';
-    const date = /^\d+$/.test(String(value))
-      ? new Date(Number(value) * 1000) : new Date(value);
-    return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
-  };
-  return [usage.primary_reset &&
-      `${aiWindowLabel(usage.primary_seconds)} resets ${reset(usage.primary_reset)}`,
-    usage.secondary_reset &&
-      `${aiWindowLabel(usage.secondary_seconds)} resets ${reset(usage.secondary_reset)}`]
-    .filter(Boolean).join('\n') || `${provider} usage`;
+/* UPower's last sample, stored here for the battery widget, the low-battery
+ * warnings and extensions. The picker this used to draw is gone, so nothing
+ * but the bar and the warnings read it now. */
+function applyPower(snapshot) {
+  powerState = snapshot && typeof snapshot === 'object' ? snapshot : null;
+  /* The low-battery warnings ride this path, not the widget's paint: a
+     laptop with a lid policy and no battery widget on the bar still has a
+     battery to warn about, and the compositor sends the snapshot for it
+     (see `handle_power`). Driving the check from here — once per sample,
+     ahead of the paint — keeps the "no battery" re-arm in one place
+     (`checkLowBattery`) instead of duplicated in `batteryText`, which then
+     only formats the percentage. */
+  checkLowBattery();
+  renderBarsWidgets();
 }
 
 /* Charge and charging state, as UPower last reported them. Empty when there
  * is no battery — a desktop, or a laptop whose DisplayDevice has gone —
  * so the widget collapses through `.module:empty`. */
+function batteryPercentageValid(bat) {
+  return bat !== null && typeof bat === 'object'
+    && typeof bat.percentage === 'number' && Number.isFinite(bat.percentage)
+    && bat.percentage >= 0 && bat.percentage <= 100;
+}
+
 function batteryText() {
   const bat = powerState?.batteries?.[0];
-  if (!bat || !(bat.percentage >= 0)) {
-    /* No battery to warn about: forget every threshold, so a battery that
-       comes back — a DisplayDevice that went away and returned — starts
-       unfired rather than carrying warnings from a previous device. The
-       toasts those warnings fired go with them, for the same reason a
-       recovery above a threshold takes its own down: a device that is gone
-       has no charge left to warn about. */
-    lowBatteryWarned.clear();
-    for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
-    return '';
-  }
-  checkLowBattery(bat);
+  if (!batteryPercentageValid(bat)) return '';
   const pct = Math.round(bat.percentage);
   /* md-battery / md-battery-charging / md-battery-alert. Alert is empty. */
   const glyph = bat.state === 'charging' ? '󰂄'
@@ -1819,7 +1377,7 @@ function batteryText() {
 /* ------------------------------------------------------------------------
  * Low battery warnings
  *
- * applyPower (power.js) runs this on every power sample, widget or not,
+ * applyPower (below) runs this on every power sample, widget or not,
  * which is exactly the tick a warning must not repeat on: UPower sends
  * `power.update` whenever the percentage moves, so a naive "warn at 15%"
  * would toast at 15, 14, 13 … until the machine died. Each threshold fires
@@ -1830,13 +1388,13 @@ function batteryText() {
  * a warning is most likely to be needed rather than noise.
  *
  * The toast is drawn by showNotification() (notifications.js) with a
- * shell-local id, so it inherits that path's suppression for free: manual
- * Do Not Disturb, an active screencast, a fullscreen window over the output
- * it would land on, and a notification extension's filter all keep it off
- * the screen exactly as they keep any other popup off. The threshold is
- * still marked fired before the call, suppression or not — lifting DND
- * must not replay a warning about a charge state that has since moved on,
- * the same rule the suppressed popups above follow. Ids are negative and
+ * shell-local id, so it inherits that path's suppression for free: an active
+ * screencast, a fullscreen window over the output it would land on, and a
+ * notification extension's filter all keep it off the screen exactly as they
+ * keep any other popup off. The threshold is still marked fired before the
+ * call, suppression or not — lifting suppression must not replay a warning
+ * about a charge state that has since moved on, the same rule the suppressed
+ * popups above follow. Ids are negative and
  * far from the compositor's D-Bus ids (which start at 1 and climb), so a
  * shell toast can never be mistaken for an application's notification or
  * answered on its behalf; dismissing or expiring one drops it locally
@@ -1864,25 +1422,26 @@ let lowBatteryToastId = -1;
  * answer — a number invented from the percentage would be a guess dressed
  * as a reading. */
 function batteryTimeRemaining(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
   const mins = Math.round(seconds / 60);
+  if (mins < 1) return 'less than a minute';
   if (mins < 60) return `about ${mins} minute${mins === 1 ? '' : 's'}`;
   const hours = Math.floor(mins / 60);
   const rest = mins % 60;
   return rest ? `about ${hours}h ${rest}m` : `about ${hours}h`;
 }
 
-/* One check per power sample, driven by `applyPower` (power.js) rather
-   than by the widget's paint, so a laptop with no battery widget on the
-   bar still warns. Takes no argument: it reads `powerState` itself, which
-   is the sample `applyPower` has just stored, and folds the no-battery
+/* One check per power sample, driven by `applyPower` rather than by the
+   widget's paint, so a laptop with no battery widget on the bar still
+   warns. Takes no argument: it reads `powerState` itself, which is the
+   sample `applyPower` has just stored, and folds the no-battery
    case in here — forget every threshold and take their toasts down, so a
    battery that comes back starts unfired rather than carrying warnings
    from a previous device. That re-arm lived in `batteryText` while the
    widget was the only caller; `batteryText` now only formats. */
 function checkLowBattery() {
   const bat = powerState?.batteries?.[0];
-  if (!bat || !(bat.percentage >= 0)) {
+  if (!batteryPercentageValid(bat)) {
     lowBatteryWarned.clear();
     for (const t of LOW_BATTERY_THRESHOLDS) dropLowBatteryToast(t.state);
     return;
@@ -1904,6 +1463,7 @@ function checkLowBattery() {
       continue;
     }
     if (!discharging || lowBatteryWarned.has(t.state)) continue;
+    if (typeof showNotification !== 'function') continue;
     lowBatteryWarned.add(t.state);
     warnLowBattery(bat, t);
   }
@@ -1915,8 +1475,9 @@ function checkLowBattery() {
    call that removes the card and frees its popup-cap slot, and it answers
    nothing to a sender — `expired: false`, so no `notification.expire` goes
    back for an id nobody owns. It is a no-op for an id already gone — a toast
-   the user dismissed by hand, one suppression took while DND or a fullscreen
-   window was up, or one a grouped card left with early — so it can be called
+   the user dismissed by hand, one suppression took while a screencast or a
+   fullscreen window was up, or one a grouped card left with early — so it can
+   be called
    on every recovery sample without knowing which. Guarded like
    `warnLowBattery`: notifications.js loads after bar.js, so the lookup is at
    call time, and a bar drawn before it exists drops nothing rather than
@@ -2007,8 +1568,7 @@ function syncMprisWidget(el) {
   const need = (key, tag, className) => {
     let node = parts[key];
     if (node === undefined) {
-      node = parts[key] = document.createElement(tag);
-      node.className = className;
+      node = parts[key] = makeEl(tag, className);
     }
     /* Appended when missing as well as when new: anything that clears the
        widget out from under the cache detaches the node, and writing into a
@@ -2026,11 +1586,24 @@ function syncMprisWidget(el) {
      player's art is its own `https://` URL or a `data:` one the compositor
      built; anything else is no cover, hidden exactly as an absent one is. */
   const art = safeImageUrl(player.art);
-  if (art && cover.src !== art) cover.src = art;
+  if (art) {
+    if (cover.src !== art) cover.src = art;
+  } else {
+    cover.removeAttribute('src');
+    if (cover.src && cover.getAttribute?.('src') === null) cover.src = '';
+  }
   if (cover.hidden !== !art) cover.hidden = !art;
+
+  const labelButton = (button, text) => {
+    if (button.getAttribute?.('aria-label') !== text) {
+      button.setAttribute?.('aria-label', text);
+    }
+    if (button.title !== text) button.title = text;
+  };
 
   const previous = need('previous', 'button', 'mpris-button');
   setModule(previous, '󰒮');
+  labelButton(previous, 'Previous track');
   if (previous.hidden !== !player.can_go_previous) {
     previous.hidden = !player.can_go_previous;
   }
@@ -2038,12 +1611,15 @@ function syncMprisWidget(el) {
   const play = need('play', 'button', 'mpris-button');
   /* The glyph is what pressing it will do, which is the convention every
      player follows: a paused track shows play. */
-  setModule(play, player.status === 'playing' ? '󰏤' : '󰐊');
-  const canToggle = player.status === 'playing' ? player.can_pause : player.can_play;
+  const playing = player.status === 'playing';
+  setModule(play, playing ? '󰏤' : '󰐊');
+  labelButton(play, playing ? 'Pause' : 'Play');
+  const canToggle = playing ? player.can_pause : player.can_play;
   if (play.hidden !== !canToggle) play.hidden = !canToggle;
 
   const next = need('next', 'button', 'mpris-button');
   setModule(next, '󰒭');
+  labelButton(next, 'Next track');
   if (next.hidden !== !player.can_go_next) next.hidden = !player.can_go_next;
 
   const label = need('label', 'span', 'mpris-label');
@@ -2051,12 +1627,12 @@ function syncMprisWidget(el) {
      neither — a browser tab that has published the interface for media it has
      not loaded — is named by the player itself, so the widget still says what
      it is. */
-  const title = player.title || player.id;
+  const title = player.title || player.id || '';
   setModule(label, player.artist ? `${title} — ${player.artist}` : title);
 
   const tip = [player.title, player.artist, player.album]
     .filter(Boolean).join('\n');
-  if (el.title !== tip) el.title = tip;
+  setModuleTitle(el, tip);
 
   /* Bound once, on the buttons themselves: the widget's own listeners handle
      a click that landed on neither. */
@@ -2090,10 +1666,14 @@ function renderBarsWidgets() {
 const WEATHER_URL = 'https://api.open-meteo.com/v1/forecast';
 const WEATHER_REFRESH = 15 * 60 * 1000;
 const WEATHER_FAILURE_RETRY = 5 * 60 * 1000;
+const WEATHER_TIMEOUT = 10 * 1000;
 const weatherCache = new Map(); // location(lower) -> { text, retryAt }
 
 function weatherText(location) {
-  const hit = location && weatherCache.get(location.trim().toLowerCase());
+  if (typeof location !== 'string') return '';
+  const key = location.trim().toLowerCase();
+  if (!key) return '';
+  const hit = weatherCache.get(key);
   return hit ? hit.text : '';
 }
 
@@ -2106,26 +1686,44 @@ function weatherDefsOnScreen() {
   const defs = [];
   for (const output of outputs.values()) {
     if (!barOnScreen(output)) continue;
-    for (const w of (output.barItemsWidgets ?? barWidgets)) {
-      if (w && w.type === 'weather' && (w.location || '').trim() !== '') {
-        defs.push(w);
-      }
+    const list = output.barItemsWidgets ?? barWidgets;
+    if (!Array.isArray(list)) continue;
+    for (const w of list) {
+      if (!w || typeof w !== 'object' || w.type !== 'weather') continue;
+      if (typeof w.location !== 'string' || w.location.trim() === '') continue;
+      defs.push(w);
     }
   }
   return defs;
 }
 
+function weatherKeyActive(key) {
+  return weatherDefsOnScreen()
+    .some((w) => w.location.trim().toLowerCase() === key);
+}
+
+function weatherCoordsValid(lat, lon) {
+  return typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90
+    && typeof lon === 'number' && Number.isFinite(lon) && lon >= -180 && lon <= 180;
+}
+
 /* Start a fetch for every weather widget on screen whose slot is ready.
- * Called on config, on a bar reveal, and by the weather timer below. */
+ * Called on config, on a bar reveal, and by the weather timer below. Keeps the
+ * last good text while a refresh is in flight and drops locations that left. */
 function refreshWeather() {
   const now = Date.now();
+  const activeKeys = new Set();
   for (const w of weatherDefsOnScreen()) {
-    const location = (w.location || '').trim();
+    const location = w.location.trim();
     const key = location.toLowerCase();
+    activeKeys.add(key);
     const hit = weatherCache.get(key);
     if (hit && now < hit.retryAt) continue;
-    weatherCache.set(key, { text: '', retryAt: now + WEATHER_REFRESH });
+    weatherCache.set(key, { text: hit ? hit.text : '', retryAt: now + WEATHER_REFRESH });
     fetchWeather(location);
+  }
+  for (const key of [...weatherCache.keys()]) {
+    if (!activeKeys.has(key)) weatherCache.delete(key);
   }
   /* No widget on screen clears the timer; that is what skipping a hidden bar
      means for a job with nothing to draw into. */
@@ -2148,7 +1746,8 @@ function armWeatherRefresh() {
   const now = Date.now();
   let at = Infinity;
   for (const w of defs) {
-    const key = (w.location || '').trim().toLowerCase();
+    const key = (typeof w.location === 'string' ? w.location : '').trim().toLowerCase();
+    if (!key) continue;
     const hit = weatherCache.get(key);
     /* Never fetched: refresh on the next turn rather than waiting out a
        timer for an answer that was never asked for. */
@@ -2170,14 +1769,36 @@ function onBarReveal() {
   armClockTick();
 }
 
+function fetchWithTimeout(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), WEATHER_TIMEOUT);
+  let req;
+  try {
+    req = fetch(url, { signal: controller.signal });
+  } catch (err) {
+    clearTimeout(timer);
+    return Promise.reject(err);
+  }
+  return Promise.resolve(req).finally(() => clearTimeout(timer));
+}
+
 function fetchWeather(location) {
-  const key = location.toLowerCase();
-  geocode(location)
-    .then(([lat, lon]) =>
-      fetch(`${WEATHER_URL}?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code`),
-    )
-    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+  if (typeof location !== 'string' || location.trim() === '') {
+    return Promise.resolve();
+  }
+  const key = location.trim().toLowerCase();
+  return geocode(location)
+    .then(([lat, lon]) => {
+      if (!weatherCoordsValid(lat, lon)) {
+        throw new Error(`weather: invalid coordinates for "${location}"`);
+      }
+      if (!weatherKeyActive(key)) return undefined;
+      return fetchWithTimeout(
+        `${WEATHER_URL}?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code`,
+      ).then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))));
+    })
     .then((data) => {
+      if (data === undefined || !weatherKeyActive(key)) return;
       const c = data && data.current;
       const text = c ? weatherLine(c.weather_code, c.temperature_2m) : '';
       weatherCache.set(key, { text, retryAt: Date.now() + WEATHER_REFRESH });
@@ -2186,22 +1807,34 @@ function fetchWeather(location) {
       armWeatherRefresh();
     })
     .catch(() => {
+      if (!weatherKeyActive(key)) return;
       /* Leave the slot failed so we retry in a few minutes rather than on
-         every sample tick. */
-      weatherCache.set(key, { text: '', retryAt: Date.now() + WEATHER_FAILURE_RETRY });
+         every sample tick. Keep whatever text was already cached. */
+      const prev = weatherCache.get(key);
+      weatherCache.set(key, {
+        text: prev ? prev.text : '',
+        retryAt: Date.now() + WEATHER_FAILURE_RETRY,
+      });
       armWeatherRefresh();
     });
 }
 
 function geocode(location) {
-  return fetch(
-    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location)}&count=1&language=en&format=json`,
+  if (typeof location !== 'string' || location.trim() === '') {
+    return Promise.reject(new Error('weather: invalid location'));
+  }
+  return fetchWithTimeout(
+    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(location.trim())}&count=1&language=en&format=json`,
   )
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
     .then((data) => {
       const hit = data && data.results && data.results[0];
-      if (!hit) throw new Error(`weather: no match for "${location}"`);
-      return [hit.latitude, hit.longitude];
+      const lat = hit ? hit.latitude : undefined;
+      const lon = hit ? hit.longitude : undefined;
+      if (!weatherCoordsValid(lat, lon)) {
+        throw new Error(`weather: invalid coordinates for "${location}"`);
+      }
+      return [lat, lon];
     });
 }
 
@@ -2211,6 +1844,7 @@ function geocode(location) {
  * with no glyph of its own leaves the temperature on its own rather than
  * behind a leading space. */
 function weatherLine(code, celsius) {
+  if (typeof celsius !== 'number' || !Number.isFinite(celsius)) return '';
   return `${condition(code)} ${Math.round(celsius)}°C`.trim();
 }
 
@@ -2240,15 +1874,11 @@ function renderBarsModules() {
   for (const name of outputs.keys()) renderBarModules(name);
 }
 
-/* The clock's text is clockText() in calendar.js, with the calendar it opens:
- * the module and the grid have to agree about the locale, so they are decided
- * in one place rather than in two that could drift.
+/* The clock's text is clockText() in calendar.js.
  *
- * The tick redraws the clock, the lock screen and the calendar's "today", and
- * nothing else. It is no longer a one-second interval: armClockTick below aims
- * it at the next boundary the displayed format can actually change at, so a
- * minute clock costs one wake a minute while a format that shows seconds still
- * ticks every second.
+ * The tick redraws the clock and the lock screen, and nothing else. It is no
+ * longer a one-second interval: armClockTick below aims it at the next minute
+ * boundary, so an idle minute clock costs one wake a minute.
  *
  * It used to call renderBars(), which is not cheap: the chrome half rebuilds
  * the workspace buttons and the taskbar with replaceChildren(), allocating
@@ -2265,18 +1895,10 @@ function renderBarsModules() {
 function renderClocks() {
   let text = null;
   for (const output of outputs.values()) {
-    const el = output.modules.clock;
+    const el = output.modules?.clock;
     if (!el || !barOnScreen(output)) continue;
     if (text === null) text = clockTextCached(new Date());
-    if (el.textContent !== text) el.textContent = text;
-  }
-  /* And the calendar under it, if one is open, which almost always does
-     nothing — see refreshCalendarDay in calendar.js for the one moment a day
-     it does something. The tick is where midnight has to be noticed, and
-     toggleCalendar arms the timer for it while a calendar is up. */
-  refreshCalendarDay();
-  if (typeof notifyShellExtensionsState === 'function') {
-    notifyShellExtensionsState();
+    setModule(el, text);
   }
 }
 
@@ -2310,40 +1932,21 @@ function nextClockBoundary(now, unit) {
   return (Math.floor(now / unit) + 1) * unit;
 }
 
-/* Local midnight, when the open calendar's "today" can stop being true. Local
- * for the same reason calendarDayKey is. */
-function nextCalendarMidnight(now) {
-  const date = new Date(now);
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1)
-    .getTime();
-}
-
-function earliestBoundary(a, b) {
-  return a === null || b < a ? b : a;
-}
-
 /* The next moment the shell's one periodic tick has anything to do, or null
- * when it does not: a visible bar clock (a second boundary when the format
- * shows seconds, a minute otherwise), a minute while the lock screen is up —
- * its clock is minute-precision — and local midnight while the calendar is
- * open, so refreshCalendarDay can notice the day change. */
+ * when it does not: the next minute for a visible bar clock or the lock
+ * screen, both minute-precision. */
 function nextClockTickAt(now = Date.now()) {
-  let at = null;
-  if (anyBarClockOnScreen()) {
-    at = nextClockBoundary(now, clockShowsSeconds() ? 1000 : 60000);
-  }
-  if (lockIsUp()) at = earliestBoundary(at, nextClockBoundary(now, 60000));
-  if (calendarOpen) at = earliestBoundary(at, nextCalendarMidnight(now));
-  return at;
+  if (!anyBarClockOnScreen() && !(typeof lockIsUp === 'function' && lockIsUp())) return null;
+  return nextClockBoundary(now, 60000);
 }
 
 let clockTickTimer = null;
 let clockTickAt = 0;
 
-/* Arm the one clock/lock/calendar tick at the earliest boundary actually
- * needed, and clear it when nothing needs it. Called from every bar layout
- * render (a reveal or a hide is an edge the timer has to follow), from config
- * changes, from the lock screen and from the calendar opening or closing.
+/* Arm the one clock/lock tick at the earliest boundary actually needed, and
+ * clear it when nothing needs it. Called from every bar layout render (a
+ * reveal or a hide is an edge the timer has to follow), from config changes
+ * and from the lock screen.
  *
  * Keeping a timer already aimed at the same boundary is what makes it safe to
  * call from a render pass: a status sample must not reset the pending timer. */
@@ -2369,84 +1972,4 @@ function clockTick() {
   renderClocks();
   renderLockClocks();
   armClockTick();
-}
-
-
-/* ------------------------------------------------------------------------
- * The keys, on an empty desktop
- *
- * The tutorial under the mark, filled in from the keymap the compositor sent.
- *
- * From the compositor and not from a table here, because the keymap is not
- * knowable from this side: a few chords exist only in one layout — the strip's
- * consume and expel, solar's spin, the canvas's pan — and a config file may
- * add its own or shadow any of them. A list written here would be describing a
- * keyboard nobody has, and would be wrong in exactly the case someone is most
- * likely to be reading it: a layout they have just switched to.
- * --------------------------------------------------------------------- */
-
-/* Every chord the compositor will act on, as { chord, action, mode }. Replaced
- * whole on each `config`, which is sent on connect and on reload. */
-let keybinds = [];
-/* The serialised binds last applied, so an unchanged Config reply does not
- * even allocate the filtered copy. */
-let keybindsSignature = null;
-/* The visible (non-mode) copy and its serialised signature, rebuilt only when
- * `keybinds` itself is replaced. A Config reply to every output.layout used to
- * filter and stringify the whole keymap twice each time even when unchanged. */
-let keybindsShownFor = null;
-let keybindsShown = [];
-let keybindsShownSignature = '';
-
-/* Fill in every output's tutorial.
- *
- * The ordinary keymap only. A binding mode is a second keymap that is not
- * active — resize mode's `h` is not a key you can press right now — and listing
- * the two together on an empty desktop says that Mod4+h and h do the same
- * thing, which they do not.
- *
- * Nothing is dropped beyond that. A cheat sheet that decides which of your
- * bindings are worth mentioning is one you cannot trust when the key you are
- * looking for is not on it. */
-function renderKeybinds() {
-  if (keybinds.length === 0) return;
-
-  if (keybindsShownFor !== keybinds) {
-    keybindsShown = keybinds.filter((bind) => !bind.mode);
-    keybindsShownFor = keybinds;
-    keybindsShownSignature = JSON.stringify(keybindsShown);
-  }
-  const shown = keybindsShown;
-  if (shown.length === 0) return;
-
-  /* A Config arrives after every layer-shell change (`output.layout` sends
-   * view.query), and the keymap almost never moves. Key the tutorial rows by
-   * the visible bindings so an unchanged keymap leaves every `.key` node in
-   * place; a newly created output has no marker yet and still gets its rows. */
-  const signature = keybindsShownSignature;
-
-  for (const [, output] of outputs) {
-    const el = output.emptyEl?.querySelector('.keys');
-    if (!el) continue;
-    if (el._keybindsSignature === signature) continue;
-    el._keybindsSignature = signature;
-
-    el.replaceChildren();
-    for (const bind of shown) {
-      const row = document.createElement('div');
-      row.className = 'key';
-
-      const chord = document.createElement('kbd');
-      chord.textContent = bind.chord;
-      const what = document.createElement('span');
-      /* A binding's own description when the config file gave one — Hyprland's
-         `bindd` — and the raw action otherwise, which is what every binding
-         without one still shows. */
-      what.textContent = typeof bind.description === 'string'
-        && bind.description.trim() !== '' ? bind.description : bind.action;
-
-      row.append(chord, what);
-      el.append(row);
-    }
-  }
 }

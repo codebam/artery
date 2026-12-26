@@ -1,0 +1,460 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Framing, backpressure, broadcast, settlement, socket lifecycle, and handler
+/// regression tests for `apps/artery/ipc/server.blood`.
+namespace artery.tests
+
+priv fn framing_close_fd(fd: i32) needs { artery.sys.ArterySys } {
+    if fd >= 0 {
+        let _ = artery.sys.ArterySys.fd_close(fd)
+    }
+}
+
+priv fn framing_remove_dir(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => return
+    }
+}
+
+priv fn framing_connect(path: str, nonblock: i32) -> i32 needs { artery.sys.ArterySys } {
+    let fd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return -1i32 }
+        artery.sys.ArterySys.unix_connect(cp, nonblock)
+    }
+    if fd >= 0 && nonblock != 0 {
+        let _ = artery.sys.ArterySys.fd_set_nonblock(fd, 1i32)
+    }
+    fd
+}
+
+priv fn framing_write_bytes(fd: i32, data: [u8]) needs { artery.sys.ArterySys } {
+    let off = 0u64
+    while off < data.len() {
+        let n = artery.sys.ArterySys.fd_write(fd, data[off..], data.len() - off)
+        if n > 0 {
+            off += n.to_u64()
+        } else if n < 0 && (0 - n) == 11 {
+            let _ = artery.sys.ArterySys.fd_poll(fd, artery.sys.POLL_OUT, 500i32)
+        } else {
+            assert false
+            break
+        }
+    }
+}
+
+priv fn framing_write_str(fd: i32, text: str) needs { artery.sys.ArterySys } {
+    let raw = std.bytes.of_str(text)
+    framing_write_bytes(fd, raw.view_of())
+}
+
+test "ipc_server_framing accept_and_read handles split CRLF empty lines and dispatch cap" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("framing-read")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer framing_remove_dir(dir.path)
+        let path = std.path.join(dir.path, "framing-read.sock")
+
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(_)
+        defer server.shutdown()
+
+        let cfd = framing_connect(path, 0i32)
+        assert cfd >= 0i32
+        defer framing_close_fd(cfd)
+
+        assert server.accept_and_read(10i32).is_empty()
+        assert server.clients.len() == 1
+        let cid = server.clients[0].id
+
+        // A frame split across two reads is buffered until the newline arrives.
+        framing_write_str(cfd, "part")
+        assert server.accept_and_read(0i32).is_empty()
+        framing_write_str(cfd, "ial\r\n\nsecond\n")
+        let batch = server.accept_and_read(0i32)
+        assert batch.len() == 2
+        assert batch[0].0 == cid
+        assert batch[0].1.trim() == "partial"
+        assert batch[1].0 == cid
+        assert batch[1].1 == "second"
+
+        // MAX_DISPATCH_PER_READ bounds per-tick extraction without losing queued tail lines.
+        let burst = std.bytes.Bytes.new()
+        for i in 0..40u64 {
+            burst.push_str("line-$i\n")
+        }
+        framing_write_bytes(cfd, burst.view_of())
+        let first = server.accept_and_read(0i32)
+        assert first.len() == artery.ipc.server.MAX_DISPATCH_PER_READ
+        assert first[0].1 == "line-0"
+        assert first[first.len() - 1].1 == "line-31"
+        let second = server.accept_and_read(0i32)
+        assert second.len() == 40u64 - artery.ipc.server.MAX_DISPATCH_PER_READ
+        assert second[0].1 == "line-32"
+        assert second[second.len() - 1].1 == "line-39"
+    }
+}
+
+test "ipc_server_framing rejects invalid UTF-8 with an error reply" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("framing-utf8")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer framing_remove_dir(dir.path)
+        let path = std.path.join(dir.path, "framing-utf8.sock")
+
+        let state = new_test_state()
+        assert state.ipc.listen(path) is .Ok(_)
+        defer state.ipc.shutdown()
+
+        let cfd = framing_connect(path, 0i32)
+        assert cfd >= 0i32
+        defer framing_close_fd(cfd)
+
+        assert state.ipc.accept_and_read(10i32).is_empty()
+        assert state.ipc.clients.len() == 1
+        let cid = state.ipc.clients[0].id
+
+        let invalid: [u8; 3] = [0xffu8, 0xfeu8, 0x0au8]
+        framing_write_bytes(cfd, invalid)
+        let frames = state.ipc.accept_and_read(0i32)
+        // Either framing rejects the bad frame with a direct error reply, drops the
+        // bad client, or the frame reaches dispatch_line for an actionable error.
+        if state.ipc.clients.len() > 0 && !state.ipc.clients[0].dead {
+            if frames.len() == 1 {
+                artery.ipc.server.dispatch_line(mut state, cid, frames[0].1)
+            } else {
+                assert frames.is_empty()
+            }
+            let replies = take_client_lines(mut state, cid)
+            assert replies.len() == 1
+            assert replies[0].contains("\"type\":\"error\"")
+        }
+    }
+}
+
+test "ipc_server_framing kills oversized pending input before dispatch" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("framing-pending")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer framing_remove_dir(dir.path)
+        let path = std.path.join(dir.path, "framing-pending.sock")
+
+        let state = new_test_state()
+        assert state.ipc.listen(path) is .Ok(_)
+        defer state.ipc.shutdown()
+
+        let cfd = framing_connect(path, 0i32)
+        assert cfd >= 0i32
+        defer framing_close_fd(cfd)
+
+        assert state.ipc.accept_and_read(10i32).is_empty()
+        assert state.ipc.clients.len() == 1
+
+        state.ipc.clients[0].rx_buf.resize(artery.ipc.server.MAX_PENDING_IN, 120u8)
+        framing_write_str(cfd, "x\n")
+        let lines = state.ipc.accept_and_read(0i32)
+        assert lines.is_empty()
+        assert state.ipc.clients[0].dead
+        state.ipc.flush_and_reap(0u64)
+        assert state.ipc.clients.is_empty()
+    }
+}
+
+priv fn framing_saturate_send_buffer(fd: i32) needs { artery.sys.ArterySys } {
+    let chunk: Vec<u8> = std.Vec.filled(65_536u64, 1u8)
+    let rounds = 0u64
+    while rounds < 2_000u64 {
+        let n = artery.sys.ArterySys.fd_write(fd, chunk.view_of(), chunk.len())
+        if n < 0 {
+            if (0 - n) == 11 {
+                break
+            }
+            assert false
+            break
+        }
+        rounds += 1
+    }
+    assert rounds > 0u64
+}
+
+test "ipc_server_framing flush_client EAGAIN stall timeout and backlog thresholds" {
+    provide { std.sys.SystemProcess, artery.sys.ArterySys, std.sys.SystemFs } {
+        std.sys.Process.ignore_sigpipe()
+
+        // EAGAIN with pending bytes at or below MAX_BACKLOG never starts the stuck timer.
+        let under_res = artery.sys.create_socketpair()
+        let .Ok(under) = under_res else { assert false; return }
+        defer framing_close_fd(under.b)
+        assert artery.sys.ArterySys.fd_set_nonblock(under.a, 1i32) == 0i32
+        defer framing_close_fd(under.a)
+        framing_saturate_send_buffer(under.a)
+
+        let small = artery.ipc.server.IpcServer.new()
+        small.clients.push(artery.ipc.server.IpcClient { id: 1, fd: under.a })
+        small.clients[0].tx_buf.push_str("{\"type\":\"pending\"}\n")
+        small.flush_client(0u64, 1_000u64)
+        assert !small.clients[0].dead
+        assert small.clients[0].stalled_since_ms is .None
+        small.flush_client(0u64, 1_000u64 + artery.ipc.server.STUCK_TIMEOUT_MS + 1u64)
+        assert !small.clients[0].dead
+
+        // EAGAIN above MAX_BACKLOG marks dead only after STUCK_TIMEOUT_MS.
+        let over_res = artery.sys.create_socketpair()
+        let .Ok(over) = over_res else { assert false; return }
+        defer framing_close_fd(over.b)
+        assert artery.sys.ArterySys.fd_set_nonblock(over.a, 1i32) == 0i32
+
+        let stuck = artery.ipc.server.IpcServer.new()
+        stuck.clients.push(artery.ipc.server.IpcClient { id: 2, fd: over.a })
+        let big = std.bytes.Bytes.new()
+        big.resize(8_388_608u64, 98u8)
+        stuck.clients[0].tx_buf.push_bytes(big.view_of())
+        for i in 0..64u64 {
+            if stuck.clients[0].stalled_since_ms is .Some(_) {
+                break
+            }
+            stuck.flush_client(0u64, 5_000u64 + i)
+        }
+        assert stuck.clients[0].stalled_since_ms is .Some(_)
+        let t0 = stuck.clients[0].stalled_since_ms ?? 5_000u64
+        stuck.flush_client(0u64, t0 + artery.ipc.server.STUCK_TIMEOUT_MS - 1u64)
+        assert !stuck.clients[0].dead
+        stuck.flush_client(0u64, t0 + artery.ipc.server.STUCK_TIMEOUT_MS)
+        assert stuck.clients[0].dead
+        stuck.flush_and_reap(t0 + artery.ipc.server.STUCK_TIMEOUT_MS + 1u64)
+        assert stuck.clients.is_empty()
+
+        // Empty tx buffer is a no-op that clears any previous stall timestamp.
+        let idle = artery.ipc.server.IpcServer.new()
+        idle.clients.push(artery.ipc.server.IpcClient { id: 3, fd: -1 })
+        idle.clients[0].stalled_since_ms = .Some(42u64)
+        idle.flush_client(0u64, 100u64)
+        assert idle.clients[0].stalled_since_ms is .None
+        assert !idle.clients[0].dead
+    }
+}
+
+test "ipc_server_framing broadcast private_only routes trusted clients and skips dead" {
+    let state = new_test_state()
+    let shell = add_mock_ipc_client(mut state, true, true)
+    let trusted = add_mock_ipc_client(mut state, true, false)
+    let untrusted = add_mock_ipc_client(mut state, false, false)
+
+    state.ipc.broadcast("{\"type\":\"session.lock\",\"locked\":true,\"generation\":3}", true)
+    let shell_lines = take_client_lines(mut state, shell)
+    let trusted_lines = take_client_lines(mut state, trusted)
+    let untrusted_lines = take_client_lines(mut state, untrusted)
+    assert shell_lines.len() == 1
+    assert shell_lines[0].contains("\"generation\":3")
+    assert trusted_lines.len() == 1
+    assert untrusted_lines.is_empty()
+
+    // Newline-terminated broadcasts still produce exactly one framed line per recipient.
+    state.ipc.broadcast("{\"type\":\"public\"}\n", false)
+    assert take_client_lines(mut state, shell).len() == 1
+    assert take_client_lines(mut state, trusted).len() == 1
+    let pub_untrusted = take_client_lines(mut state, untrusted)
+    assert pub_untrusted.len() == 1
+    assert pub_untrusted[0].contains("public")
+
+    // Dead clients never receive broadcasts even when trusted.
+    state.ipc.clients[0].dead = true
+    state.ipc.broadcast("{\"type\":\"after-dead\"}", true)
+    assert take_client_lines(mut state, shell).is_empty()
+    let live_lines = take_client_lines(mut state, trusted)
+    assert live_lines.len() == 1
+    assert live_lines[0].contains("after-dead")
+}
+
+test "ipc_server_framing poll_once settles coalesced view.layout batch" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("framing-settle")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer framing_remove_dir(dir.path)
+        let path = std.path.join(dir.path, "framing-settle.sock")
+
+        let state = new_test_state()
+        let rect = artery.state.views.Rect { x: 5, y: 6, width: 300, height: 200 }
+        let vid = add_placed_view(mut state, 710, "framing.app", "Framing", rect, false)
+        // Match the server's first accepted client id with a trusted mock client so
+        // dispatch_line's trust gate allows view.layout during poll_once.
+        let mock = add_mock_ipc_client(mut state, true, true)
+        assert mock == 1u64
+        let server = artery.ipc.server.IpcServer.new()
+        assert server.listen(path) is .Ok(_)
+        defer server.shutdown()
+
+        let cfd = framing_connect(path, 0i32)
+        assert cfd >= 0i32
+        defer framing_close_fd(cfd)
+
+        // Coalesce two view.layout requests and a follow-up request in one socket batch.
+        state.pointer_refresh_pending = true
+        let payload = "{\"type\":\"view.layout\",\"id\":$vid,\"x\":10,\"y\":20,\"width\":300,\"height\":200}\n{\"type\":\"view.layout\",\"id\":$vid,\"x\":111,\"y\":222,\"width\":300,\"height\":200}\n{\"type\":\"output.query\"}\n"
+        framing_write_str(cfd, payload)
+        server.poll_once(mut state, 0i32)
+
+        assert server.clients.len() == 1
+        assert !state.restack_pending
+        assert !state.pointer_refresh_pending
+        if state.views.find_index(vid) is .Some(idx) {
+            assert state.views.items[idx].box_rect.x == 111
+            assert state.views.items[idx].box_rect.y == 222
+        } else {
+            assert false
+        }
+    }
+}
+
+test "ipc_server_framing listen rebinds stale socket and shutdown unlink is guarded" {
+    provide { std.sys.SystemFs, artery.sys.ArterySys } {
+        let dir_res = create_runtime_dir("framing-listen")
+        let .Ok(dir) = dir_res else { assert false; return }
+        defer framing_remove_dir(dir.path)
+        let path = std.path.join(dir.path, "framing-listen.sock")
+
+        let first = artery.ipc.server.IpcServer.new()
+        assert first.listen(path) is .Ok(_)
+        assert first.listen_fd >= 0i32
+
+        // Rebinding the same path cleans up the stale directory entry and serves new clients.
+        let second = artery.ipc.server.IpcServer.new()
+        assert second.listen(path) is .Ok(_)
+        assert second.listen_fd >= 0i32
+        assert second.listen_fd != first.listen_fd
+        assert second.socket_path == .Some(path.clone())
+
+        let cfd = framing_connect(path, 0i32)
+        assert cfd >= 0i32
+        second.accept_pending()
+        assert second.clients.len() == 1
+        framing_close_fd(cfd)
+
+        // Shutdown without socket ownership must never unlink an unrelated path.
+        let unrelated = std.path.join(dir.path, "unrelated.txt")
+        let marker = std.bytes.of_str("keep")
+        let wrc = provide { std.mem.Arena } {
+            let cp = std.ffi.CStr.from_str(unrelated) catch { std.Malformed { .. } => c"" }
+            artery.sys.ArterySys.write_file(cp, marker.view_of(), marker.len())
+        }
+        assert wrc == 0i32
+        let idle = artery.ipc.server.IpcServer.new()
+        idle.shutdown()
+        assert std.sys.Fs.exists(unrelated)?
+
+        second.shutdown()
+        assert second.listen_fd == -1i32
+        assert second.socket_path is .None
+        assert !(std.sys.Fs.exists(path)?)
+
+        // First listener no longer owns the path; disarming it leaves the sentinel intact.
+        first.socket_path = .None
+        first.shutdown()
+        assert std.sys.Fs.exists(unrelated)?
+    }
+}
+
+test "ipc_server_framing bind.add clipboard.paste extensions.reload shell.exec input.config" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let untrusted = add_mock_ipc_client(mut state, false, false)
+
+        // bind.add registers, replaces, rejects missing/space chords, and refuses untrusted clients.
+        let before = state.config.binds.len()
+        dispatch_json(mut state, shell, "{\"type\":\"bind.add\",\"chord\":\"Mod4+Shift+Return\",\"action\":\"exec foot\"}")
+        assert state.config.binds.len() == before + 1u64
+        assert state.config.binds[before].0 == "Mod4+Shift+Return"
+        assert state.config.binds[before].1 == "exec foot"
+        assert take_client_lines(mut state, shell).is_empty()
+
+        dispatch_json(mut state, shell, "{\"type\":\"bind.add\",\"chord\":\"Mod4+Shift+Return\",\"action\":\"exec alacritty\"}")
+        assert state.config.binds.len() == before + 1u64
+        assert state.config.binds[before].1 == "exec alacritty"
+
+        dispatch_json(mut state, shell, "{\"type\":\"bind.add\",\"action\":\"exec foot\"}")
+        let missing_chord = take_client_lines(mut state, shell)
+        assert missing_chord.len() == 1
+        assert missing_chord[0].contains("\"type\":\"error\"")
+        assert missing_chord[0].contains("chord")
+
+        dispatch_json(mut state, shell, "{\"type\":\"bind.add\",\"chord\":\"Mod4 + Return\",\"action\":\"exec foot\"}")
+        let bad_chord = take_client_lines(mut state, shell)
+        assert bad_chord.len() == 1
+        assert bad_chord[0].contains("invalid chord")
+        assert state.config.binds.len() == before + 1u64
+
+        dispatch_json(mut state, untrusted, "{\"type\":\"bind.add\",\"chord\":\"Mod4+F1\",\"action\":\"exec foot\"}")
+        let denied_bind = take_client_lines(mut state, untrusted)
+        assert denied_bind.len() == 1
+        assert denied_bind[0].contains("untrusted client")
+        assert state.config.binds.len() == before + 1u64
+
+        // clipboard.paste records explicit ids; omitted id is refused by Request validation.
+        dispatch_json(mut state, shell, "{\"type\":\"clipboard.paste\",\"id\":42}")
+        assert state.pending_clip_paste_id == .Some(42u64)
+        dispatch_json(mut state, shell, "{\"type\":\"clipboard.paste\"}")
+        assert state.pending_clip_paste_id == .Some(42u64)
+        let paste_err = take_client_lines(mut state, shell)
+        assert paste_err.len() == 1
+        assert paste_err[0].contains("\"type\":\"error\"")
+        assert paste_err[0].contains("id")
+
+        // extensions.reload marks the shell dirty and extensions.query answers with the list.
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"extensions.reload\"}")
+        assert state.needs_render
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"extensions.query\"}")
+        let ext_lines = take_client_lines(mut state, shell)
+        assert ext_lines.len() == 1
+        assert ext_lines[0].contains("\"type\":\"extensions.list\"")
+
+        // shell.exec refuses missing and empty commands with an error frame, and refuses untrusted callers.
+        dispatch_json(mut state, shell, "{\"type\":\"shell.exec\"}")
+        let missing_cmd = take_client_lines(mut state, shell)
+        assert missing_cmd.len() == 1
+        assert missing_cmd[0].contains("\"type\":\"error\"")
+        assert missing_cmd[0].contains("command")
+        dispatch_json(mut state, shell, "{\"type\":\"shell.exec\",\"command\":\"\"}")
+        let empty_cmd = take_client_lines(mut state, shell)
+        assert empty_cmd.len() == 1
+        assert empty_cmd[0].contains("\"type\":\"error\"")
+        assert empty_cmd[0].contains("shell.exec")
+        dispatch_json(mut state, untrusted, "{\"type\":\"shell.exec\",\"command\":\"true\"}")
+        let denied_exec = take_client_lines(mut state, untrusted)
+        assert denied_exec.len() == 1
+        assert denied_exec[0].contains("untrusted client")
+
+        // input.config applies live settings and preserves non-positive scroll_factor.
+        state.needs_render = false
+        dispatch_json(mut state, shell, "{\"type\":\"input.config\",\"accel_speed\":0.25,\"accel_profile\":\"adaptive\",\"natural_scroll\":true,\"tap_to_click\":false,\"disable_while_typing\":true,\"left_handed\":true,\"scroll_method\":\"two_finger\",\"click_method\":\"clickfinger\",\"middle_emulation\":true,\"scroll_factor\":1.5,\"repeat_rate\":25,\"repeat_delay\":600,\"layout\":\"us\",\"variant\":\"intl\",\"options\":\"caps:escape\",\"rules\":\"evdev\",\"model\":\"pc105\",\"numlock_by_default\":true}")
+        assert state.needs_render
+        assert state.pending_input_config_dirty
+        if state.input_config.accel_speed is .Some(v) { assert v == 0.25 } else { assert false }
+        if state.input_config.accel_profile is .Some(s) { assert s == "adaptive" } else { assert false }
+        if state.input_config.natural_scroll is .Some(b) { assert b } else { assert false }
+        if state.input_config.tap_to_click is .Some(b) { assert !b } else { assert false }
+        if state.input_config.disable_while_typing is .Some(b) { assert b } else { assert false }
+        if state.input_config.left_handed is .Some(b) { assert b } else { assert false }
+        if state.input_config.scroll_method is .Some(s) { assert s == "two_finger" } else { assert false }
+        if state.input_config.click_method is .Some(s) { assert s == "clickfinger" } else { assert false }
+        if state.input_config.middle_emulation is .Some(b) { assert b } else { assert false }
+        if state.input_config.scroll_factor is .Some(v) { assert v == 1.5 } else { assert false }
+        if state.input_config.repeat_rate is .Some(v) { assert v == 25i32 } else { assert false }
+        if state.input_config.repeat_delay is .Some(v) { assert v == 600i32 } else { assert false }
+        if state.input_config.xkb_layout is .Some(s) { assert s == "us" } else { assert false }
+        if state.config.keyboard.layout is .Some(s) { assert s == "us" } else { assert false }
+        if state.input_config.xkb_variant is .Some(s) { assert s == "intl" } else { assert false }
+        if state.input_config.xkb_options is .Some(s) { assert s == "caps:escape" } else { assert false }
+        if state.config.keyboard.rules is .Some(s) { assert s == "evdev" } else { assert false }
+        if state.config.keyboard.model is .Some(s) { assert s == "pc105" } else { assert false }
+        if state.config.keyboard.numlock_by_default is .Some(b) { assert b } else { assert false }
+
+        // Finite accel_speed clamps to [-1, 1]; scroll_factor <= 0 is ignored.
+        dispatch_json(mut state, shell, "{\"type\":\"input.config\",\"accel_speed\":5.0,\"scroll_factor\":2.5}")
+        if state.input_config.accel_speed is .Some(v) { assert v == 1.0 } else { assert false }
+        if state.input_config.scroll_factor is .Some(v) { assert v == 2.5 } else { assert false }
+        dispatch_json(mut state, shell, "{\"type\":\"input.config\",\"accel_speed\":-5.0,\"scroll_factor\":0.0}")
+        if state.input_config.accel_speed is .Some(v) { assert v == -1.0 } else { assert false }
+        if state.input_config.scroll_factor is .Some(v) { assert v == 2.5 } else { assert false }
+    }
+}

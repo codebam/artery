@@ -1,0 +1,428 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Consolidated unit and security regression tests for `apps/artery/services/mpris.blood`.
+///
+/// Covers the pure public MPRIS helpers plus the guarded `safe_art_url` loader:
+/// - control verb allowlist (`MprisAction.parse` / `.method`),
+/// - strict D-Bus player-name validation and single-strip id extraction,
+/// - status ranking and best-player selection,
+/// - raster-only cover-art data URL validation and scheme/size allowlisting,
+/// - bounded probe candidate selection without non-MPRIS starvation,
+/// - JSON field sanitization, 512-byte caps, escaping (including 0x7f DEL), and lossy UTF-8.
+namespace artery.tests
+
+priv fn mpris_test_player() -> artery.services.MprisPlayer {
+    artery.services.MprisPlayer {
+        id: "test",
+        bus_name: "org.mpris.MediaPlayer2.test",
+        status: "Playing",
+        title: "Title",
+        artist: "Artist",
+        album: "",
+        art_url: "",
+        can_go_next: false,
+        can_go_previous: false,
+        can_pause: false,
+        can_play: true,
+    }
+}
+
+test "mpris action parse allowlist and method names" {
+    let play = artery.services.MprisAction.parse("PlayPause")
+    if play is .Some(action) {
+        assert action == .PlayPause
+        assert artery.services.MprisAction.method(action) == "PlayPause"
+    } else {
+        assert false
+    }
+
+    let next = artery.services.MprisAction.parse("Next")
+    if next is .Some(action) {
+        assert action == .Next
+        assert artery.services.MprisAction.method(action) == "Next"
+    } else {
+        assert false
+    }
+
+    let prev = artery.services.MprisAction.parse("Previous")
+    if prev is .Some(action) {
+        assert action == .Previous
+        assert artery.services.MprisAction.method(action) == "Previous"
+    } else {
+        assert false
+    }
+
+    let stop = artery.services.MprisAction.parse("Stop")
+    if stop is .Some(action) {
+        assert action == .Stop
+        assert artery.services.MprisAction.method(action) == "Stop"
+    } else {
+        assert false
+    }
+
+    assert artery.services.MprisAction.parse("Seek") is .None
+    assert artery.services.MprisAction.parse("SetPosition") is .None
+    assert artery.services.MprisAction.parse("OpenUri") is .None
+    assert artery.services.MprisAction.parse("Raise") is .None
+    assert artery.services.MprisAction.parse("Quit") is .None
+    assert artery.services.MprisAction.parse("playpause") is .None
+    assert artery.services.MprisAction.parse("PlayPause ") is .None
+    assert artery.services.MprisAction.parse("") is .None
+}
+
+test "mpris player name validation and player id stripping" {
+    assert artery.services.is_player_name("org.mpris.MediaPlayer2.spotify")
+    assert artery.services.is_player_name("org.mpris.MediaPlayer2.chromium.instance123")
+    assert artery.services.is_player_name("org.mpris.MediaPlayer2._internal-player_2")
+    assert artery.services.is_player_name("org.mpris.MediaPlayer2.x")
+
+    // Exact prefix and non-empty suffix only.
+    assert !artery.services.is_player_name("")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2foo")
+    assert !artery.services.is_player_name("org.mpris.mediaplayer2.spotify")
+    assert !artery.services.is_player_name("com.example.org.mpris.MediaPlayer2.spotify")
+
+    // Invalid D-Bus well-known bus segments.
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2..foo")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo..bar")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo.")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.1player")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.-player")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo bar")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo/bar")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo:bar")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo\tbar")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo\nbar")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo\x01bar")
+    assert !artery.services.is_player_name("org.mpris.MediaPlayer2.foo\x7fbar")
+
+    // D-Bus well-known name length boundary (255 accepted, 256 rejected).
+    let pad232 = std.text.repeat("a", 232u64)
+    let name255 = "${artery.services.MPRIS_PREFIX}$pad232"
+    assert name255.len() == 255u64
+    assert artery.services.is_player_name(name255)
+    let pad233 = std.text.repeat("a", 233u64)
+    let name256 = "${artery.services.MPRIS_PREFIX}$pad233"
+    assert name256.len() == 256u64
+    assert !artery.services.is_player_name(name256)
+
+    // player_id strips the prefix at most once and leaves other names intact.
+    assert artery.services.player_id("org.mpris.MediaPlayer2.spotify") == "spotify"
+    assert artery.services.player_id("org.mpris.MediaPlayer2.org.mpris.MediaPlayer2.foo") == "org.mpris.MediaPlayer2.foo"
+    assert artery.services.player_id("org.mpris.MediaPlayer2.") == ""
+    assert artery.services.player_id("org.mpris.MediaPlayer2") == "org.mpris.MediaPlayer2"
+    assert artery.services.player_id("org.mpris.MediaPlayer2foo") == "org.mpris.MediaPlayer2foo"
+    assert artery.services.player_id("spotify") == "spotify"
+    assert artery.services.player_id("") == ""
+}
+
+test "mpris status rank orders playing paused and stopped" {
+    assert artery.services.mpris_status_rank("Playing") == 0u8
+    assert artery.services.mpris_status_rank("Paused") == 1u8
+    assert artery.services.mpris_status_rank("Stopped") == 2u8
+    assert artery.services.mpris_status_rank("Unknown") == 2u8
+    assert artery.services.mpris_status_rank("") == 2u8
+    assert artery.services.mpris_status_rank("playing") == 2u8
+    assert artery.services.mpris_status_rank("PAUSED") == 2u8
+}
+
+test "mpris art data url allowlist rejects active content and malformed mime" {
+    // Raster MIME allowlist, including uppercase and mixed-case types/parameters.
+    assert artery.services.is_art_data_url("data:image/png;base64,iVBORw0KGgo=")
+    assert artery.services.is_art_data_url("data:IMAGE/PNG;base64,AAAA")
+    assert artery.services.is_art_data_url("data:Image/Jpeg;base64,AAAA")
+    assert artery.services.is_art_data_url("data:image/jpg;base64,AAAA")
+    assert artery.services.is_art_data_url("data:image/webp;base64,AAAA")
+    assert artery.services.is_art_data_url("data:image/gif;base64,AAAA")
+    assert artery.services.is_art_data_url("data:image/bmp;base64,AAAA")
+    assert artery.services.is_art_data_url("data:image/avif;base64,AAAA")
+    assert artery.services.is_art_data_url("data:image/png,rawbytes")
+
+    // Active content is never allowed.
+    assert !artery.services.is_art_data_url("data:image/svg+xml,<svg/>")
+    assert !artery.services.is_art_data_url("data:IMAGE/SVG+XML;base64,AAAA")
+    assert !artery.services.is_art_data_url("data:text/html,<script>alert(1)</script>")
+    assert !artery.services.is_art_data_url("data:image/x-icon,AAAA")
+
+    // Malformed or disallowed syntax: missing comma, missing slash, non-data scheme.
+    assert !artery.services.is_art_data_url("data:image/png;foo")
+    assert !artery.services.is_art_data_url("data:image/png;base64")
+    assert !artery.services.is_art_data_url("data:image/png")
+    assert !artery.services.is_art_data_url("data:imagepng,AAAA")
+    assert !artery.services.is_art_data_url("data:image,AAAA")
+    assert !artery.services.is_art_data_url("data:/png,AAAA")
+    assert !artery.services.is_art_data_url("https://example.com/cover.png")
+    assert !artery.services.is_art_data_url("")
+}
+
+test "mpris sanitize art url pure and size caps" {
+    assert artery.services.sanitize_art_url_pure("") == ""
+    assert artery.services.sanitize_art_url_pure("https://example.com/cover.png") == "https://example.com/cover.png"
+    assert artery.services.sanitize_art_url_pure("data:image/png;base64,AAAA") == "data:image/png;base64,AAAA"
+    assert artery.services.sanitize_art_url_pure("data:IMAGE/PNG;base64,AAAA") == "data:IMAGE/PNG;base64,AAAA"
+
+    // Unsafe schemes and active content are rejected.
+    assert artery.services.sanitize_art_url_pure("http://example.com/cover.png") == ""
+    assert artery.services.sanitize_art_url_pure("ftp://example.com/cover.png") == ""
+    assert artery.services.sanitize_art_url_pure("javascript:alert(1)") == ""
+    assert artery.services.sanitize_art_url_pure("file:///etc/passwd") == ""
+    assert artery.services.sanitize_art_url_pure("data:image/svg+xml,<svg/>") == ""
+    assert artery.services.sanitize_art_url_pure("data:text/html,<script>alert(1)</script>") == ""
+    assert artery.services.sanitize_art_url_pure("data:image/png;foo") == ""
+
+    // https URL length boundary at MAX_MPRIS_ART_URL (2048 accepted, 2049 rejected).
+    let base = "https://example.com/"
+    let pad_exact = std.text.repeat("a", 2028u64)
+    let exact_url = "$base$pad_exact"
+    assert exact_url.len() == 2048u64
+    assert artery.services.sanitize_art_url_pure(exact_url) == exact_url
+    let pad_over = std.text.repeat("a", 2029u64)
+    let over_url = "$base$pad_over"
+    assert over_url.len() == 2049u64
+    assert artery.services.sanitize_art_url_pure(over_url) == ""
+
+    // Raster data URL size boundary at MAX_MPRIS_ART_DATA.
+    let data_prefix = "data:image/png;base64,"
+    assert data_prefix.len() == 22u64
+    let data_fill = std.text.repeat("A", artery.services.MAX_MPRIS_ART_DATA + 1u64 - data_prefix.len())
+    let oversized_data = "$data_prefix$data_fill"
+    assert oversized_data.len() == artery.services.MAX_MPRIS_ART_DATA + 1u64
+    assert artery.services.sanitize_art_url_pure(oversized_data) == ""
+
+    provide { std.sys.SystemFs } {
+        assert artery.services.safe_art_url(exact_url) == exact_url
+        assert artery.services.safe_art_url(over_url) == ""
+        assert artery.services.safe_art_url(oversized_data) == ""
+    }
+}
+
+test "mpris safe art url rejects unsafe schemes and decodes file paths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        assert artery.services.safe_art_url("") == ""
+        assert artery.services.safe_art_url("https://example.com/cover.png") == "https://example.com/cover.png"
+        assert artery.services.safe_art_url("data:image/png;base64,AAAA") == "data:image/png;base64,AAAA"
+        assert artery.services.safe_art_url("data:IMAGE/PNG;base64,AAAA") == "data:IMAGE/PNG;base64,AAAA"
+
+        assert artery.services.safe_art_url("http://example.com/cover.png") == ""
+        assert artery.services.safe_art_url("ftp://example.com/cover.png") == ""
+        assert artery.services.safe_art_url("javascript:alert(1)") == ""
+        assert artery.services.safe_art_url("data:image/svg+xml,<svg/>") == ""
+        assert artery.services.safe_art_url("data:text/html,<script>alert(1)</script>") == ""
+        assert artery.services.safe_art_url("data:image/png;foo") == ""
+
+        // Malformed percent escapes and NUL bytes are rejected before reading.
+        assert artery.services.safe_art_url("file://") == ""
+        assert artery.services.safe_art_url("file:///tmp/mpris%00cover.png") == ""
+        assert artery.services.safe_art_url("file:///tmp/mpris%2Gcover.png") == ""
+        assert artery.services.safe_art_url("file:///tmp/mpris%2") == ""
+        assert artery.services.safe_art_url("file:///tmp/mpris-missing-cover.png") == ""
+
+        // A percent-decoded file:// path to a real raster file loads as a data URL.
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("artery-mpris-art")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let png_path: str = td.join("cover art.png")?
+        let png: Vec<u8> = [
+            0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        ]
+        std.sys.Fs.write(png_path, png)?
+        let encoded = std.text.replace(png_path, " ", "%20")
+        let loaded = artery.services.safe_art_url("file://$encoded")
+        assert loaded.starts_with("data:image/png;base64,")
+        assert loaded.contains("iVBORw0KGgo")
+    }
+}
+
+test "mpris probe candidates non starvation cap and unresponsive skip" {
+    // 40 non-MPRIS names before valid players must not starve discovery.
+    let names: Vec<str> = []
+    for i in 0u64..40u64 {
+        names.push("com.example.service$i")
+    }
+    names.push("org.mpris.MediaPlayer2.first")
+    names.push("org.mpris.MediaPlayer2.second")
+    let none_unresponsive: Map<str, bool> = Map.new()
+    let picked = artery.services.probe_candidates(names.view_of(), none_unresponsive)
+    assert picked.len() == 2u64
+    assert picked[0u64] == "org.mpris.MediaPlayer2.first"
+    assert picked[1u64] == "org.mpris.MediaPlayer2.second"
+
+    // Output is capped at MAX_PLAYERS_PROBED (32), independent of input size.
+    let many: Vec<str> = []
+    for i in 0u64..40u64 {
+        many.push("org.mpris.MediaPlayer2.p$i")
+    }
+    let capped = artery.services.probe_candidates(many.view_of(), none_unresponsive)
+    assert artery.services.MAX_PLAYERS_PROBED == 32u64
+    assert capped.len() == artery.services.MAX_PLAYERS_PROBED
+    assert capped[0u64] == "org.mpris.MediaPlayer2.p0"
+    assert capped[31u64] == "org.mpris.MediaPlayer2.p31"
+
+    // Unresponsive names are skipped; invalid names are ignored; false entries kept.
+    let mixed: Vec<str> = []
+    mixed.push("org.mpris.MediaPlayer2.a")
+    mixed.push("org.mpris.MediaPlayer2.1bad")
+    mixed.push("org.mpris.MediaPlayer2.b")
+    mixed.push("org.mpris.MediaPlayer2.c")
+    let unresponsive: Map<str, bool> = Map.new()
+    unresponsive.insert("org.mpris.MediaPlayer2.b", true)
+    unresponsive.insert("org.mpris.MediaPlayer2.c", false)
+    let live = artery.services.probe_candidates(mixed.view_of(), unresponsive)
+    assert live.len() == 2u64
+    assert live[0u64] == "org.mpris.MediaPlayer2.a"
+    assert live[1u64] == "org.mpris.MediaPlayer2.c"
+}
+
+test "mpris pick best player ranks paused above stopped and keeps first tie" {
+    let empty: Vec<artery.services.MprisPlayer> = []
+    assert artery.services.pick_best_player(empty.view_of()) is .None
+
+    let stopped = mpris_test_player()
+    stopped.id = "stopped"
+    stopped.status = "Stopped"
+    let paused = mpris_test_player()
+    paused.id = "paused"
+    paused.status = "Paused"
+    let players: Vec<artery.services.MprisPlayer> = []
+    players.push(move stopped)
+    players.push(move paused)
+    let best = artery.services.pick_best_player(players.view_of())
+    assert best is .Some(chosen) && chosen.id == "paused"
+
+    let first = mpris_test_player()
+    first.id = "first"
+    first.status = "Paused"
+    let second = mpris_test_player()
+    second.id = "second"
+    second.status = "Paused"
+    let ties: Vec<artery.services.MprisPlayer> = []
+    ties.push(move first)
+    ties.push(move second)
+    let tied = artery.services.pick_best_player(ties.view_of())
+    assert tied is .Some(chosen_tie) && chosen_tie.id == "first"
+}
+
+test "mpris format update json none and field sanitization" {
+    let none_player: Option<artery.services.MprisPlayer> = .None
+    assert artery.services.format_mpris_update_json(none_player) == "{\"type\":\"mpris.update\",\"player\":null}"
+
+    let p = mpris_test_player()
+    p.id = "media"
+    p.art_url = "http://example.com/cover.png"
+    let json = artery.services.format_mpris_update_json(.Some(p))
+    assert json.contains("\"id\":\"media\"")
+    assert json.contains("\"title\":\"Title\"")
+    assert json.contains("\"artist\":\"Artist\"")
+    assert !json.contains("\"album\":")
+    assert !json.contains("\"art\":")
+    assert !json.contains("http://")
+    assert json.contains("\"can_play\":true")
+    assert json.contains("\"can_pause\":false")
+
+    let music = mpris_test_player()
+    music.album = "LP"
+    music.art_url = "https://example.com/cover.png"
+    music.can_go_next = true
+    music.can_go_previous = false
+    music.can_pause = true
+    music.can_play = false
+    let json_music = artery.services.format_mpris_update_json(.Some(music))
+    assert json_music.contains(",\"album\":\"LP\"")
+    assert json_music.contains(",\"art\":\"https://example.com/cover.png\"")
+    assert json_music.contains("\"can_go_next\":true")
+    assert json_music.contains("\"can_go_previous\":false")
+    assert json_music.contains("\"can_pause\":true")
+    assert json_music.contains("\"can_play\":false")
+
+    let raster = mpris_test_player()
+    raster.art_url = "data:IMAGE/PNG;base64,AAAA"
+    let json_raster = artery.services.format_mpris_update_json(.Some(raster))
+    assert json_raster.contains("\"art\":\"data:IMAGE/PNG;base64,AAAA\"")
+}
+
+test "mpris format update json caps fields at 512 bytes" {
+    // Title, artist, and album are each capped at 512 bytes.
+    let long_title = std.text.repeat("a", 600u64)
+    let p_title = mpris_test_player()
+    p_title.title = long_title
+    let j_title = artery.services.format_mpris_update_json(.Some(p_title))
+    let title_cap = std.text.repeat("a", 512u64)
+    assert j_title.contains("\"title\":\"$title_cap\"")
+    assert !j_title.contains(std.text.repeat("a", 513u64))
+
+    let long_artist = std.text.repeat("b", 600u64)
+    let p_artist = mpris_test_player()
+    p_artist.artist = long_artist
+    let j_artist = artery.services.format_mpris_update_json(.Some(p_artist))
+    let artist_cap = std.text.repeat("b", 512u64)
+    assert j_artist.contains("\"artist\":\"$artist_cap\"")
+    assert !j_artist.contains(std.text.repeat("b", 513u64))
+
+    let long_album = std.text.repeat("c", 600u64)
+    let p_album = mpris_test_player()
+    p_album.album = long_album
+    let j_album = artery.services.format_mpris_update_json(.Some(p_album))
+    let album_cap = std.text.repeat("c", 512u64)
+    assert j_album.contains("\"album\":\"$album_cap\"")
+    assert !j_album.contains(std.text.repeat("c", 513u64))
+
+    // Truncation lands on a UTF-8 char boundary: 511 ASCII + 2-byte scalar (513)
+    // drops the scalar rather than splitting it.
+    let e_acute = std.text.from_scalar(0xE9u32)
+    let x511 = std.text.repeat("x", 511u64)
+    let boundary_title = "$x511$e_acute"
+    assert boundary_title.len() == 513u64
+    let p_boundary = mpris_test_player()
+    p_boundary.title = boundary_title
+    let j_boundary = artery.services.format_mpris_update_json(.Some(p_boundary))
+    assert j_boundary.contains("\"title\":\"$x511\"")
+    let e_acute_check = std.text.from_scalar(0xE9u32)
+    assert !j_boundary.contains(e_acute_check)
+    assert std.bytes.is_valid_utf8(std.bytes.of_str(j_boundary))
+}
+
+test "mpris format update json escapes controls and survives lossy text" {
+    let tricky = "q\"s\\b\n\r\t\x01\x1f\x7f"
+    let p = mpris_test_player()
+    p.title = tricky
+    let json = artery.services.format_mpris_update_json(.Some(p))
+    let expected = "\"title\":\"q\\\"s\\\\b\\n\\r\\t\\u0001\\u001f\\u007f\""
+    assert json.contains(expected)
+    assert !json.contains("\"player\":null")
+    assert std.bytes.is_valid_utf8(std.bytes.of_str(json))
+
+    // 0x7f DEL and raw control bytes never pass through unescaped.
+    let raw_del = std.text.from_scalar(0x7fu32)
+    assert !json.contains(raw_del)
+    assert !json.contains(std.text.from_scalar(0x0au32))
+    assert !json.contains(std.text.from_scalar(0x0du32))
+    assert !json.contains(std.text.from_scalar(0x09u32))
+    assert !json.contains(std.text.from_scalar(0x01u32))
+    assert !json.contains(std.text.from_scalar(0x1fu32))
+
+    // Invalid UTF-8 bytes enter the pipeline through lossy decoding; the payload
+    // must stay valid UTF-8 with a player object instead of collapsing to null.
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(b"a\xffb")
+    let lossy = raw.into_str_lossy()
+    let p2 = mpris_test_player()
+    p2.title = lossy
+    let rewe = std.text.from_scalar(0xFFFDu32)
+    let json2 = artery.services.format_mpris_update_json(.Some(p2))
+    assert json2.contains("\"title\":\"a${rewe}b\"")
+    assert json2.contains("\"id\":\"test\"")
+    assert !json2.contains("\"player\":null")
+    assert std.bytes.is_valid_utf8(std.bytes.of_str(json2))
+
+    // Low-surrogate / out-of-range scalar inputs become U+FFFD and still emit a player.
+    let surrogate = std.text.from_scalar(0xD800u32)
+    assert surrogate.len() == 3u64
+    assert surrogate.byte(0u64) == 0xefu8
+    let p3 = mpris_test_player()
+    p3.artist = surrogate
+    let rewe2 = std.text.from_scalar(0xFFFDu32)
+    let json3 = artery.services.format_mpris_update_json(.Some(p3))
+    assert json3.contains("\"artist\":\"$rewe2\"")
+    assert !json3.contains("\"player\":null")
+    assert std.bytes.is_valid_utf8(std.bytes.of_str(json3))
+}

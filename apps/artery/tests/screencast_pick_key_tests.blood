@@ -1,0 +1,281 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Keyboard navigation for interactive ScreenCast / consent chooser dialogs.
+/// Exercises `handle_screencast_pick_key` without a live D-Bus connection.
+namespace artery.tests
+
+priv fn pick_new_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-pick",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn pick_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn pick_sources(n: u64) -> Vec<artery.runtime_dbus.PickSource> {
+    let out: Vec<artery.runtime_dbus.PickSource> = []
+    for i in 0..n {
+        out.push(artery.runtime_dbus.PickSource {
+            kind: "output",
+            label: "Source-$i",
+            detail: "1920x1080",
+            source_type: artery.services.SOURCE_MONITOR,
+            target_name: "Source-$i",
+        })
+    }
+    out
+}
+
+priv fn pick_pending(id: u32, selected: u32, n: u64) -> artery.runtime_dbus.PendingScreencastPick {
+    artery.runtime_dbus.PendingScreencastPick {
+        id,
+        req_path: "/org/freedesktop/portal/desktop/request/pick/$id",
+        sess_path: "/org/freedesktop/portal/desktop/session/pick/$id",
+        sender: ":1.42",
+        serial: 100u32,
+        sources: pick_sources(n),
+        selected,
+    }
+}
+
+priv fn pick_consent(id: u32, kind: artery.runtime_dbus.ConsentKind, selected: u32, n: u64) -> artery.runtime_dbus.PendingConsentPick {
+    artery.runtime_dbus.PendingConsentPick {
+        id,
+        kind,
+        req_path: "/org/freedesktop/portal/desktop/request/consent/$id",
+        sess_path: "/org/freedesktop/portal/desktop/session/consent/$id",
+        app_id: "org.example.App",
+        sender: ":1.43",
+        serial: 200u32,
+        devices: 3u32,
+        clipboard_requested: true,
+        sources: pick_sources(n),
+        selected,
+    }
+}
+
+test "screencast pick key navigation wraps arrow and vim keys for pending_pick" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let rt = pick_new_runtime()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        rt.dbus_state.pending_pick = .Some(pick_pending(7u32, 0u32, 3u64))
+
+        // Down arrow (evdev 108) moves 0 -> 1 and broadcasts the updated selection.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        let .Some(pk1) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk1.selected == 1u32
+        assert state.needs_render
+        let l1 = take_client_lines(mut state, client)
+        assert l1.len() == 1u64
+        assert l1[0].contains("\"type\":\"screencast.pick\"")
+        assert l1[0].contains("\"selected\":1")
+
+        // Down arrow wraps 2 -> 0 at the end of the list.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        let .Some(pk_wrap) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk_wrap.selected == 0u32
+        let l_wrap = take_client_lines(mut state, client)
+        assert l_wrap.len() == 2u64
+        assert l_wrap[1].contains("\"selected\":0")
+
+        // Up arrow (evdev 103) wraps 0 -> 2 and vim k (evdev 37) moves 2 -> 1.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 103u32, true)
+        let .Some(pk_up) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk_up.selected == 2u32
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 37u32, true)
+        let .Some(pk_k) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk_k.selected == 1u32
+
+        // Vim j (evdev 36) advances 1 -> 2.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 36u32, true)
+        let .Some(pk_j) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk_j.selected == 2u32
+
+        // Key-release events are consumed without changing selection or broadcasting.
+        let _ = take_client_lines(mut state, client)
+        state.needs_render = false
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 103u32, false)
+        let .Some(pk_rel) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk_rel.selected == 2u32
+        assert !state.needs_render
+        assert take_client_lines(mut state, client).is_empty()
+
+        pick_destroy_runtime(move rt)
+    }
+}
+
+test "screencast pick key single-source navigation is a consumed no-op and escape cancels" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let rt = pick_new_runtime()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        rt.dbus_state.pending_pick = .Some(pick_pending(9u32, 0u32, 1u64))
+        state.needs_render = false
+
+        // Single source: both arrows are consumed but selection and UI do not change.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 103u32, true)
+        let .Some(pk_single) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk_single.selected == 0u32
+        assert !state.needs_render
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Escape (evdev 1) cancels the pick, notifies the shell, and requests a render.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 1u32, true)
+        assert rt.dbus_state.pending_pick is .None
+        assert state.needs_render
+        let l_esc = take_client_lines(mut state, client)
+        assert l_esc.len() == 1u64
+        assert l_esc[0] == "{\"type\":\"screencast.pick.done\",\"id\":9}"
+
+        // No pending pick or consent prompt means the key is not intercepted.
+        assert !artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 1u32, true)
+        assert !artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+
+        pick_destroy_runtime(move rt)
+    }
+}
+
+test "screencast pick key enter selects and clears both enter key variants" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let rt = pick_new_runtime()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        // Main Enter (evdev 28) accepts the selected source.
+        rt.dbus_state.pending_pick = .Some(pick_pending(11u32, 1u32, 2u64))
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 28u32, true)
+        assert rt.dbus_state.pending_pick is .None
+        assert state.needs_render
+        let l_enter = take_client_lines(mut state, client)
+        assert l_enter.len() == 1u64
+        assert l_enter[0] == "{\"type\":\"screencast.pick.done\",\"id\":11}"
+
+        // Keypad Enter (evdev 96) behaves identically even with an out-of-range selected index.
+        state.needs_render = false
+        rt.dbus_state.pending_pick = .Some(pick_pending(12u32, 99u32, 2u64))
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 96u32, true)
+        assert rt.dbus_state.pending_pick is .None
+        assert state.needs_render
+        let l_kp = take_client_lines(mut state, client)
+        assert l_kp.len() == 1u64
+        assert l_kp[0] == "{\"type\":\"screencast.pick.done\",\"id\":12}"
+
+        pick_destroy_runtime(move rt)
+    }
+}
+
+test "consent pick key navigation, release consumption, escape, and enter removal" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let rt = pick_new_runtime()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        rt.dbus_state.pending_consent_picks.push(pick_consent(21u32, .RemoteDesktop, 0u32, 3u64))
+        rt.dbus_state.pending_consent_picks.push(pick_consent(22u32, .GlobalShortcuts, 0u32, 1u64))
+
+        // Pending pick takes precedence over consent prompts when both exist.
+        rt.dbus_state.pending_pick = .Some(pick_pending(20u32, 0u32, 2u64))
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        assert rt.dbus_state.pending_consent_picks[0].selected == 0u32
+        let .Some(pk_top) = rt.dbus_state.pending_pick else { assert false; return }
+        assert pk_top.selected == 1u32
+        rt.dbus_state.pending_pick = .None
+        let _ = take_client_lines(mut state, client)
+
+        // Consent chooser wraps left/right across its own sources.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 103u32, true)
+        assert rt.dbus_state.pending_consent_picks[0].selected == 2u32
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        assert rt.dbus_state.pending_consent_picks[0].selected == 0u32
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 36u32, true)
+        assert rt.dbus_state.pending_consent_picks[0].selected == 1u32
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 37u32, true)
+        assert rt.dbus_state.pending_consent_picks[0].selected == 0u32
+        let l_nav = take_client_lines(mut state, client)
+        assert l_nav.len() == 4u64
+        assert l_nav[0].contains("\"type\":\"screencast.pick\"")
+        assert l_nav[0].contains("\"selected\":2")
+
+        // Release events are consumed without touching state.
+        state.needs_render = false
+        let _ = take_client_lines(mut state, client)
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, false)
+        assert rt.dbus_state.pending_consent_picks[0].selected == 0u32
+        assert !state.needs_render
+        assert take_client_lines(mut state, client).is_empty()
+
+        // Escape drops the head consent prompt and leaves the queued one intact.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 1u32, true)
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        assert rt.dbus_state.pending_consent_picks[0].id == 22u32
+
+        // Enter drops the remaining prompt as well.
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 28u32, true)
+        assert rt.dbus_state.pending_consent_picks.is_empty()
+
+        // Empty state: key is not intercepted.
+        assert !artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 28u32, true)
+
+        // Single-source consent prompt: arrows are consumed no-ops; keypad Enter clears it.
+        rt.dbus_state.pending_consent_picks.push(pick_consent(23u32, .InputCapture, 0u32, 1u64))
+        state.needs_render = false
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 103u32, true)
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        assert rt.dbus_state.pending_consent_picks[0].selected == 0u32
+        assert !state.needs_render
+        assert take_client_lines(mut state, client).is_empty()
+        assert artery.runtime_dbus.handle_screencast_pick_key(mut rt, mut state, 96u32, true)
+        assert rt.dbus_state.pending_consent_picks.is_empty()
+
+        pick_destroy_runtime(move rt)
+    }
+}

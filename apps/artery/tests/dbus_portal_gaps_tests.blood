@@ -1,0 +1,1021 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Edge-case coverage for D-Bus address/TLV decoding guards and the GlobalShortcuts,
+/// InputCapture, and Clipboard portal service state machines.
+namespace artery.tests
+
+priv fn gaps_tlv(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in bytes {
+        out.push(b)
+    }
+    out
+}
+
+priv fn gaps_read_path(mut d: artery_dbus.TlvDecoder) -> str {
+    try {
+        if d.read_u8()? != artery_dbus.TAG_PATH { "" } else { d.read_raw_str()? }
+    } catch {
+        _ => ""
+    }
+}
+
+priv fn gaps_skip_accepts(move data: Vec<u8>) -> bool {
+    let d = artery_dbus.TlvDecoder.new(move data)
+    try {
+        d.skip_one()?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn gaps_skip_fails(bytes: [u8]) -> bool {
+    let data = gaps_tlv(bytes)
+    !gaps_skip_accepts(move data)
+}
+
+priv fn gaps_dict_u32(mut d: artery_dbus.TlvDecoder) -> Option<(str, str, u32)> {
+    let parsed = try {
+        d.enter_dict()?
+        let k = d.read_str()?
+        let sig = d.enter_variant()?
+        let v = d.read_u32()?
+        (k, sig, v)
+    } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    Option.Some(parsed)
+}
+
+priv fn gaps_dict_bool(mut d: artery_dbus.TlvDecoder) -> Option<(str, str, bool)> {
+    let parsed = try {
+        d.enter_dict()?
+        let k = d.read_str()?
+        let sig = d.enter_variant()?
+        let v = d.read_bool()?
+        (k, sig, v)
+    } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    Option.Some(parsed)
+}
+
+priv fn gaps_dict_str_array(
+    mut d: artery_dbus.TlvDecoder,
+) -> Option<(str, str, str, u64, Vec<str>)> {
+    let parsed = try {
+        d.enter_dict()?
+        let k = d.read_str()?
+        let sig = d.enter_variant()?
+        let (elem_sig, count) = d.enter_array()?
+        let vals: Vec<str> = []
+        for _ in 0..count.to_u64() {
+            vals.push(d.read_str()?)
+        }
+        (k, sig, elem_sig, count.to_u64(), vals)
+    } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    Option.Some(parsed)
+}
+
+test "dbus session bus detects login bus across multi-address lists and rejects non-session paths" {
+    // Any `;` alternative or `,` field resolving to /run/user/<uid>/bus marks the list as a session
+    // bus so a private-bus alternative cannot bypass the non-session name-claim guard.
+    assert artery_dbus.is_session_bus("unix:path=/tmp/private;unix:path=/run/user/1000/bus")
+    assert artery_dbus.is_session_bus("unix:path=/run/user/1000/bus;unix:path=/tmp/private")
+    assert artery_dbus.is_session_bus("unix:path=/run/user/1000/bus;guid=abc")
+    assert artery_dbus.is_session_bus("unix:path=/tmp/private,path=/run/user/1000/bus")
+    assert artery_dbus.is_session_bus("unix:path=/run/user/1000/bus,guid=abc")
+    assert !artery_dbus.may_claim(false, "unix:path=/tmp/private;unix:path=/run/user/1000/bus")
+    assert !artery_dbus.is_session_bus("unix:abstract=/run/user/1000/bus")
+    assert !artery_dbus.is_session_bus("unix:path=")
+    assert !artery_dbus.is_session_bus("")
+    assert artery_dbus.is_session_bus("unix:path=/run/user/1000/bus/")
+    assert !artery_dbus.is_session_bus("unix:path=/run/user/1000/busx")
+    assert !artery_dbus.is_session_bus("unix:path=/tmp/private;unix:path=/tmp/other")
+}
+
+test "dbus tlv skip_one skips nested composites and rejects malformed or truncated input" {
+    let arr_inner = artery_dbus.TlvEncoder.new()
+    arr_inner.push_str("a")
+    arr_inner.push_str("b")
+    let arr = artery_dbus.TlvEncoder.new()
+    arr.push_array("s", arr_inner)
+    let ad = artery_dbus.TlvDecoder.new(arr.buf.view_of().to_vec())
+    let cap = try { ad.capture_one()? } catch { _ => gaps_tlv([]) }
+    assert cap.len() == arr.buf.len()
+    assert ad.remaining() == 0u64
+
+    let struct_inner = artery_dbus.TlvEncoder.new()
+    struct_inner.push_u32(7u32)
+    struct_inner.push_str("v")
+    let st = artery_dbus.TlvEncoder.new()
+    st.push_struct(struct_inner)
+    assert gaps_skip_accepts(st.buf.view_of().to_vec())
+
+    let dk = artery_dbus.TlvEncoder.new()
+    dk.push_str("key")
+    let dv = artery_dbus.TlvEncoder.new()
+    dv.push_u32(9u32)
+    let dict = artery_dbus.TlvEncoder.new()
+    dict.push_dict_entry(dk, dv)
+    assert gaps_skip_accepts(dict.buf.view_of().to_vec())
+
+    // Nested variants: 16 levels (the C shim ARTERY_DBUS_MAX_NEST boundary) must skip cleanly.
+    // FIXME: Blood's TlvDecoder.skip_one has no explicit recursion depth cap; only stack depth
+    // limits deep nesting, unlike pkg/artery_dbus/c/artery_dbus.c decode_iter_one (MAX_NEST=16).
+    let nested = artery_dbus.TlvEncoder.new()
+    nested.push_u32(0xdeadbeefu32)
+    let depth: u64 = 0
+    while depth < 16u64 {
+        let wrapper = artery_dbus.TlvEncoder.new()
+        wrapper.push_variant("v", nested)
+        nested = wrapper
+        depth += 1
+    }
+    assert gaps_skip_accepts(nested.buf.view_of().to_vec())
+    let nd = artery_dbus.TlvDecoder.new(nested.buf.view_of().to_vec())
+    let cap_nested = try { nd.capture_one()? } catch { _ => gaps_tlv([]) }
+    let ncap = cap_nested
+    assert ncap.len() == nested.buf.len()
+    assert nd.remaining() == 0u64
+    assert ncap[0] == artery_dbus.TAG_VARIANT
+
+    // TAG_INVALID is a zero-payload no-op; unknown tags and truncated payloads are rejected.
+    let inv = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_INVALID, artery_dbus.TAG_BYTE, 7u8]))
+    let inv_ok = try {
+        inv.skip_one()?
+        true
+    } catch {
+        _ => false
+    }
+    assert inv_ok
+    assert inv.remaining() == 2u64
+    assert inv.peek_tag() == artery_dbus.TAG_BYTE
+    assert gaps_skip_fails([artery_dbus.TAG_INVALID + 1u8])
+    assert gaps_skip_fails([255u8])
+    assert gaps_skip_fails([])
+    assert gaps_skip_fails([artery_dbus.TAG_BYTE])
+    assert gaps_skip_fails([artery_dbus.TAG_BOOL])
+    assert gaps_skip_fails([artery_dbus.TAG_U16, 1u8])
+    assert gaps_skip_fails([artery_dbus.TAG_U32, 0u8, 0u8])
+    assert gaps_skip_fails([artery_dbus.TAG_U64, 0u8, 0u8, 0u8])
+    assert gaps_skip_fails([artery_dbus.TAG_STR, 4u8, 0u8, 0u8, 0u8, 97u8])
+    assert gaps_skip_fails([
+        artery_dbus.TAG_VARIANT, 1u8, 0u8, 0u8, 0u8, 117u8, artery_dbus.TAG_U32,
+    ])
+    assert gaps_skip_fails([
+        artery_dbus.TAG_ARRAY, 1u8, 0u8, 0u8, 0u8, 115u8, 2u8, 0u8, 0u8, 0u8,
+        artery_dbus.TAG_BYTE, 1u8,
+    ])
+    assert gaps_skip_fails([
+        artery_dbus.TAG_STRUCT, 2u8, 0u8, 0u8, 0u8, artery_dbus.TAG_BYTE, 1u8,
+    ])
+    assert gaps_skip_fails([artery_dbus.TAG_DICT, artery_dbus.TAG_BYTE, 1u8])
+}
+
+test "dbus tlv decoder enforces strict tag and bool payload checks" {
+    let enc = artery_dbus.TlvEncoder.new()
+    enc.push_bool(true)
+    enc.push_bool(false)
+    enc.push_u32(42u32)
+    let d = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    let first = try { d.read_bool()? } catch { _ => false }
+    let v1 = first
+    assert v1
+    let second = try { d.read_bool()? } catch { _ => true }
+    let v2 = second
+    assert !v2
+    let third = try { d.read_u32()? } catch { _ => 0u32 }
+    let v3 = third
+    assert v3 == 42u32
+    assert d.remaining() == 0u64
+
+    // Tag mismatches are rejected rather than coerced.
+    let b1 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_BYTE, 1u8]))
+    let bad_bool = try {
+        let _ = b1.read_bool()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_bool
+    let b2 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_BOOL]))
+    let trunc_bool = try {
+        let _ = b2.read_bool()?
+        false
+    } catch {
+        _ => true
+    }
+    assert trunc_bool
+    let b3 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_BOOL, 2u8]))
+    let noncanonical_rejected = try {
+        let _ = b3.read_bool()?
+        false
+    } catch {
+        _ => true
+    }
+    assert noncanonical_rejected
+
+    let u1 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_STR, 0u8, 0u8, 0u8, 0u8]))
+    let bad_u32 = try {
+        let _ = u1.read_u32()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_u32
+    let u2 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_U32, 1u8, 0u8, 0u8, 0u8]))
+    let bad_str = try {
+        let _ = u2.read_str()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_str
+    let u3 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_BOOL, 1u8]))
+    let bad_byte = try {
+        let _ = u3.read_byte()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_byte
+    let u4 = artery_dbus.TlvDecoder.new(gaps_tlv([
+        artery_dbus.TAG_U64, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]))
+    let bad_f64 = try {
+        let _ = u4.read_f64()?
+        false
+    } catch {
+        _ => true
+    }
+    assert bad_f64
+    let u5 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_BOOL, 1u8]))
+    let direct_bool = try { u5.read_bool()? } catch { _ => false }
+    let dbv = direct_bool
+    assert dbv
+    let u6 = artery_dbus.TlvDecoder.new(gaps_tlv([artery_dbus.TAG_BOOL, 1u8]))
+    let captured = try { u6.capture_one()? } catch { _ => gaps_tlv([]) }
+    let cb = captured
+    assert cb.len() == 2u64
+    assert cb[0] == artery_dbus.TAG_BOOL && cb[1] == 1u8
+    assert u6.remaining() == 0u64
+}
+
+test "dbus unix fd encoder indices and 16-fd message cap" {
+    let enc = artery_dbus.TlvEncoder.new()
+    enc.push_unix_fd(10i32)
+    enc.push_unix_fd(11i32)
+    assert enc.arg_count == 2u32
+    assert enc.fds.len() == 2u64
+    assert enc.fds[0] == 10i32 && enc.fds[1] == 11i32
+    let d = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    let t0 = try { d.read_u8()? } catch { _ => 0u8 }
+    let i0 = try { d.read_u32_le()? } catch { _ => 999u32 }
+    let t1 = try { d.read_u8()? } catch { _ => 0u8 }
+    let i1 = try { d.read_u32_le()? } catch { _ => 999u32 }
+    assert t0 == artery_dbus.TAG_UNIX_FD && t1 == artery_dbus.TAG_UNIX_FD
+    assert i0 == 0u32 && i1 == 1u32
+    assert d.remaining() == 0u64
+    // Nested container builders rebase and merge inner.fds on the Blood side; the C decoder's
+    // nested fd merge into the 16-slot sidecar lives in artery_dbus.c.
+
+    let raw = artery_dbus.DbusEventRaw.empty()
+    assert raw.fd_count == 0u32
+    assert raw.fds[0] == -1i32 && raw.fds[15] == -1i32
+    raw.fd_count = 20u32
+    let fi: u64 = 0
+    while fi < 16u64 {
+        raw.fds[fi] = 100i32 + fi.to_i32()
+        fi += 1
+    }
+    raw.body_len = 10u32
+    let body = gaps_tlv([1u8, 2u8, 3u8, 4u8])
+    let msg = artery_dbus.DbusMessage.from_raw(raw, body.view_of())
+    assert msg.fds.len() == 16u64
+    assert msg.fds[0] == 100i32 && msg.fds[15] == 115i32
+    assert msg.body.len() == 4u64
+    assert msg.body[0] == 1u8 && msg.body[3] == 4u8
+
+    let raw2 = artery_dbus.DbusEventRaw.empty()
+    raw2.fd_count = 3u32
+    raw2.fds[0] = 7i32
+    raw2.fds[1] = 8i32
+    raw2.fds[2] = 9i32
+    raw2.body_len = 2u32
+    let msg2 = artery_dbus.DbusMessage.from_raw(raw2, body.view_of())
+    assert msg2.fds.len() == 3u64
+    assert msg2.fds[0] == 7i32 && msg2.fds[2] == 9i32
+    assert msg2.body.len() == 2u64
+}
+
+test "shortcut validation rejects unmodified printable keys and approves valid subsets" {
+    // Modifier-less printable single characters stay refused, including punctuation and Shift.
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k1", description: "lower", trigger: "z",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k2", description: "upper", trigger: "Z",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k3", description: "digit", trigger: "7",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k4", description: "punct", trigger: "?",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k5", description: "shift punct", trigger: "Shift+?",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k6", description: "mod only", trigger: "CTRL+",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k7", description: "shift only", trigger: "CTRL+Shift",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "k8", description: "blank", trigger: "   ",
+    }) is .None
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "", description: "no id", trigger: "F12",
+    }) is .None
+
+    // Any command modifier alone or in combination approves the shortcut.
+    let alt = artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "a1", description: "alt", trigger: "ALT+m",
+    })
+    let .Some(ga) = alt else {
+        assert false
+        return
+    }
+    assert ga.has_command_mod
+    let super = artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "a2", description: "super", trigger: "SUPER+m",
+    })
+    let .Some(gs) = super else {
+        assert false
+        return
+    }
+    assert gs.has_command_mod
+    let logo = artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "a3", description: "logo", trigger: "LOGO+m",
+    })
+    let .Some(gl) = logo else {
+        assert false
+        return
+    }
+    assert gl.has_command_mod
+    let spaced = artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "a4", description: "spaced", trigger: "  ctrl + shift + k  ",
+    })
+    let .Some(gsp) = spaced else {
+        assert false
+        return
+    }
+    assert gsp.has_command_mod
+    assert gsp.chord == "ctrl + shift + k"
+    // Shift-only Escape is a command-hijacking key and is refused without a command modifier.
+    assert artery.services.validate_shortcut_request(artery.services.RequestedShortcut {
+        id: "a5", description: "named", trigger: "Shift+Escape",
+    }) is .None
+
+    // A mixed request only prompts for the valid subset.
+    let gs_state = artery.services.GlobalShortcutsState.new(true)
+    assert gs_state.create_session("/sc/gaps", "org.example.gaps", ":1.7") is .Ok(())
+    let reqs: Vec<artery.services.RequestedShortcut> = [
+        artery.services.RequestedShortcut { id: "ok1", description: "ok", trigger: "ALT+m" },
+        artery.services.RequestedShortcut { id: "bad", description: "bad", trigger: "a" },
+        artery.services.RequestedShortcut { id: "ok2", description: "ok", trigger: "F12" },
+    ]
+    let bind = gs_state.bind_shortcuts("/req/gaps", "/sc/gaps", reqs.view_of())
+    assert bind is .Ok(.Some(_))
+    let .Ok(bind_opt) = bind else {
+        assert false
+        return
+    }
+    let .Some(consent) = bind_opt else {
+        assert false
+        return
+    }
+    assert consent.requested.len() == 2u64
+    assert consent.requested[0].id == "ok1" && consent.requested[0].has_command_mod
+    assert consent.requested[1].id == "ok2" && !consent.requested[1].has_command_mod
+}
+
+test "shortcut chord parser maps modifiers aliases and key tokens" {
+    assert artery.services.parse_shortcut_chord("CTRL+Shift+m") == .Some((
+        artery.services.SC_MOD_CTRL | artery.services.SC_MOD_SHIFT, 0x6du32,
+    ))
+    assert artery.services.parse_shortcut_chord("Control+Alt+M") == .Some((
+        artery.services.SC_MOD_CTRL | artery.services.SC_MOD_ALT, 0x6du32,
+    ))
+    assert artery.services.parse_shortcut_chord("ctrl+alt+super+F9") == .Some((
+        artery.services.SC_MOD_CTRL | artery.services.SC_MOD_ALT | artery.services.SC_MOD_SUPER,
+        0xffc6u32,
+    ))
+    assert artery.services.parse_shortcut_chord("LOGO+x") == .Some((
+        artery.services.SC_MOD_SUPER, 0x78u32,
+    ))
+    assert artery.services.parse_shortcut_chord("Mod4+;") == .Some((
+        artery.services.SC_MOD_SUPER, 0x3bu32,
+    ))
+    assert artery.services.parse_shortcut_chord("Shift+Space") == .Some((
+        artery.services.SC_MOD_SHIFT, 0x20u32,
+    ))
+    assert artery.services.parse_shortcut_chord("CTRL+CTRL+m") == .Some((
+        artery.services.SC_MOD_CTRL, 0x6du32,
+    ))
+    assert artery.services.parse_shortcut_chord(" CTRL + Shift + m ") == .Some((
+        artery.services.SC_MOD_CTRL | artery.services.SC_MOD_SHIFT, 0x6du32,
+    ))
+    assert artery.services.parse_shortcut_chord("Return") == .Some((0u32, 0xff0du32))
+    assert artery.services.parse_shortcut_chord("enter") == .Some((0u32, 0xff0du32))
+    assert artery.services.parse_shortcut_chord("Escape") == .Some((0u32, 0xff1bu32))
+    assert artery.services.parse_shortcut_chord("Esc") == .Some((0u32, 0xff1bu32))
+    assert artery.services.parse_shortcut_chord("Tab") == .Some((0u32, 0xff09u32))
+    assert artery.services.parse_shortcut_chord("BackSpace") == .Some((0u32, 0xff08u32))
+    assert artery.services.parse_shortcut_chord("Backspace") == .Some((0u32, 0xff08u32))
+    assert artery.services.parse_shortcut_chord("Delete") == .Some((0u32, 0xffffu32))
+    assert artery.services.parse_shortcut_chord("F1") == .Some((0u32, 0xffbeu32))
+    assert artery.services.parse_shortcut_chord("f12") == .Some((0u32, 0xffc9u32))
+    assert artery.services.parse_shortcut_chord("F") == .Some((0u32, 0x66u32))
+
+    // Rejections: empty, modifier-only, unknown key names, and out-of-range function keys.
+    assert artery.services.parse_shortcut_chord("") is .None
+    assert artery.services.parse_shortcut_chord("CTRL+Shift") is .None
+    assert artery.services.parse_shortcut_chord("CTRL+") is .None
+    assert artery.services.parse_shortcut_chord("CTRL+bogus") is .None
+    assert artery.services.parse_shortcut_chord("F0") is .None
+    assert artery.services.parse_shortcut_chord("F13") is .None
+    assert artery.services.parse_shortcut_chord("F-1") is .None
+    assert artery.services.parse_shortcut_chord("Fabc") is .None
+}
+
+test "input capture barrier validation covers edges, negative zones, and wrap boundary" {
+    let zones: Vec<artery.services.CaptureZone> = [
+        artery.services.CaptureZone { width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 },
+        artery.services.CaptureZone { width: 1280u32, height: 720u32, x: 1920i32, y: 0i32 },
+        artery.services.CaptureZone { width: 1280u32, height: 720u32, x: -1280i32, y: -720i32 },
+    ]
+    // Valid horizontal bottom edge, including reversed endpoint ordering.
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 1u32, x1: 0i32, y1: 1080i32, x2: 1920i32, y2: 1080i32,
+    }, zones.view_of())
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 2u32, x1: 1920i32, y1: 0i32, x2: 0i32, y2: 0i32,
+    }, zones.view_of())
+    // Valid vertical edges: left, shared seam, and negative-origin zone.
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 3u32, x1: 0i32, y1: 1080i32, x2: 0i32, y2: 0i32,
+    }, zones.view_of())
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 4u32, x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 720i32,
+    }, zones.view_of())
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 5u32, x1: 0i32, y1: 0i32, x2: 0i32, y2: -720i32,
+    }, zones.view_of())
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 6u32, x1: -1280i32, y1: -720i32, x2: 0i32, y2: -720i32,
+    }, zones.view_of())
+
+    // Rejections: degenerate, diagonal, interior, out-of-bounds, and cross-zone spans.
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 10u32, x1: 0i32, y1: 0i32, x2: 0i32, y2: 0i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 11u32, x1: 0i32, y1: 0i32, x2: 100i32, y2: 100i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 12u32, x1: 500i32, y1: 0i32, x2: 500i32, y2: 1080i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 13u32, x1: 0i32, y1: 540i32, x2: 1920i32, y2: 540i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 14u32, x1: -1i32, y1: 1080i32, x2: 1920i32, y2: 1080i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 15u32, x1: 0i32, y1: 1080i32, x2: 1921i32, y2: 1080i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 16u32, x1: 0i32, y1: 1080i32, x2: 0i32, y2: 1081i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 17u32, x1: 0i32, y1: 0i32, x2: 3200i32, y2: 0i32,
+    }, zones.view_of())
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 18u32, x1: 3201i32, y1: 0i32, x2: 3201i32, y2: 720i32,
+    }, zones.view_of())
+    let no_zones: Vec<artery.services.CaptureZone> = []
+    assert !artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 19u32, x1: 0i32, y1: 0i32, x2: 1920i32, y2: 0i32,
+    }, no_zones.view_of())
+
+    // i32::MAX width boundary: right = 0 + 2147483647 without overflow.
+    let max_zone: Vec<artery.services.CaptureZone> = [
+        artery.services.CaptureZone { width: 2147483647u32, height: 1u32, x: 0i32, y: 0i32 },
+    ]
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 20u32, x1: 2147483647i32, y1: 0i32, x2: 2147483647i32, y2: 1i32,
+    }, max_zone.view_of())
+    // FIXME: `z.x + z.width.to_i32()` (input_capture.blood:288-289) wraps widths above
+    // i32::MAX to negative rights and can trap on checked overflow for extreme x/width pairs.
+    let wrap_w = 2147483648u32
+    let wrapped_right = wrap_w.to_i32()
+    let wrap_zone: Vec<artery.services.CaptureZone> = [
+        artery.services.CaptureZone { width: wrap_w, height: 100u32, x: 0i32, y: 0i32 },
+    ]
+    assert artery.services.is_valid_barrier(artery.services.CaptureBarrier {
+        id: 21u32, x1: wrapped_right, y1: 0i32, x2: wrapped_right, y2: 100i32,
+    }, wrap_zone.view_of())
+}
+
+test "input capture set_barriers rejects unstarted or unknown sessions and caps at 64" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let zones: Vec<artery.services.CaptureZone> = [
+        artery.services.CaptureZone { width: 1920u32, height: 1080u32, x: 0i32, y: 0i32 },
+    ]
+    let _ = ic.update_zones(zones)
+    let zs = ic.zone_set
+    let cands: Vec<artery.services.CaptureBarrier> = []
+    let i: u64 = 0
+    while i < 65u64 {
+        cands.push(artery.services.CaptureBarrier {
+            id: (i + 1u64).to_u32(),
+            x1: 1920i32, y1: 0i32, x2: 1920i32, y2: 1080i32,
+        })
+        i += 1
+    }
+    assert ic.set_barriers("/cap/missing", zs, cands.view_of()) is .Err(_)
+    let _ = ic.create_session2("/cap/1", "org.example.cap", ":1.30")
+    assert ic.set_barriers("/cap/1", zs, cands.view_of()) is .Err(_)
+    assert ic.set_barriers("/cap/1", zs + 1u32, cands.view_of()) is .Err(_)
+    assert ic.start_session("/cap/1", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_SUPPORTED_CAPS)
+        == artery.services.PORTAL_RESPONSE_SUCCESS
+    let res = ic.set_barriers("/cap/1", zs, cands.view_of())
+    let .Ok(failed) = res else {
+        assert false
+        return
+    }
+    assert failed.len() == 1u64 && failed[0] == 65u32
+    let .Some(sv) = ic.sessions.get_view("/cap/1") else {
+        assert false
+        return
+    }
+    assert sv.barriers.len() == artery.services.MAX_BARRIERS_PER_REQUEST
+    assert sv.barriers[0].id == 1u32 && sv.barriers[63].id == 64u32
+}
+
+test "input capture authorize_eis narrows caps, fails closed when locked, and rejects duplicate connects" {
+    let ic = artery.services.InputCaptureState.new(true)
+    let _ = ic.create_session2("/ic/eis", "org.example.eis", ":1.40")
+    assert ic.authorize_eis("/ic/eis") == .None
+    assert ic.authorize_eis("/ic/missing") == .None
+    assert ic.start_session("/ic/eis", artery.services.IC_SUPPORTED_CAPS, artery.services.IC_CAP_POINTER)
+        == artery.services.PORTAL_RESPONSE_SUCCESS
+    assert ic.authorize_eis("/ic/eis") == .Some(artery.services.IC_CAP_POINTER)
+    // A second ConnectToEIS on an already-connected session is refused.
+    assert ic.authorize_eis("/ic/eis") == .None
+    assert ic.enable_session("/ic/eis") is .Ok(())
+
+    let _ = ic.set_locked(true)
+    assert ic.authorize_eis("/ic/eis") == .None
+    let _ = ic.set_locked(false)
+    let _ = ic.set_suspended(true)
+    assert ic.authorize_eis("/ic/eis") == .None
+    let _ = ic.set_suspended(false)
+    assert ic.authorize_eis("/ic/eis") == .None
+
+    let _ = ic.create_session2("/ic/zero", "org.example.zero", ":1.41")
+    assert ic.start_session("/ic/zero", artery.services.IC_SUPPORTED_CAPS, 0u32)
+        == artery.services.PORTAL_RESPONSE_CANCELLED
+    assert ic.authorize_eis("/ic/zero") == .None
+
+    let _ = ic.create_session2("/ic/late", "org.example.late", ":1.42")
+    assert ic.start_session("/ic/late", artery.services.IC_CAP_KEYBOARD, artery.services.IC_CAP_KEYBOARD)
+        == artery.services.PORTAL_RESPONSE_SUCCESS
+    assert ic.enable_session("/ic/late") is .Err(_)
+    assert ic.authorize_eis("/ic/late") == .Some(artery.services.IC_CAP_KEYBOARD)
+    assert ic.enable_session("/ic/late") is .Ok(())
+
+    let .Some(sv) = ic.sessions.get_view("/ic/eis") else {
+        assert false
+        return
+    }
+    assert sv.eis_connected
+}
+
+test "input capture tracks held keys and buttons deduped and inactive safely" {
+    let ic = artery.services.InputCaptureState.new(true)
+    // No active capture: key/button recording is a no-op and release fails closed.
+    ic.record_captured_key(30u32, true)
+    ic.record_captured_button(272u32, true)
+    assert ic.release_capture("/ic/held", 1u32) is .None
+
+    let zones: Vec<artery.services.CaptureZone> = [
+        artery.services.CaptureZone { width: 100u32, height: 100u32, x: 0i32, y: 0i32 },
+    ]
+    let _ = ic.update_zones(zones)
+    let _ = ic.create_session2("/ic/held", "org.example.held", ":1.60")
+    assert ic.start_session("/ic/held", artery.services.IC_CAP_KEYBOARD, artery.services.IC_CAP_KEYBOARD)
+        == artery.services.PORTAL_RESPONSE_SUCCESS
+    assert ic.authorize_eis("/ic/held") == .Some(artery.services.IC_CAP_KEYBOARD)
+    assert ic.enable_session("/ic/held") is .Ok(())
+    let barriers: Vec<artery.services.CaptureBarrier> = [
+        artery.services.CaptureBarrier { id: 5u32, x1: 100i32, y1: 0i32, x2: 100i32, y2: 100i32 },
+    ]
+    assert ic.set_barriers("/ic/held", ic.zone_set, barriers.view_of()) is .Ok(_)
+    let act = ic.check_pointer_crossing(90.0, 50.0, 110.0, 50.0)
+    let .Some(ev) = act else {
+        assert false
+        return
+    }
+    let aid = ev.activation_id
+    assert aid != 0u32
+
+    ic.record_captured_key(30u32, true)
+    ic.record_captured_key(30u32, true)
+    ic.record_captured_button(272u32, true)
+    ic.record_captured_button(272u32, true)
+    let counts = match ic.active {
+        .Some(a) => (a.held_keys.len(), a.held_buttons.len()),
+        .None => (99u64, 99u64),
+    }
+    assert counts.0 == 1u64 && counts.1 == 1u64
+
+    ic.record_captured_key(31u32, true)
+    ic.record_captured_key(30u32, false)
+    ic.record_captured_button(272u32, false)
+    let counts2 = match ic.active {
+        .Some(a) => (a.held_keys.len(), a.held_buttons.len()),
+        .None => (99u64, 99u64),
+    }
+    assert counts2.0 == 1u64 && counts2.1 == 0u64
+    ic.record_captured_key(30u32, true)
+    // Release of a non-held key is harmless; only held key 31 is removed next.
+    ic.record_captured_key(99u32, false)
+
+    assert ic.release_capture("/wrong", aid) is .None
+    assert ic.release_capture("/ic/held", aid + 1u32) is .None
+    let rel = ic.release_capture("/ic/held", aid)
+    let .Some(deact) = rel else {
+        assert false
+        return
+    }
+    assert deact.release_keys.len() == 2u64
+    assert deact.release_keys[0] == 31u32 && deact.release_keys[1] == 30u32
+    assert deact.release_buttons.is_empty()
+    // After deactivation, recording is again a no-op and release returns None.
+    ic.record_captured_key(40u32, true)
+    assert ic.release_capture("/ic/held", aid) is .None
+    // FIXME: held_keys/held_buttons have no explicit size cap in this revision; they are
+    // deduplicated by contains and drained on release/deactivation.
+}
+
+test "input capture signal encoders emit path and option dictionaries" {
+    let act = artery.services.encode_capture_activated(artery.services.CaptureActivatedEvent {
+        session_handle: "/ic/s1",
+        activation_id: 77u32,
+        barrier_id: 9u32,
+        cursor_x: 10.0,
+        cursor_y: 20.0,
+    })
+    assert act.arg_count == 2u32
+    let ad = artery_dbus.TlvDecoder.new(act.buf.view_of().to_vec())
+    let ap = gaps_read_path(mut ad)
+    assert ap == "/ic/s1"
+    let aarr = try { ad.enter_array()? } catch { _ => ("", 0u32) }
+    let (asig, acount) = aarr
+    assert asig == "{sv}" && acount == 2u32
+    let d1 = gaps_dict_u32(mut ad)
+    let .Some((k1, s1, v1)) = d1 else {
+        assert false
+        return
+    }
+    assert k1 == "activation_id" && s1 == "u" && v1 == 77u32
+    let d2 = gaps_dict_u32(mut ad)
+    let .Some((k2, s2, v2)) = d2 else {
+        assert false
+        return
+    }
+    assert k2 == "barrier_id" && s2 == "u" && v2 == 9u32
+    assert ad.remaining() == 0u64
+
+    let deact = artery.services.encode_capture_deactivated(artery.services.CaptureDeactivatedEvent {
+        session_handle: "/ic/s1",
+        activation_id: 88u32,
+        release_keys: [30u32],
+        release_buttons: [272u32],
+    })
+    assert deact.arg_count == 2u32
+    let dd = artery_dbus.TlvDecoder.new(deact.buf.view_of().to_vec())
+    let dp = gaps_read_path(mut dd)
+    assert dp == "/ic/s1"
+    let darr = try { dd.enter_array()? } catch { _ => ("", 0u32) }
+    let (dsig, dcount) = darr
+    assert dsig == "{sv}" && dcount == 1u32
+    let dd1 = gaps_dict_u32(mut dd)
+    let .Some((dk1, ds1, dv1)) = dd1 else {
+        assert false
+        return
+    }
+    assert dk1 == "activation_id" && ds1 == "u" && dv1 == 88u32
+    assert dd.remaining() == 0u64
+
+    let disabled = artery.services.encode_capture_disabled("/ic/s2")
+    assert disabled.arg_count == 2u32
+    let disd = artery_dbus.TlvDecoder.new(disabled.buf.view_of().to_vec())
+    let dsp = gaps_read_path(mut disd)
+    assert dsp == "/ic/s2"
+    let disarr = try { disd.enter_array()? } catch { _ => ("", 0u32) }
+    let (dissig, discount) = disarr
+    assert dissig == "{sv}" && discount == 0u32
+    assert disd.remaining() == 0u64
+
+    let zc = artery.services.encode_zones_changed("/ic/s3", 42u32)
+    assert zc.arg_count == 2u32
+    let zd = artery_dbus.TlvDecoder.new(zc.buf.view_of().to_vec())
+    let zp = gaps_read_path(mut zd)
+    assert zp == "/ic/s3"
+    let zarr = try { zd.enter_array()? } catch { _ => ("", 0u32) }
+    let (zsig, zcount) = zarr
+    assert zsig == "{sv}" && zcount == 1u32
+    let zd1 = gaps_dict_u32(mut zd)
+    let .Some((zk, zs, zv)) = zd1 else {
+        assert false
+        return
+    }
+    assert zk == "zone_set" && zs == "u" && zv == 42u32
+    assert zd.remaining() == 0u64
+
+    assert !artery.services.is_emergency_release(artery.services.IC_MOD_CTRL, artery.services.KEYSYM_ESCAPE)
+    assert !artery.services.is_emergency_release(artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE)
+    assert !artery.services.is_emergency_release(
+        artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, 0x1bu32,
+    )
+    assert artery.services.is_emergency_release(
+        artery.services.IC_MOD_CTRL | artery.services.IC_MOD_ALT, artery.services.KEYSYM_ESCAPE,
+    )
+}
+
+test "clipboard text mime picks highest-priority match and ignores case variants" {
+    let empty: Vec<str> = []
+    assert artery.services.clipboard_text_mime(empty.view_of()) is .None
+    let nontext: Vec<str> = ["image/png", "application/octet-stream", "text/html"]
+    assert artery.services.clipboard_text_mime(nontext.view_of()) is .None
+    let case_only: Vec<str> = ["text/plain;charset=UTF-8", "TEXT/PLAIN", "Text/Plain"]
+    assert artery.services.clipboard_text_mime(case_only.view_of()) is .None
+
+    let utf8_first: Vec<str> = ["text/plain", "text/plain;charset=utf-8"]
+    let m1 = artery.services.clipboard_text_mime(utf8_first.view_of())
+    let .Some(v1) = m1 else {
+        assert false
+        return
+    }
+    assert v1 == "text/plain;charset=utf-8"
+    let plain_first: Vec<str> = ["UTF8_STRING", "text/plain"]
+    let m2 = artery.services.clipboard_text_mime(plain_first.view_of())
+    let .Some(v2) = m2 else {
+        assert false
+        return
+    }
+    assert v2 == "text/plain"
+    let x11: Vec<str> = ["TEXT", "STRING", "UTF8_STRING"]
+    let m3 = artery.services.clipboard_text_mime(x11.view_of())
+    let .Some(v3) = m3 else {
+        assert false
+        return
+    }
+    assert v3 == "UTF8_STRING"
+    let mixed: Vec<str> = ["image/png", "STRING", "TEXT"]
+    let m4 = artery.services.clipboard_text_mime(mixed.view_of())
+    let .Some(v4) = m4 else {
+        assert false
+        return
+    }
+    assert v4 == "STRING"
+}
+
+test "clipboard set_selection_at clears owners, drops transfers, and bounds mimes" {
+  provide { artery.sys.ArterySys } {
+    let cb = artery.services.ClipboardPortalState.new()
+    // Unknown and ungranted sessions are rejected.
+    assert cb.set_selection_at("/cb/missing", [], 0u64) is .Err(_)
+    assert cb.request_clipboard("/cb/1")
+    assert cb.request_clipboard("/cb/2")
+    assert cb.set_selection_at("/cb/1", ["image/png"], 0u64) is .Err(_)
+    assert cb.grant_session("/cb/1", true)
+    assert cb.grant_session("/cb/2", true)
+    assert cb.request_clipboard("/cb/3")
+    assert cb.grant_session("/cb/3", true)
+    let empty: Vec<str> = []
+
+    // Non-text selection sets ownership without emitting a transfer signal.
+    let img: Vec<str> = ["image/png", "application/octet-stream"]
+    let r1 = cb.set_selection_at("/cb/1", img, 100u64)
+    let .Ok(sr1) = r1 else {
+        assert false
+        return
+    }
+    assert sr1.mimes.len() == 2u64
+    assert sr1.owner_signals.len() == 1u64
+    assert sr1.owner_signals[0].session_handle == "/cb/1"
+    assert sr1.owner_signals[0].session_is_owner
+    assert sr1.owner_signals[0].mime_types.len() == 2u64
+    assert sr1.transfer_signal is .None
+
+    // Clearing with an empty list revokes ownership and emits a false owner signal once.
+    let r2 = cb.set_selection_at("/cb/1", empty, 200u64)
+    let .Ok(sr2) = r2 else {
+        assert false
+        return
+    }
+    assert sr2.mimes.is_empty()
+    assert sr2.owner_signals.len() == 1u64
+    assert sr2.owner_signals[0].session_handle == "/cb/1"
+    assert !sr2.owner_signals[0].session_is_owner
+    assert sr2.owner_signals[0].mime_types.is_empty()
+    assert sr2.transfer_signal is .None
+    let r3 = cb.set_selection_at("/cb/1", empty, 300u64)
+    let .Ok(sr3) = r3 else {
+        assert false
+        return
+    }
+    assert sr3.owner_signals.is_empty()
+    assert sr3.mimes.is_empty()
+    assert sr3.transfer_signal is .None
+
+    // Text selection creates a transfer; switching to non-text supersedes and drops it.
+    let txt: Vec<str> = ["text/plain;charset=utf-8", "image/png"]
+    let r4 = cb.set_selection_at("/cb/2", txt, 400u64)
+    let .Ok(sr4) = r4 else {
+        assert false
+        return
+    }
+    let .Some(ts4) = sr4.transfer_signal else {
+        assert false
+        return
+    }
+    assert ts4.mime_type == "text/plain;charset=utf-8"
+    let old_serial = ts4.serial
+    assert cb.claim_selection_write("/cb/2", old_serial + 999u32, -1i32, -1i32, 410u64) == .Unknown
+    let img2: Vec<str> = ["image/png"]
+    let r5 = cb.set_selection_at("/cb/2", img2, 500u64)
+    let .Ok(sr5) = r5 else {
+        assert false
+        return
+    }
+    assert sr5.owner_signals.len() == 1u64 && sr5.owner_signals[0].session_is_owner
+    assert sr5.transfer_signal is .None
+    // Superseded serial was dropped from outstanding.
+    assert cb.claim_selection_write("/cb/2", old_serial, -1i32, -1i32, 510u64) == .Unknown
+    let r6 = cb.set_selection_at("/cb/2", empty, 600u64)
+    let .Ok(sr6) = r6 else {
+        assert false
+        return
+    }
+    assert sr6.owner_signals.len() == 1u64 && !sr6.owner_signals[0].session_is_owner
+    assert sr6.transfer_signal is .None
+
+    // bound_mimes drops empty/overlong entries and caps at MAX_CLIPBOARD_MIMES.
+    let many: Vec<str> = []
+    let long = "x".repeat(artery.services.MAX_CLIPBOARD_MIME_LEN + 1u64)
+    many.push(long)
+    many.push("")
+    let mi: u64 = 0
+    while mi < 40u64 {
+        many.push("text/plain")
+        mi += 1
+    }
+    assert many.len() == 42u64
+    let r7 = cb.set_selection_at("/cb/3", many, 700u64)
+    let .Ok(sr7) = r7 else {
+        assert false
+        return
+    }
+    assert sr7.mimes.len() == artery.services.MAX_CLIPBOARD_MIMES
+    assert sr7.mimes[0] == "text/plain"
+    assert sr7.owner_signals.len() == 1u64 && sr7.owner_signals[0].session_is_owner
+    assert sr7.transfer_signal is .Some(_)
+    // All-invalid mimes behave as a clear request (drops ownership/transfer).
+    let invalid: Vec<str> = ["", "x".repeat(artery.services.MAX_CLIPBOARD_MIME_LEN + 1u64)]
+    let r8 = cb.set_selection_at("/cb/3", invalid, 800u64)
+    let .Ok(sr8) = r8 else {
+        assert false
+        return
+    }
+    assert sr8.mimes.is_empty()
+    assert sr8.owner_signals.len() == 1u64 && !sr8.owner_signals[0].session_is_owner
+    assert sr8.transfer_signal is .None
+
+    // Reap-on-set_selection emits owner-lost signals for expired owners before the new owner.
+    let r9 = cb.set_selection_at("/cb/2", ["text/plain"], 1000u64)
+    let .Ok(sr9) = r9 else {
+        assert false
+        return
+    }
+    let .Some(ts9) = sr9.transfer_signal else {
+        assert false
+        return
+    }
+    assert ts9.serial != old_serial
+    let r10 = cb.set_selection_at(
+        "/cb/3",
+        ["text/plain"],
+        1000u64 + artery.services.CLIPBOARD_TRANSFER_TTL_MS + 1u64,
+    )
+    let .Ok(sr10) = r10 else {
+        assert false
+        return
+    }
+    assert sr10.owner_signals.len() == 2u64
+    assert sr10.owner_signals[0].session_handle == "/cb/2"
+    assert !sr10.owner_signals[0].session_is_owner
+    assert sr10.owner_signals[1].session_handle == "/cb/3"
+    assert sr10.owner_signals[1].session_is_owner
+    assert sr10.transfer_signal is .Some(_)
+  }
+}
+
+test "clipboard signal encoders emit owner and transfer payloads" {
+    let mimes: Vec<str> = ["text/plain", "image/png"]
+    let owner_enc = artery.services.encode_selection_owner_changed(
+        artery.services.ClipboardOwnerSignal {
+            session_handle: "/cb/o1",
+            mime_types: mimes,
+            session_is_owner: true,
+        },
+    )
+    assert owner_enc.arg_count == 2u32
+    let od = artery_dbus.TlvDecoder.new(owner_enc.buf.view_of().to_vec())
+    let op = gaps_read_path(mut od)
+    assert op == "/cb/o1"
+    let oarr = try { od.enter_array()? } catch { _ => ("", 0u32) }
+    let (osig, ocount) = oarr
+    assert osig == "{sv}" && ocount == 2u32
+    let md = gaps_dict_str_array(mut od)
+    let .Some((mk, msig, elem_sig, ecount, vals)) = md else {
+        assert false
+        return
+    }
+    assert mk == "mime_types" && msig == "as" && elem_sig == "s" && ecount == 2u64
+    assert vals.len() == 2u64
+    assert vals[0] == "text/plain" && vals[1] == "image/png"
+    let bd = gaps_dict_bool(mut od)
+    let .Some((bk, bsig, bval)) = bd else {
+        assert false
+        return
+    }
+    assert bk == "session_is_owner" && bsig == "b" && bval
+    assert od.remaining() == 0u64
+
+    // Owner-lost signal encodes an empty mime_types array and false flag.
+    let empty: Vec<str> = []
+    let lost_enc = artery.services.encode_selection_owner_changed(
+        artery.services.ClipboardOwnerSignal {
+            session_handle: "/cb/o2",
+            mime_types: empty,
+            session_is_owner: false,
+        },
+    )
+    let ld = artery_dbus.TlvDecoder.new(lost_enc.buf.view_of().to_vec())
+    let lp = gaps_read_path(mut ld)
+    assert lp == "/cb/o2"
+    let larr = try { ld.enter_array()? } catch { _ => ("", 0u32) }
+    let (lsig, lcount) = larr
+    assert lsig == "{sv}" && lcount == 2u32
+    let lmd = gaps_dict_str_array(mut ld)
+    let .Some((lmk, lmsig, lelem, lecount, lvals)) = lmd else {
+        assert false
+        return
+    }
+    assert lmk == "mime_types" && lmsig == "as" && lelem == "s" && lecount == 0u64
+    assert lvals.is_empty()
+    let lbd = gaps_dict_bool(mut ld)
+    let .Some((lbk, lbsig, lbval)) = lbd else {
+        assert false
+        return
+    }
+    assert lbk == "session_is_owner" && lbsig == "b" && !lbval
+    assert ld.remaining() == 0u64
+
+    let tr_enc = artery.services.encode_selection_transfer(
+        artery.services.ClipboardTransferSignal {
+            session_handle: "/cb/o1",
+            mime_type: "text/plain;charset=utf-8",
+            serial: 9u32,
+        },
+    )
+    assert tr_enc.arg_count == 3u32
+    let td = artery_dbus.TlvDecoder.new(tr_enc.buf.view_of().to_vec())
+    let tpath = gaps_read_path(mut td)
+    let tm = try { td.read_str()? } catch { _ => "" }
+    let tmime = tm
+    let ts = try { td.read_u32()? } catch { _ => 0u32 }
+    let tserial = ts
+    assert tpath == "/cb/o1"
+    assert tmime == "text/plain;charset=utf-8"
+    assert tserial == 9u32
+    assert td.remaining() == 0u64
+}

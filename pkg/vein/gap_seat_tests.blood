@@ -1,0 +1,274 @@
+namespace vein
+
+test "gap seat CursorState.new defaults and set_hidden visibility" {
+    let c = seat.CursorState.new()
+    assert c.status == seat.CursorImageStatus.Named { name: "default" }
+    assert c.visible
+    assert c.scale == 1i32
+
+    c.scale = 2i32
+    c.set_hidden()
+    assert !c.visible
+    assert c.status is .Hidden
+    assert c.scale == 2i32
+}
+
+test "gap seat CursorState set_named and set_surface manage visibility and hotspots" {
+    let c = seat.CursorState.new()
+    c.scale = 3i32
+
+    c.set_hidden()
+    assert !c.visible
+    assert c.status is .Hidden
+
+    // set_named restores visibility and stores the requested name.
+    c.set_named("text")
+    assert c.visible
+    assert c.status == seat.CursorImageStatus.Named { name: "text" }
+    assert c.scale == 3i32
+
+    c.set_named("pointer")
+    assert c.visible
+    assert c.status == seat.CursorImageStatus.Named { name: "pointer" }
+    assert c.scale == 3i32
+
+    // set_surface restores visibility and preserves signed hotspots.
+    c.set_hidden()
+    c.set_surface(9001u64, -12i32, 34i32)
+    assert c.visible
+    assert c.status == seat.CursorImageStatus.Surface {
+        surface_id: 9001u64,
+        hotspot_x: -12i32,
+        hotspot_y: 34i32,
+    }
+    assert c.scale == 3i32
+
+    // Zero surface id and zero hotspots are stored verbatim.
+    c.set_surface(0u64, 0i32, 0i32)
+    assert c.visible
+    assert c.status == seat.CursorImageStatus.Surface {
+        surface_id: 0u64,
+        hotspot_x: 0i32,
+        hotspot_y: 0i32,
+    }
+
+    // Surface -> hidden -> named transitions do not leak prior state.
+    c.set_hidden()
+    assert !c.visible
+    assert c.status is .Hidden
+    c.set_named("crosshair")
+    assert c.visible
+    assert c.status == seat.CursorImageStatus.Named { name: "crosshair" }
+    assert c.scale == 3i32
+}
+
+test "gap seat TouchHandle.down tracks slots and replaces duplicate slots" {
+    let t = seat.TouchHandle.new()
+    assert t.active_points.is_empty()
+    assert t.wl_touches.is_empty()
+    assert t.frame_count == 0u32
+
+    let tgt_wl = seat.FocusTarget.Wayland { surface_id: 10u64 }
+    let tgt_x11 = seat.FocusTarget.X11 { window_id: 5u32, surface_id: 11u64 }
+
+    t.down(0i32, tgt_wl, 10.5f64, 20.25f64)
+    assert t.active_points.len() == 1u64
+    assert t.active_points[0].slot == 0i32
+    assert t.active_points[0].target == tgt_wl
+    assert t.active_points[0].x_milli == 10500i32
+    assert t.active_points[0].y_milli == 20250i32
+
+    // Second slot is appended with its own target and milli-scale coordinates.
+    t.down(1i32, tgt_x11, -3.5f64, 0.0f64)
+    assert t.active_points.len() == 2u64
+    assert t.active_points[1].slot == 1i32
+    assert t.active_points[1].target == tgt_x11
+    assert t.active_points[1].x_milli == -3500i32
+    assert t.active_points[1].y_milli == 0i32
+
+    // Duplicate slot replaces the old point: the old entry is removed then re-appended.
+    t.down(0i32, tgt_x11, 100.0f64, 200.0f64)
+    assert t.active_points.len() == 2u64
+    assert t.active_points[0].slot == 1i32
+    assert t.active_points[0].x_milli == -3500i32
+    assert t.active_points[0].y_milli == 0i32
+    assert t.active_points[1].slot == 0i32
+    assert t.active_points[1].target == tgt_x11
+    assert t.active_points[1].x_milli == 100000i32
+    assert t.active_points[1].y_milli == 200000i32
+
+    // Replacing the remaining slot leaves exactly one active point.
+    t.down(1i32, tgt_wl, 0.25f64, 0.5f64)
+    assert t.active_points.len() == 2u64
+    assert t.active_points[0].slot == 0i32
+    assert t.active_points[0].x_milli == 100000i32
+    assert t.active_points[1].slot == 1i32
+    assert t.active_points[1].target == tgt_wl
+    assert t.active_points[1].x_milli == 250i32
+    assert t.active_points[1].y_milli == 500i32
+}
+
+test "gap seat TouchHandle.motion updates matching slot and ignores unknown slots" {
+    let t = seat.TouchHandle.new()
+    let tgt = seat.FocusTarget.Wayland { surface_id: 42u64 }
+
+    // Motion on an empty handle is a no-op.
+    t.motion(0i32, 5.0f64, 5.0f64)
+    assert t.active_points.is_empty()
+
+    t.down(2i32, tgt, 1.0f64, 2.0f64)
+    t.down(5i32, tgt, 3.0f64, 4.0f64)
+
+    t.motion(2i32, 12.5f64, 24.75f64)
+    assert t.active_points.len() == 2u64
+    assert t.active_points[0].slot == 2i32
+    assert t.active_points[0].target == tgt
+    assert t.active_points[0].x_milli == 12500i32
+    assert t.active_points[0].y_milli == 24750i32
+    // Slot 5 is untouched by slot 2 motion.
+    assert t.active_points[1].slot == 5i32
+    assert t.active_points[1].x_milli == 3000i32
+    assert t.active_points[1].y_milli == 4000i32
+
+    t.motion(5i32, -7.25f64, 8.5f64)
+    assert t.active_points[1].x_milli == -7250i32
+    assert t.active_points[1].y_milli == 8500i32
+    assert t.active_points[0].x_milli == 12500i32
+
+    // Unknown slot motion is a no-op: no entries added, moved, or removed.
+    t.motion(99i32, 500.0f64, 600.0f64)
+    assert t.active_points.len() == 2u64
+    assert t.active_points[0].slot == 2i32
+    assert t.active_points[0].x_milli == 12500i32
+    assert t.active_points[0].y_milli == 24750i32
+    assert t.active_points[1].slot == 5i32
+    assert t.active_points[1].x_milli == -7250i32
+    assert t.active_points[1].y_milli == 8500i32
+}
+
+test "gap seat TouchHandle.up removes only the matching slot" {
+    let t = seat.TouchHandle.new()
+    let tgt = seat.FocusTarget.Wayland { surface_id: 7u64 }
+    t.down(0i32, tgt, 10.0f64, 10.0f64)
+    t.down(1i32, tgt, 20.0f64, 20.0f64)
+    t.down(2i32, tgt, 30.0f64, 30.0f64)
+    assert t.active_points.len() == 3u64
+
+    t.up(1i32)
+    assert t.active_points.len() == 2u64
+    assert t.active_points[0].slot == 0i32
+    assert t.active_points[0].x_milli == 10000i32
+    assert t.active_points[1].slot == 2i32
+    assert t.active_points[1].x_milli == 30000i32
+
+    // Unknown slot up is a no-op.
+    t.up(77i32)
+    assert t.active_points.len() == 2u64
+
+    t.up(0i32)
+    assert t.active_points.len() == 1u64
+    assert t.active_points[0].slot == 2i32
+    t.up(2i32)
+    assert t.active_points.is_empty()
+
+    // Slot can be re-used after up.
+    t.down(1i32, tgt, 55.0f64, 66.0f64)
+    assert t.active_points.len() == 1u64
+    assert t.active_points[0].slot == 1i32
+    assert t.active_points[0].x_milli == 55000i32
+    assert t.active_points[0].y_milli == 66000i32
+}
+
+test "gap seat TouchHandle.frame counts and cancel clears all slots" {
+    let t = seat.TouchHandle.new()
+    let tgt = seat.FocusTarget.Wayland { surface_id: 3u64 }
+    t.down(0i32, tgt, 1.0f64, 1.0f64)
+    t.down(4i32, tgt, 2.0f64, 2.0f64)
+
+    t.frame()
+    assert t.frame_count == 1u32
+    t.frame()
+    t.frame()
+    assert t.frame_count == 3u32
+
+    t.cancel()
+    assert t.active_points.is_empty()
+
+    // Motion after cancel is a no-op and new downs are accepted cleanly.
+    t.motion(0i32, 7.0f64, 8.0f64)
+    assert t.active_points.is_empty()
+    t.down(0i32, tgt, 9.0f64, 8.0f64)
+    assert t.active_points.len() == 1u64
+    assert t.active_points[0].slot == 0i32
+    assert t.active_points[0].x_milli == 9000i32
+    assert t.active_points[0].y_milli == 8000i32
+    assert t.frame_count == 3u32
+    t.frame()
+    assert t.frame_count == 4u32
+}
+
+test "gap seat TouchHandle.cancel on empty handle and mixed targets is safe" {
+    let t = seat.TouchHandle.new()
+    t.cancel()
+    assert t.active_points.is_empty()
+
+    t.down(0i32, seat.FocusTarget.None, 1.0f64, 1.0f64)
+    t.down(1i32, seat.FocusTarget.Wayland { surface_id: 1u64 }, 2.0f64, 2.0f64)
+    t.down(2i32, seat.FocusTarget.X11 { window_id: 3u32, surface_id: 4u64 }, 3.0f64, 3.0f64)
+    assert t.active_points.len() == 3u64
+    assert t.active_points[0].target == seat.FocusTarget.None
+    assert t.active_points[1].target == seat.FocusTarget.Wayland { surface_id: 1u64 }
+    assert t.active_points[2].target == seat.FocusTarget.X11 { window_id: 3u32, surface_id: 4u64 }
+
+    t.cancel()
+    assert t.active_points.is_empty()
+    t.motion(0i32, 7.0f64, 8.0f64)
+    assert t.active_points.is_empty()
+    t.up(0i32)
+    assert t.active_points.is_empty()
+}
+
+test "gap seat Seat.new defaults and alloc_serial monotonicity" {
+    let s = seat.Seat.new("seat-test")
+    assert s.name == "seat-test"
+    assert s.next_serial == 1u32
+    assert s.capabilities == (seat.SEAT_CAP_POINTER | seat.SEAT_CAP_KEYBOARD | seat.SEAT_CAP_TOUCH)
+    assert s.capabilities == 7u32
+
+    let a = s.alloc_serial()
+    let b = s.alloc_serial()
+    let c = s.alloc_serial()
+    assert a == 1u32
+    assert b == 2u32
+    assert c == 3u32
+    assert b == a + 1u32
+    assert c == b + 1u32
+    assert s.next_serial == 4u32
+
+    // Seat.new initializes fresh cursor/touch helpers.
+    assert s.touch.active_points.is_empty()
+    assert s.touch.frame_count == 0u32
+    assert s.cursor.visible
+    assert s.cursor.scale == 1i32
+    assert s.cursor.status == seat.CursorImageStatus.Named { name: "default" }
+}
+
+test "gap seat Seat.alloc_serial wraps from u32 max to 1 and never zero" {
+    let s = seat.Seat.new("seat-wrap")
+    s.next_serial = 0xFFFFFFFEu32
+    assert s.alloc_serial() == 0xFFFFFFFEu32
+    assert s.next_serial == 0xFFFFFFFFu32
+    assert s.alloc_serial() == 0xFFFFFFFFu32
+    assert s.next_serial == 1u32
+    assert s.alloc_serial() == 1u32
+    assert s.next_serial == 2u32
+
+    // Directly at the wrap point: max is handed out, then the counter resets to 1.
+    s.next_serial = 0xFFFFFFFFu32
+    assert s.alloc_serial() == 0xFFFFFFFFu32
+    assert s.next_serial == 1u32
+    assert s.alloc_serial() == 1u32
+    assert s.next_serial == 2u32
+    assert s.alloc_serial() == 2u32
+    assert s.next_serial == 3u32
+}

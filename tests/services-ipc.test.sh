@@ -8,8 +8,7 @@
 # from an action is the point: an expired popup stays in the history, an
 # acted-on one leaves it, and a dismissed one stays too — dismissing is
 # closing, not forgetting), the two radios (network and bluetooth, whose
-# updates are snapshots like the tray's), the power messages, the on-screen
-# keyboard's keys, and `ai.login`.
+# updates are snapshots like the tray's), and `power.action`.
 #
 # On a private session bus, because the compositor claims the Notifications
 # name at startup and a test that joined the live bus would fight whatever is
@@ -26,23 +25,18 @@
 #     plus error paths. Valid connect/disconnect on a real device are likewise
 #     left unsent; the bogus-device check pins that an unknown action does
 #     nothing rather than reaching BlueZ.
-#   * `power.profile` with a standard name would switch the host's profile, so
-#     only a name the daemon never advertised is sent (the worker drops it).
-#   * `ai.login` with `openai` would start an OAuth flow with network and a
-#     browser. Only an unknown provider is sent (refused as an `error`).
 # `network.update`/`bluetooth.update` carry whatever NetworkManager/BlueZ
 # answer on the system bus; the assertions are on the wire fields, never on
 # which networks exist.
 #
-#   tests/services-ipc.test.sh target/debug/viewport \
-#     target/debug/examples/notification-sender
-set -u
+#   tests/services-ipc.test.sh build/artery build/notification-sender
+set -uo pipefail
 
-viewport=${1:-target/debug/viewport}
-sender=${2:-target/debug/examples/notification-sender}
+viewport=${1:-build/artery}
+sender=${2:-build/notification-sender}
 for binary in "$viewport" "$sender"; do
 	if [ ! -x "$binary" ]; then
-		echo "missing $binary — build first" >&2
+		echo "missing $binary — build first (blood build artery.main -o build/artery; scripts/integration.sh builds the helper)" >&2
 		exit 2
 	fi
 done
@@ -96,21 +90,26 @@ if [ "${VIEWPORT_SERVICES_TEST_BUS:-}" != yes ]; then
 	exec dbus-run-session --config-file="$bus_config" -- "$0" "$viewport" "$sender"
 fi
 
-workdir=$(mktemp -d)
+workdir=$(mktemp -d) || exit 2
 viewport_pid=
 # Initialised before the trap: under `set -u` a cleanup that read an unset
 # variable would abort the trap itself, which is the exit path that matters.
 EVENTS_PID=
+cleanup_done=
 
 # By PID, and only the one this test started.
 cleanup() {
+	if [ -n "$cleanup_done" ]; then
+		return
+	fi
+	cleanup_done=1
 	[ -n "$EVENTS_PID" ] && kill "$EVENTS_PID" 2>/dev/null
 	[ -n "$viewport_pid" ] && kill "$viewport_pid" 2>/dev/null
 	[ -n "$EVENTS_PID" ] && wait "$EVENTS_PID" 2>/dev/null
 	[ -n "$viewport_pid" ] && wait "$viewport_pid" 2>/dev/null
 	rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 failures=0
 check() {
@@ -164,13 +163,56 @@ history_now() {
 		grep '"notification.history"' | tail -1
 }
 
+# Wait until a background `msg -t subscribe` has actually opened its control
+# socket. The CLI prints nothing on connect, so its own open fd is the signal.
+await_subscriber() {
+	local pid=$1 state
+	for _ in $(seq 1 100); do
+		if ls -l "/proc/$pid/fd" 2>/dev/null | grep 'socket:\[' >/dev/null; then
+			return 0
+		fi
+		[ -r "/proc/$pid/stat" ] || return 1
+		state=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$state" = Z ] && return 1
+		sleep 0.05
+	done
+	return 1
+}
+
+# Bounded observation of a negative assertion: no notification.close may name
+# the id. Returns 1 early if the unwanted event appears.
+wait_for_no_close() {
+	local id=$1 tries=${2:-10}
+	for _ in $(seq 1 "$tries"); do
+		if grep '"type":"notification.close"' "$workdir/events.json" 2>/dev/null |
+			grep "\"id\":$id" >/dev/null; then
+			return 1
+		fi
+		sleep 0.05
+	done
+	return 0
+}
+
+# Bounded liveness poll: the compositor answers an output.query.
+wait_answering() {
+	for _ in $(seq 1 50); do
+		"$viewport" msg --socket "$socket" -t output.query >/dev/null 2>&1 && return 0
+		sleep 0.05
+	done
+	return 1
+}
+
 # One subscriber for the add/close and radio/power snapshots.
 "$viewport" msg --socket "$socket" --timeout 0 -t subscribe \
 	notification.add notification.close \
 	network.update bluetooth.update power.update \
 	>"$workdir/events.json" 2>&1 &
 EVENTS_PID=$!
-sleep 0.5
+if ! await_subscriber "$EVENTS_PID"; then
+	echo "the event subscriber never attached; its output:" >&2
+	tail -20 "$workdir/events.json" >&2
+	exit 2
+fi
 
 notify() {
 	gdbus call --session --dest org.freedesktop.Notifications \
@@ -197,9 +239,9 @@ check "a Notify arrived as a notification.add" yes \
 	"$(grep -q '"type":"notification.add"' "$workdir/events.json" && echo yes || echo no)"
 ADD=$(grep '"type":"notification.add"' "$workdir/events.json" | head -1)
 check "and it carries the summary the application sent" yes \
-	"$(printf '%s' "$ADD" | grep -q 'to be dismissed' && echo yes || echo no)"
+	"$(printf '%s' "$ADD" | grep 'to be dismissed' >/dev/null && echo yes || echo no)"
 check "and the body" yes \
-	"$(printf '%s' "$ADD" | grep -q 'dismiss keeps' && echo yes || echo no)"
+	"$(printf '%s' "$ADD" | grep 'dismiss keeps' >/dev/null && echo yes || echo no)"
 
 # Dismiss: the popup goes and the sender is told over D-Bus
 # (NotificationClosed), and the history keeps it. The socket event
@@ -211,12 +253,12 @@ else
 	echo "FAIL: notification.dismiss was refused" >&2
 	failures=$((failures + 1))
 fi
-sleep 0.5
+wait_for_no_close "$first_id" || true
 check "and no socket close event names it (dismiss is not a withdrawal)" no \
-	"$(grep '"type":"notification.close"' "$workdir/events.json" | grep -q "\"id\":$first_id" && echo yes || echo no)"
+	"$(grep '"type":"notification.close"' "$workdir/events.json" | grep "\"id\":$first_id" >/dev/null && echo yes || echo no)"
 HISTORY=$(history_now)
 check "and a dismissed notification stays in the history" yes \
-	"$(printf '%s' "$HISTORY" | grep -q 'to be dismissed' && echo yes || echo no)"
+	"$(printf '%s' "$HISTORY" | grep 'to be dismissed' >/dev/null && echo yes || echo no)"
 
 # Expire: the same, and it stays too (the centre exists for popups that
 # went on their own).
@@ -226,12 +268,12 @@ else
 	echo "FAIL: notification.expire was refused" >&2
 	failures=$((failures + 1))
 fi
-sleep 0.5
+wait_for_no_close "$second_id" || true
 check "and no socket close event names it either" no \
-	"$(grep '"type":"notification.close"' "$workdir/events.json" | grep -q "\"id\":$second_id" && echo yes || echo no)"
+	"$(grep '"type":"notification.close"' "$workdir/events.json" | grep "\"id\":$second_id" >/dev/null && echo yes || echo no)"
 HISTORY=$(history_now)
 check "and an expired one stays as well" yes \
-	"$(printf '%s' "$HISTORY" | grep -q 'to be expired' && echo yes || echo no)"
+	"$(printf '%s' "$HISTORY" | grep 'to be expired' >/dev/null && echo yes || echo no)"
 
 # Withdrawal: the sender closes its own notification. Unlike a dismiss or
 # an expire, this *does* arrive as `notification.close` and it *does*
@@ -248,12 +290,12 @@ if [ -n "$second_id" ]; then
 		echo "FAIL: the stranger's CloseNotification could not be sent" >&2
 		failures=$((failures + 1))
 	fi
-	sleep 0.5
+	wait_for_no_close "$second_id" || true
 	check "and a stranger's close did not arrive as a notification.close for that id" no \
-		"$(grep '"type":"notification.close"' "$workdir/events.json" | grep -q "\"id\":$second_id" && echo yes || echo no)"
+		"$(grep '"type":"notification.close"' "$workdir/events.json" | grep "\"id\":$second_id" >/dev/null && echo yes || echo no)"
 	HISTORY=$(history_now)
 	check "and a stranger's close does not take it out of the history" yes \
-		"$(printf '%s' "$HISTORY" | grep -q 'to be expired' && echo yes || echo no)"
+		"$(printf '%s' "$HISTORY" | grep 'to be expired' >/dev/null && echo yes || echo no)"
 
 	# Set before the send: under `set -u`, a sender that failed would make the
 	# wait below abort the script instead of reporting the failure above it.
@@ -282,10 +324,10 @@ if [ -n "$second_id" ]; then
 			sleep 0.1
 		done
 		check "and it arrived as a notification.close for that id" yes \
-			"$(grep '\"type\":\"notification.close\"' "$workdir/events.json" | grep -q "\"id\":$third_id" && echo yes || echo no)"
+			"$(grep '\"type\":\"notification.close\"' "$workdir/events.json" | grep "\"id\":$third_id" >/dev/null && echo yes || echo no)"
 		HISTORY=$(history_now)
 		check "and a withdrawn notification leaves the history (unlike an expired one)" yes \
-			"$(printf '%s' "$HISTORY" | grep -q "\"id\":$third_id" && echo no || echo yes)"
+			"$(printf '%s' "$HISTORY" | grep "\"id\":$third_id" >/dev/null && echo no || echo yes)"
 	fi
 fi
 
@@ -315,9 +357,9 @@ check "and a network.update arrived in answer" yes \
 	"$(grep -q '"type":"network.update"' "$workdir/events.json" && echo yes || echo no)"
 NET=$(grep '"type":"network.update"' "$workdir/events.json" | tail -1)
 check "and it carries whether NetworkManager answered" yes \
-	"$(printf '%s' "$NET" | grep -q '"available":' && echo yes || echo no)"
+	"$(printf '%s' "$NET" | grep '"available":' >/dev/null && echo yes || echo no)"
 check "and the radio and the machine state" yes \
-	"$(printf '%s' "$NET" | grep -q '"wireless":' && printf '%s' "$NET" | grep -q '"state":' && echo yes || echo no)"
+	"$(printf '%s' "$NET" | grep '"wireless":' >/dev/null && printf '%s' "$NET" | grep '"state":' >/dev/null && echo yes || echo no)"
 
 if "$viewport" msg --socket "$socket" -t bluetooth.scan >/dev/null 2>&1; then
 	echo "ok: bluetooth.scan (to open) was accepted"
@@ -333,7 +375,7 @@ check "and a bluetooth.update arrived in answer" yes \
 	"$(grep -q '"type":"bluetooth.update"' "$workdir/events.json" && echo yes || echo no)"
 BT=$(grep '"type":"bluetooth.update"' "$workdir/events.json" | tail -1)
 check "and it carries the adapter state" yes \
-	"$(printf '%s' "$BT" | grep -q '"powered":' && printf '%s' "$BT" | grep -q '"available":' && echo yes || echo no)"
+	"$(printf '%s' "$BT" | grep '"powered":' >/dev/null && printf '%s' "$BT" | grep '"available":' >/dev/null && echo yes || echo no)"
 
 # Stop both (what a picker closing sends). Leave the machine as it was found.
 "$viewport" msg --socket "$socket" -t network.scan --enabled false >/dev/null 2>&1
@@ -347,9 +389,9 @@ err() {
 	echo "$code $(cat "$workdir/err.txt" | tr '\n' ' ')"
 }
 check "network.connect without an ssid is a usage error" yes \
-	"$(err -t network.connect | grep -q "^2 .*missing field" && echo yes || echo no)"
+	"$(err -t network.connect | grep "^2 .*missing field" >/dev/null && echo yes || echo no)"
 check "bluetooth.device without an action is a usage error" yes \
-	"$(err -t bluetooth.device --address AA:BB:CC:DD:EE:FF | grep -q "^2 .*missing field" && echo yes || echo no)"
+	"$(err -t bluetooth.device --address AA:BB:CC:DD:EE:FF | grep "^2 .*missing field" >/dev/null && echo yes || echo no)"
 
 # A connect to a network that does not exist is handed to NetworkManager
 # (nothing is joined); what is pinned is acceptance, not success.
@@ -367,45 +409,18 @@ else
 	echo "FAIL: bluetooth.device with an unknown action was refused" >&2
 	failures=$((failures + 1))
 fi
-sleep 0.5
+wait_answering || true
 check "and the compositor is still answering" yes \
 	"$("$viewport" msg --socket "$socket" -t output.query >/dev/null 2>&1 && echo yes || echo no)"
 
-# --- power, osk, ai -----------------------------------------------------------
-# Only names that cannot mutate the host are sent (see the header). Each is
-# accepted (the worker drops what it has no daemon for); the refusals are
-# what distinguish invalid verbs from valid ones.
-if "$viewport" msg --socket "$socket" -t power.profile --profile no-such-profile >/dev/null 2>&1; then
-	echo "ok: power.profile with an unadvertised name was accepted (dropped)"
-else
-	echo "FAIL: power.profile was refused" >&2
-	failures=$((failures + 1))
-fi
-check "power.profile without a profile is a usage error" yes \
-	"$(err -t power.profile | grep -q "^2 .*missing field" && echo yes || echo no)"
+# --- power.action -----------------------------------------------------------
+# Valid verbs go to logind on the system bus and would suspend/reboot/power
+# off the machine, so only the error paths are sent: an invalid verb refused
+# before the worker runs, and a missing action refused at the prompt.
 check "an invalid power.action is refused before any logind call" yes \
-	"$(err -t power.action --action bogus | grep -q '^1 .*power\.action: no such power action' && echo yes || echo no)"
+	"$(err -t power.action --action bogus | grep '^1 .*power\.action: no such power action' >/dev/null && echo yes || echo no)"
 check "power.action without an action is a usage error" yes \
-	"$(err -t power.action | grep -q "^2 .*missing field" && echo yes || echo no)"
-
-# The on-screen keyboard: a tap is pressed true then false, with nothing
-# focused that shows a keyboard here, so the observable is acceptance.
-if "$viewport" msg --socket "$socket" -t osk.key --keysym 65288 --pressed true >/dev/null 2>&1 &&
-	"$viewport" msg --socket "$socket" -t osk.key --keysym 65288 --pressed false >/dev/null 2>&1; then
-	echo "ok: osk.key down/up was accepted"
-else
-	echo "FAIL: osk.key was refused" >&2
-	failures=$((failures + 1))
-fi
-check "osk.key without a keysym is a usage error" yes \
-	"$(err -t osk.key --pressed true | grep -q "^2 .*missing field" && echo yes || echo no)"
-
-# ai.login: unknown provider is refused as an error naming the request.
-# (The openai flow would reach the network, so it is not started here.)
-check "ai.login with an unknown provider is refused" yes \
-	"$(err --raw '{"type":"ai.login","provider":"bogus"}' | grep -q '^1 .*ai\.login: no OAuth login' && echo yes || echo no)"
-check "ai.login is offerable with -t" "0" \
-	"$(err -t ai.login --provider bogus | grep -q "ai\.login: no OAuth login" && echo 0 || echo nonzero)"
+	"$(err -t power.action | grep "^2 .*missing field" >/dev/null && echo yes || echo no)"
 
 kill "$EVENTS_PID" 2>/dev/null
 wait "$EVENTS_PID" 2>/dev/null

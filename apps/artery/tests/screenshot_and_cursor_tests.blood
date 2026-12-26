@@ -1,0 +1,291 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Screenshot directory/reap filename filtering, portal cursor sync dedup/clamp,
+/// and ScreenCast cursor metadata position/visibility/mode gating.
+namespace artery.tests
+
+priv fn shot_set_env(key: str, value: str) needs { artery.sys.ArterySys } {
+    let _ = provide { std.mem.Arena } {
+        let ck = try { std.ffi.CStr.from_str(key)? } catch { std.Malformed { .. } => return }
+        let cv = try { std.ffi.CStr.from_str(value)? } catch { std.Malformed { .. } => return }
+        let _ = artery.sys.ArterySys.setenv(ck, cv)
+    }
+}
+
+priv fn shot_restore_env(old: Option<str>) needs { artery.sys.ArterySys } {
+    match old {
+        .Some(v) => shot_set_env("XDG_RUNTIME_DIR", v)
+        .None => shot_set_env("XDG_RUNTIME_DIR", "")
+    }
+}
+
+priv fn shot_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn shot_remove_tree(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn shot_write(path: str, content: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(content))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn shot_set_old_mtime(path: str, old_time: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: old_time })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "screenshot dir derives from XDG_RUNTIME_DIR, strips trailing slash, and fails closed without fallback" {
+    provide { artery.sys.ArterySys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let old_env = std.sys.Env.var("XDG_RUNTIME_DIR")
+        defer shot_restore_env(old_env)
+
+        let base = "/tmp/artery-test-shotdir-${artery.sys.ArterySys.getpid()}-${artery.sys.ArterySys.monotonic_ns()}"
+        defer shot_remove_tree(base)
+
+        shot_set_env("XDG_RUNTIME_DIR", base)
+        assert artery.runtime_dbus.screenshot_dir() == .Some("$base/artery-screenshots")
+
+        shot_set_env("XDG_RUNTIME_DIR", "$base/")
+        assert artery.runtime_dbus.screenshot_dir() == .Some("$base/artery-screenshots")
+
+        shot_set_env("XDG_RUNTIME_DIR", "")
+        assert artery.runtime_dbus.screenshot_dir() is .None
+
+        shot_set_env("XDG_RUNTIME_DIR", "relative-runtime")
+        assert artery.runtime_dbus.screenshot_dir() is .None
+    }
+}
+
+test "reap old screenshots filters by portal filename pattern and age" {
+    provide { artery.sys.ArterySys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let old_env = std.sys.Env.var("XDG_RUNTIME_DIR")
+        defer shot_restore_env(old_env)
+
+        let base = "/tmp/artery-test-shotreap-${artery.sys.ArterySys.getpid()}-${artery.sys.ArterySys.monotonic_ns()}"
+        defer shot_remove_tree(base)
+
+        shot_set_env("XDG_RUNTIME_DIR", base)
+        let dir = artery.runtime_dbus.screenshot_dir() ?? ""
+        assert !dir.is_empty()
+        // Missing directory is a safe no-op.
+        artery.runtime_dbus.reap_old_screenshots()
+        assert !shot_exists(dir)
+
+        let _ = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+
+        let old_time = std.time.parse_rfc3339("2000-01-01T00:00:00Z")?
+        let epoch_time = std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+
+        // Matching pattern + old mtime -> removed.
+        let old_shot = "$dir/artery-portal-shot-1000.png"
+        assert shot_write(old_shot, "old")
+        assert shot_set_old_mtime(old_shot, old_time)
+
+        // Matching pattern + fresh mtime -> preserved.
+        let fresh_shot = "$dir/artery-portal-shot-2000.png"
+        assert shot_write(fresh_shot, "fresh")
+
+        // Matching pattern + epoch mtime (mtime <= 0 guard) -> preserved.
+        let epoch_shot = "$dir/artery-portal-shot-1970.png"
+        assert shot_write(epoch_shot, "epoch")
+        assert shot_set_old_mtime(epoch_shot, epoch_time)
+
+        // Wrong names/extensions, all old -> preserved by filename filter.
+        let other_png = "$dir/screenshot-old.png"
+        assert shot_write(other_png, "other")
+        assert shot_set_old_mtime(other_png, old_time)
+
+        let wrong_ext = "$dir/artery-portal-shot-3000.jpg"
+        assert shot_write(wrong_ext, "jpg")
+        assert shot_set_old_mtime(wrong_ext, old_time)
+
+        let wrong_prefix = "$dir/shot-4000.png"
+        assert shot_write(wrong_prefix, "prefix")
+        assert shot_set_old_mtime(wrong_prefix, old_time)
+
+        artery.runtime_dbus.reap_old_screenshots()
+
+        assert !shot_exists(old_shot)
+        assert shot_exists(fresh_shot)
+        assert shot_exists(epoch_shot)
+        assert shot_exists(other_png)
+        assert shot_exists(wrong_ext)
+        assert shot_exists(wrong_prefix)
+    }
+}
+
+test "portal cursor sync dedups identical requests and clamps size bounds" {
+    // Size 0 clamps to 1; theme and size changes each queue one SettingChanged.
+    let d0 = artery.runtime_dbus.DbusRuntimeState.new()
+    assert !d0.portal_cursor_synced
+    assert d0.portal_cursor_theme == "default"
+    assert d0.portal_cursor_size == 24i32
+    artery.runtime_dbus.sync_portal_cursor(mut d0, "Bibata", 0u32)
+    assert d0.portal_cursor_synced
+    assert d0.portal_cursor_theme == "Bibata"
+    assert d0.portal_cursor_size == 1i32
+    assert d0.pending_setting_signals.len() == 2u64
+    assert d0.pending_setting_signals[0].0 == artery.services.NS_GNOME
+    assert d0.pending_setting_signals[0].1 == "cursor-theme"
+    assert d0.pending_setting_signals[0].2 == artery.services.SettingValue.Str("Bibata")
+    assert d0.pending_setting_signals[1].0 == artery.services.NS_GNOME
+    assert d0.pending_setting_signals[1].1 == "cursor-size"
+    assert d0.pending_setting_signals[1].2 == artery.services.SettingValue.I32(1)
+
+    // Repeating identical values is a no-op (no duplicate signals).
+    artery.runtime_dbus.sync_portal_cursor(mut d0, "Bibata", 1u32)
+    assert d0.pending_setting_signals.len() == 2u64
+    assert d0.portal_cursor_size == 1i32
+
+    // Size > 512 clamps to 512; unchanged theme queues only the size signal.
+    let d1 = artery.runtime_dbus.DbusRuntimeState.new()
+    artery.runtime_dbus.sync_portal_cursor(mut d1, "default", 600u32)
+    assert d1.portal_cursor_theme == "default"
+    assert d1.portal_cursor_size == 512i32
+    assert d1.pending_setting_signals.len() == 1u64
+    assert d1.pending_setting_signals[0].1 == "cursor-size"
+    assert d1.pending_setting_signals[0].2 == artery.services.SettingValue.I32(512)
+
+    // Exact upper bound 512 is preserved and dedups afterwards.
+    artery.runtime_dbus.sync_portal_cursor(mut d1, "default", 512u32)
+    assert d1.pending_setting_signals.len() == 1u64
+    assert d1.portal_cursor_size == 512i32
+
+    // Theme-only change queues one theme signal.
+    artery.runtime_dbus.sync_portal_cursor(mut d1, "Adwaita", 512u32)
+    assert d1.portal_cursor_theme == "Adwaita"
+    assert d1.pending_setting_signals.len() == 2u64
+    assert d1.pending_setting_signals[1].1 == "cursor-theme"
+    assert d1.pending_setting_signals[1].2 == artery.services.SettingValue.Str("Adwaita")
+}
+
+test "stream cursor mode filtering only pushes metadata mode" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    assert !artery.runtime_dbus.stream_cursor_wants_metadata(d, 7u32)
+    d.stream_cursor_modes.insert(7u32, artery.services.CURSOR_MODE_EMBEDDED)
+    assert !artery.runtime_dbus.stream_cursor_wants_metadata(d, 7u32)
+    d.stream_cursor_modes.insert(7u32, artery.services.CURSOR_MODE_HIDDEN)
+    assert !artery.runtime_dbus.stream_cursor_wants_metadata(d, 7u32)
+    d.stream_cursor_modes.insert(8u32, artery.services.CURSOR_MODE_METADATA)
+    assert artery.runtime_dbus.stream_cursor_wants_metadata(d, 8u32)
+    d.stream_cursor_modes.insert(7u32, artery.services.CURSOR_MODE_METADATA)
+    assert artery.runtime_dbus.stream_cursor_wants_metadata(d, 7u32)
+    d.stream_cursor_modes.insert(7u32, artery.services.CURSOR_MODE_EMBEDDED)
+    assert !artery.runtime_dbus.stream_cursor_wants_metadata(d, 7u32)
+    assert artery.runtime_dbus.stream_cursor_wants_metadata(d, 8u32)
+}
+
+test "stream cursor position clamps visibility for negative, out-of-bounds, and locked states" {
+    let state = new_test_state()
+    state.input.move_pointer(150.0, 80.0, 0)
+
+    // Inside stream bounds.
+    let (cx, cy, vis) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 100i32)
+    assert cx == 50i32
+    assert cy == 30i32
+    assert vis == 1i32
+
+    // Negative stream-relative coordinates are hidden.
+    let (cx_neg, _, vis_negx) = artery.runtime_dbus.stream_cursor_position(state, 200i32, 50i32, 100i32, 100i32)
+    assert cx_neg == -50i32
+    assert vis_negx == 0i32
+    let (_, cy_neg, vis_negy) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 100i32, 100i32, 100i32)
+    assert cy_neg == -20i32
+    assert vis_negy == 0i32
+
+    // Exact right/bottom edges are out of bounds; one pixel inside is visible.
+    let (cx_edge, _, vis_edge_x) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 50i32, 100i32)
+    assert cx_edge == 50i32
+    assert vis_edge_x == 0i32
+    let (_, _, vis_in_x) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 51i32, 100i32)
+    assert vis_in_x == 1i32
+    let (_, cy_edge, vis_edge_y) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 30i32)
+    assert cy_edge == 30i32
+    assert vis_edge_y == 0i32
+    let (_, _, vis_in_y) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 31i32)
+    assert vis_in_y == 1i32
+
+    // Zero/negative dimensions hide the cursor.
+    let (_, _, vis_zero_w) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 0i32, 100i32)
+    assert vis_zero_w == 0i32
+    let (_, _, vis_zero_h) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 0i32)
+    assert vis_zero_h == 0i32
+    let (_, _, vis_neg_w) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, -10i32, 100i32)
+    assert vis_neg_w == 0i32
+
+    // Built-in lock hides the cursor; unlocking restores visibility.
+    state.lock_power.locked = true
+    let (_, _, vis_locked) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 100i32)
+    assert vis_locked == 0i32
+    state.lock_power.locked = false
+    let (_, _, vis_unlocked) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 100i32)
+    assert vis_unlocked == 1i32
+
+    // ext_session_lock_v1 surface takeover sets the shared lock bit and hides the cursor.
+    artery.handlers.on_session_lock_surface_created(mut state, 555u64)
+    assert state.lock_power.locked
+    assert state.lock_power.external_lock_surface_id == .Some(555u64)
+    let (_, _, vis_ext_locked) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 100i32)
+    assert vis_ext_locked == 0i32
+    artery.handlers.on_session_lock_finished(mut state)
+    let (_, _, vis_ext_unlocked) = artery.runtime_dbus.stream_cursor_position(state, 100i32, 50i32, 100i32, 100i32)
+    assert vis_ext_unlocked == 1i32
+}
+
+test "stream cursor update composes mode filtering with geometry and lock state" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let state = new_test_state()
+    state.input.move_pointer(150.0, 80.0, 0)
+
+    // Embedded (default) and hidden modes produce no metadata update at all.
+    assert artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32) is .None
+    d.stream_cursor_modes.insert(77u32, artery.services.CURSOR_MODE_EMBEDDED)
+    assert artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32) is .None
+    d.stream_cursor_modes.insert(77u32, artery.services.CURSOR_MODE_HIDDEN)
+    assert artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32) is .None
+
+    // Metadata mode returns stream-relative coordinates and visibility.
+    d.stream_cursor_modes.insert(77u32, artery.services.CURSOR_MODE_METADATA)
+    let inside = artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32)
+    assert inside == .Some((50i32, 30i32, 1i32))
+
+    // Negative offset and out-of-bounds geometry are reported but hidden.
+    let negative = artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 200i32, 50i32, 100i32, 100i32)
+    assert negative == .Some((-50i32, 30i32, 0i32))
+    let oob = artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 50i32, 100i32)
+    assert oob == .Some((50i32, 30i32, 0i32))
+
+    // Built-in lock hides the cursor without changing the reported position.
+    state.lock_power.locked = true
+    let locked = artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32)
+    assert locked == .Some((50i32, 30i32, 0i32))
+    state.lock_power.locked = false
+    let unlocked = artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32)
+    assert unlocked == .Some((50i32, 30i32, 1i32))
+
+    // ext_session_lock_v1 surface takeover sets the shared lock bit and hides the cursor.
+    artery.handlers.on_session_lock_surface_created(mut state, 777u64)
+    let ext_locked = artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32)
+    assert ext_locked == .Some((50i32, 30i32, 0i32))
+    artery.handlers.on_session_lock_finished(mut state)
+    let ext_unlocked = artery.runtime_dbus.stream_cursor_update_for(d, state, 77u32, 100i32, 50i32, 100i32, 100i32)
+    assert ext_unlocked == .Some((50i32, 30i32, 1i32))
+}

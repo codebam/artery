@@ -1,0 +1,315 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Portal service IPC wire decoding: raw id helpers, approved shortcut filtering,
+/// and consent/pick verb dispatch decoding.
+namespace artery.tests
+
+priv fn wire_new_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-portal-ipc",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn wire_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn wire_pending_pick(id: u32) -> artery.runtime_dbus.PendingScreencastPick {
+    let sources: Vec<artery.runtime_dbus.PickSource> = [
+        artery.runtime_dbus.PickSource {
+            kind: "output",
+            label: "DP-1",
+            detail: "1920x1080",
+            source_type: artery.services.SOURCE_MONITOR,
+            target_name: "DP-1",
+        },
+        artery.runtime_dbus.PickSource {
+            kind: "window",
+            label: "Terminal",
+            detail: "foot",
+            source_type: artery.services.SOURCE_WINDOW,
+            target_name: "foot",
+        },
+    ]
+    artery.runtime_dbus.PendingScreencastPick {
+        id,
+        req_path: "/req/pick/$id",
+        sess_path: "/sess/pick/$id",
+        sender: ":1.10",
+        serial: 5u32,
+        sources,
+        selected: 0u32,
+    }
+}
+
+priv fn wire_consent(
+    id: u32,
+    kind: artery.runtime_dbus.ConsentKind,
+    req_path: str,
+) -> artery.runtime_dbus.PendingConsentPick {
+    artery.runtime_dbus.PendingConsentPick {
+        id,
+        kind,
+        req_path: req_path.clone(),
+        sess_path: "/sess/consent-$id",
+        app_id: "org.example.App",
+        sender: ":1.11",
+        serial: 6u32,
+        devices: 3u32,
+        clipboard_requested: true,
+    }
+}
+
+test "portal wire raw id helpers decode and reject json tokens" {
+    assert artery.runtime_dbus.raw_id_u64("") is .None
+    assert artery.runtime_dbus.raw_id_u64("42") == .Some(42u64)
+    assert artery.runtime_dbus.raw_id_u64("0") == .Some(0u64)
+    assert artery.runtime_dbus.raw_id_u64("18446744073709551615") == .Some(18446744073709551615u64)
+    assert artery.runtime_dbus.raw_id_u64("-1") is .None
+    assert artery.runtime_dbus.raw_id_u64("18446744073709551616") is .None
+    assert artery.runtime_dbus.raw_id_u64("\"42\"") is .None
+    assert artery.runtime_dbus.raw_id_u64("not-json") is .None
+
+    assert artery.runtime_dbus.raw_id_str_opt("") is .None
+    assert artery.runtime_dbus.raw_id_str_opt("\"tray-1\"") == .Some("tray-1")
+    assert artery.runtime_dbus.raw_id_str_opt("\"\"") == .Some("")
+    assert artery.runtime_dbus.raw_id_str_opt("42") is .None
+    assert artery.runtime_dbus.raw_id_str_opt("false") is .None
+    assert artery.runtime_dbus.raw_id_str_opt("\"unterminated") is .None
+}
+
+test "portal wire approved shortcut conversion filters empty ids and chords" {
+    let none_raw: Option<Vec<artery.runtime_dbus.ApprovedShortcutWire>> = .None
+    assert artery.runtime_dbus.convert_approved_shortcuts(none_raw) is .None
+
+    let empty_raw: Option<Vec<artery.runtime_dbus.ApprovedShortcutWire>> = .Some([])
+    let empty_conv = artery.runtime_dbus.convert_approved_shortcuts(empty_raw)
+    let .Some(empty_out) = empty_conv else { assert false; return }
+    assert empty_out.is_empty()
+
+    let mixed: Vec<artery.runtime_dbus.ApprovedShortcutWire> = [
+        artery.runtime_dbus.ApprovedShortcutWire {
+            id: "ptt",
+            description: "Push to talk",
+            chord: "CTRL+Shift+m",
+        },
+        artery.runtime_dbus.ApprovedShortcutWire {
+            id: "",
+            description: "missing id",
+            chord: "CTRL+a",
+        },
+        artery.runtime_dbus.ApprovedShortcutWire {
+            id: "mute",
+            description: "missing chord",
+            chord: "",
+        },
+        artery.runtime_dbus.ApprovedShortcutWire {
+            id: "rec",
+            description: "",
+            chord: "F9",
+        },
+        artery.runtime_dbus.ApprovedShortcutWire {
+            id: "",
+            description: "",
+            chord: "",
+        },
+    ]
+    let conv = artery.runtime_dbus.convert_approved_shortcuts(.Some(mixed))
+    let .Some(out) = conv else { assert false; return }
+    assert out.len() == 2u64
+    assert out[0].id == "ptt"
+    assert out[0].description == "Push to talk"
+    assert out[0].chord == "CTRL+Shift+m"
+    assert out[0].has_command_mod
+    assert out[1].id == "rec"
+    assert out[1].description == ""
+    assert out[1].chord == "F9"
+    assert out[1].has_command_mod
+}
+
+test "portal wire parse approved shortcuts json handles aliases, filtering, and bad input" {
+    let bad_json = std.bytes.of_str("{\"type\":\"shortcuts.consent\"")
+    assert artery.runtime_dbus.parse_approved_shortcuts_json(bad_json.view_of()) is .None
+
+    let missing_approved = std.bytes.of_str("{\"type\":\"shortcuts.consent\",\"id\":11}")
+    assert artery.runtime_dbus.parse_approved_shortcuts_json(missing_approved.view_of()) is .None
+
+    let wrong_type = std.bytes.of_str("{\"type\":\"shortcuts.consent\",\"approved\":\"nope\"}")
+    assert artery.runtime_dbus.parse_approved_shortcuts_json(wrong_type.view_of()) is .None
+
+    let empty_approved = std.bytes.of_str("{\"type\":\"shortcuts.consent\",\"approved\":[]}")
+    let empty_res = artery.runtime_dbus.parse_approved_shortcuts_json(empty_approved.view_of())
+    let .Some(empty_out) = empty_res else { assert false; return }
+    assert empty_out.is_empty()
+
+    let mixed = std.bytes.of_str("{\"type\":\"shortcuts.consent.done\",\"id\":11,\"approved\":[{\"id\":\"ptt\",\"description\":\"Push to talk\",\"trigger\":\"CTRL+m\"},{\"id\":\"\",\"description\":\"dropped\",\"trigger\":\"CTRL+a\"},{\"id\":\"mute\",\"description\":\"no chord\",\"trigger\":\"\"},{\"id\":\"rec\",\"trigger\":\"F9\"},{\"id\":\"chord-key\",\"description\":\"chord field\",\"chord\":\"CTRL+Shift+r\"}]}")
+    let parsed = artery.runtime_dbus.parse_approved_shortcuts_json(mixed.view_of())
+    let .Some(out) = parsed else { assert false; return }
+    assert out.len() == 3u64
+    assert out[0].id == "ptt"
+    assert out[0].description == "Push to talk"
+    assert out[0].chord == "CTRL+m"
+    assert out[0].has_command_mod
+    assert out[1].id == "rec"
+    assert out[1].description == ""
+    assert out[1].chord == "F9"
+    assert out[2].id == "chord-key"
+    assert out[2].description == "chord field"
+    assert out[2].chord == "CTRL+Shift+r"
+}
+
+test "portal service ipc decodes pick select for pending pick and consent picks" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = wire_new_runtime()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        // Malformed JSON is ignored without touching pending state.
+        rt.dbus_state.pending_pick = .Some(wire_pending_pick(3u32))
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{not json")
+        assert rt.dbus_state.pending_pick is .Some(_)
+
+        // Pick-select without optional index/selected/allow still clears pending_pick.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"screencast.pick.select\"}")
+        assert rt.dbus_state.pending_pick is .None
+        assert state.needs_render
+        let done_lines = take_client_lines(mut state, client)
+        assert done_lines.len() == 1u64
+        assert done_lines[0].contains("\"type\":\"screencast.pick.done\"")
+        assert done_lines[0].contains("\"id\":3")
+
+        // With explicit index/selected and allow, the decoded fields are accepted.
+        rt.dbus_state.pending_pick = .Some(wire_pending_pick(4u32))
+        state.needs_render = false
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"screencast.pick.select\",\"index\":1,\"selected\":1,\"allow\":true}",
+        )
+        assert rt.dbus_state.pending_pick is .None
+        assert state.needs_render
+        let explicit_lines = take_client_lines(mut state, client)
+        assert explicit_lines.len() == 1u64
+        assert explicit_lines[0].contains("\"id\":4")
+
+        // Consent picks: pick-select by numeric raw id removes only the matching entry.
+        rt.dbus_state.pending_consent_picks.push(wire_consent(10u32, .RemoteDesktop, "/req/rd10"))
+        rt.dbus_state.pending_consent_picks.push(wire_consent(11u32, .GlobalShortcuts, "/req/sc11"))
+        rt.dbus_state.pending_consent_picks.push(wire_consent(12u32, .InputCapture, "/req/ic12"))
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"screencast.pick.select\",\"id\":11,\"selected\":2}",
+        )
+        assert rt.dbus_state.pending_consent_picks.len() == 2u64
+        assert rt.dbus_state.pending_consent_picks[0].id == 10u32
+        assert rt.dbus_state.pending_consent_picks[1].id == 12u32
+
+        // String id for a numeric pick does not decode as u64; fallback matches the head entry.
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"screencast.pick.select\",\"id\":\"12\"}",
+        )
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        assert rt.dbus_state.pending_consent_picks[0].id == 12u32
+
+        wire_destroy_runtime(move rt)
+    }
+}
+
+test "portal service ipc decodes consent verbs by path, id, and kind" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = wire_new_runtime()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        // RemoteDesktop consent: missing identifier, wrong kind, and wrong id are no-ops.
+        rt.dbus_state.pending_consent_picks.push(wire_consent(30u32, .RemoteDesktop, "/req/rd30"))
+        rt.dbus_state.pending_consent_picks.push(wire_consent(31u32, .GlobalShortcuts, "/req/sc31"))
+        rt.dbus_state.pending_consent_picks.push(wire_consent(32u32, .InputCaptureStart, "/req/ic32"))
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"remote_desktop.consent\"}")
+        assert rt.dbus_state.pending_consent_picks.len() == 3u64
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"remote_desktop.consent\",\"req_path\":\"/req/sc31\"}",
+        )
+        assert rt.dbus_state.pending_consent_picks.len() == 3u64
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"remote_desktop.consent\",\"id\":31}",
+        )
+        assert rt.dbus_state.pending_consent_picks.len() == 3u64
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"remote_desktop.consent\",\"req_path\":\"/req/rd30\",\"allow\":false}",
+        )
+        assert rt.dbus_state.pending_consent_picks.len() == 2u64
+        assert rt.dbus_state.pending_consent_picks[0].id == 31u32
+        assert rt.dbus_state.pending_consent_picks[1].id == 32u32
+
+        // GlobalShortcuts consent matches by raw numeric id and carries approved shortcuts.
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"shortcuts.consent\",\"id\":31,\"allow\":true,\"approved\":[{\"id\":\"ptt\",\"description\":\"Push to talk\",\"trigger\":\"CTRL+m\"}]}",
+        )
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        assert rt.dbus_state.pending_consent_picks[0].id == 32u32
+
+        // shortcuts.consent.done matches by req_path.
+        rt.dbus_state.pending_consent_picks.push(wire_consent(33u32, .GlobalShortcuts, "/req/sc33"))
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"shortcuts.consent.done\",\"req_path\":\"/req/sc33\",\"allow\":false}",
+        )
+        assert rt.dbus_state.pending_consent_picks.len() == 1u64
+        assert rt.dbus_state.pending_consent_picks[0].id == 32u32
+
+        // InputCapture consent matches both InputCaptureStart and InputCapture kinds.
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"input_capture.consent\",\"id\":32,\"allow\":true,\"capabilities\":3,\"clipboard\":true}",
+        )
+        assert rt.dbus_state.pending_consent_picks.is_empty()
+
+        rt.dbus_state.pending_consent_picks.push(wire_consent(40u32, .InputCaptureStart, "/req/ic40"))
+        artery.runtime_dbus.handle_service_ipc(
+            mut rt, mut state, client,
+            "{\"type\":\"input_capture.consent.done\",\"req_path\":\"/req/ic40\",\"selected\":1}",
+        )
+        assert rt.dbus_state.pending_consent_picks.is_empty()
+
+        wire_destroy_runtime(move rt)
+    }
+}

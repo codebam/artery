@@ -1,0 +1,176 @@
+namespace vein
+
+test "wl Display add_socket invalid path name and handle fail cleanly with WlError" {
+    provide { VeinSys } {
+        // Bogus / zero display handle must fail before touching libwayland socket code.
+        let bad_disp = wl.Display { handle: 0u64 }
+        let bad_handle_failed = try {
+            bad_disp.add_socket("wayland-gap-test")?
+            false
+        } catch {
+            wl.WlError.SocketFailed { .. } => true,
+            _ => ?,
+        }
+        assert bad_handle_failed
+
+        let disp = wl.Display.create()?
+
+        // Embedded NUL in socket name is rejected by CStr conversion and mapped to SocketFailed.
+        let nul_failed = try {
+            disp.add_socket("wayland\0bad")?
+            false
+        } catch {
+            wl.WlError.SocketFailed { .. } => true,
+            _ => ?,
+        }
+        assert nul_failed
+
+        // Nonexistent parent directory cannot be bound as a UNIX socket path.
+        let missing_dir_failed = try {
+            disp.add_socket("/nonexistent-vein-gap-dir-4c1b9a/wayland-test")?
+            false
+        } catch {
+            wl.WlError.SocketFailed { .. } => true,
+            _ => ?,
+        }
+        assert missing_dir_failed
+
+        // Socket path longer than sockaddr_un.sun_path (108) must fail cleanly.
+        let long_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let long_name_failed = try {
+            disp.add_socket(long_name)?
+            false
+        } catch {
+            wl.WlError.SocketFailed { .. } => true,
+            _ => ?,
+        }
+        assert long_name_failed
+
+        disp.destroy()
+    }
+}
+
+test "wl Display remove_global prevents new clients from seeing or binding removed global" {
+    provide { VeinSys } {
+        let disp = wl.Display.create()?
+        let g_comp = disp.add_global(proto.IFACE_WL_COMPOSITOR, 6u32, wl.CAP_DEFAULT, 0u32)
+        let g_wm = disp.add_global(proto.IFACE_XDG_WM_BASE, 3u32, wl.CAP_DEFAULT, 0u32)
+        assert g_comp != 0u32
+        assert g_wm != 0u32
+
+        // Control: before removal, a fresh client sees and binds wl_compositor.
+        assert VeinSys.test_socketpair_client_run(disp.handle, wl.CAP_DEFAULT) == 0i32
+        let before_removed = disp.drain_events()
+        let saw_comp_bind_before = false
+        for ev in before_removed {
+            if ev.raw.kind == wl.EV_GLOBAL_BIND && ev.raw.iface_idx == proto.IFACE_WL_COMPOSITOR {
+                saw_comp_bind_before = true
+            }
+        }
+        assert saw_comp_bind_before
+
+        // Remove wl_compositor; repeat removal and bogus IDs must be safe no-ops.
+        disp.remove_global(g_comp)
+        disp.remove_global(g_comp)
+        disp.remove_global(0u32)
+        disp.remove_global(0xFFFF_FFFFu32)
+
+        // New client no longer receives wl_compositor in wl_registry.global
+        // (test helper returns -6 when comp_name or wm_name is missing).
+        let rc_after_remove = VeinSys.test_socketpair_client_run(disp.handle, wl.CAP_DEFAULT)
+        assert rc_after_remove == -6i32
+        let after_removed = disp.drain_events()
+        let saw_comp_bind_after = false
+        for ev in after_removed {
+            if ev.raw.kind == wl.EV_GLOBAL_BIND && ev.raw.iface_idx == proto.IFACE_WL_COMPOSITOR {
+                saw_comp_bind_after = true
+            }
+        }
+        assert !saw_comp_bind_after
+
+        // Re-adding a wl_compositor global restores registry advertisement and binding,
+        // confirming the failure above was caused by removal rather than socket breakage.
+        let g_comp2 = disp.add_global(proto.IFACE_WL_COMPOSITOR, 6u32, wl.CAP_DEFAULT, 0u32)
+        assert g_comp2 != 0u32
+        assert VeinSys.test_socketpair_client_run(disp.handle, wl.CAP_DEFAULT) == 0i32
+        let restored_events = disp.drain_events()
+        let saw_comp_bind_restored = false
+        for ev in restored_events {
+            if ev.raw.kind == wl.EV_GLOBAL_BIND && ev.raw.iface_idx == proto.IFACE_WL_COMPOSITOR {
+                saw_comp_bind_restored = true
+            }
+        }
+        assert saw_comp_bind_restored
+
+        disp.destroy()
+    }
+}
+
+test "wl client_creds returns None for nonexistent and stale client ids" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        assert wl.client_creds(0u64) is .None
+        assert wl.client_creds(1u64) is .None
+        assert wl.client_creds(0xDEAD_BEEF_0000_0007u64) is .None
+        assert wl.client_creds(0xFFFF_FFFF_FFFF_FFFFu64) is .None
+
+        // Positive control: a live client created on a real socketpair has credentials.
+        let srv_fd: i32 = -1i32
+        let cli_fd: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let disp = wl.Display.create()?
+        let cid = disp.create_client_fd(srv_fd, wl.CAP_SANDBOXED)
+        assert cid != 0u64
+
+        let creds_opt = wl.client_creds(cid)
+        assert creds_opt.is_some()
+        match creds_opt {
+            .Some(creds) => {
+                assert creds.cap_mask == wl.CAP_SANDBOXED
+                assert creds.pid > 0i32
+            },
+            .None => assert false,
+        }
+
+        // Once the display (and its clients) are destroyed, the old client_id is stale.
+        disp.destroy()
+        assert wl.client_creds(cid) is .None
+
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+    }
+}
+
+test "wl post_event post_error and destroy_resource on bogus object ids do not crash" {
+    provide { VeinSys, vein.loop.VeinLoopSys } {
+        let payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        let args = [wl.RawArg.uint(7u32), wl.RawArg.obj(0x1234u64)]
+
+        for bogus in [0u64, 1u64, 0xDEAD_BEEF_1234_5678u64, 0xFFFF_FFFF_FFFF_FFFFu64] {
+            wl.post_event(bogus, 0u32, [], [])
+            wl.post_event(bogus, 999u32, args, payload)
+            wl.post_error(bogus, 1u32, "bogus object id")
+            wl.post_error(bogus, 2u32, "embedded\0nul message")
+            wl.destroy_resource(bogus)
+            wl.destroy_resource(bogus)
+        }
+
+        // Stale object handle: a real server-side resource that has already been
+        // destroyed must behave identically to a bogus ID on subsequent calls.
+        let srv_fd: i32 = -1i32
+        let cli_fd: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let disp = wl.Display.create()?
+        let cid = disp.create_client_fd(srv_fd, wl.CAP_DEFAULT)
+        assert cid != 0u64
+
+        let res_id = wl.create_server_resource(cid, proto.IFACE_WL_BUFFER, 1u32)
+        assert res_id != 0u64
+        wl.destroy_resource(res_id)
+
+        wl.post_event(res_id, 0u32, args, payload)
+        wl.post_error(res_id, 1u32, "stale resource")
+        wl.destroy_resource(res_id)
+
+        disp.destroy()
+        vein.loop.VeinLoopSys.close_fd(cli_fd)
+    }
+}

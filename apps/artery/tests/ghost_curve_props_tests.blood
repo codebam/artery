@@ -1,0 +1,223 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Focused unit and property tests for `artery.state.ghost`:
+/// `sample_curve` (Linear/Bezier/Spring), `Ghost.alpha`/`scale`/`is_done`,
+/// clock-skew clamping, and multi-output `FadeState.prune` isolation.
+namespace artery.tests
+
+pub fn ghost_curve_make_ghost(
+    output_name: str,
+    view_id: u32,
+    style: artery.state.ghost.OutStyle,
+    curve: artery.state.ghost.Curve,
+    duration_ms: u64,
+    started_ms: u64
+) -> artery.state.ghost.Ghost {
+    artery.state.ghost.Ghost {
+        view_id,
+        output_name: output_name.clone(),
+        rect: artery.state.views.Rect { x: 10, y: 20, width: 100, height: 50 },
+        started_ms,
+        motion: artery.state.ghost.GhostMotion { duration_ms, style, curve },
+    }
+}
+
+test "ghost_curve: sample_curve Linear, Bezier X(u)=t, and duration zero" {
+    let linear = artery.state.ghost.Curve.Linear
+    assert artery.state.ghost.sample_curve(linear, 0u64, 200u64) == 0.0
+    assert artery.state.ghost.sample_curve(linear, 100u64, 200u64) == 0.5
+    assert artery.state.ghost.sample_curve(linear, 200u64, 200u64) == 1.0
+    assert artery.state.ghost.sample_curve(linear, 500u64, 200u64) == 1.0
+
+    // duration_ms == 0 short-circuits to completed progress for every curve kind.
+    let bez = artery.state.ghost.Curve.Bezier([0.0, 0.0, 1.0, 1.0])
+    let spring: artery.state.ghost.Curve = .Spring { mass: 1.0, stiffness: 100.0, damping: 20.0 }
+    assert artery.state.ghost.sample_curve(linear, 123u64, 0u64) == 1.0
+    assert artery.state.ghost.sample_curve(bez, 123u64, 0u64) == 1.0
+    assert artery.state.ghost.sample_curve(spring, 123u64, 0u64) == 1.0
+
+    // Bezier X(u) == t: p[0] and p[2] (X control points) must not affect Y(t).
+    let b_a = artery.state.ghost.Curve.Bezier([0.0, 0.0, 1.0, 1.0])
+    let b_b = artery.state.ghost.Curve.Bezier([0.9, 0.0, 0.1, 1.0])
+    assert artery.state.ghost.sample_curve(b_a, 100u64, 200u64) ==
+        artery.state.ghost.sample_curve(b_b, 100u64, 200u64)
+    // At t=0.5 with p1=0, p3=1 the cubic evaluates to exactly 0.5.
+    assert artery.state.ghost.sample_curve(b_a, 100u64, 200u64) == 0.5
+    assert artery.state.ghost.sample_curve(b_a, 0u64, 200u64) == 0.0
+    assert artery.state.ghost.sample_curve(b_a, 200u64, 200u64) == 1.0
+    assert artery.state.ghost.sample_curve(b_a, 400u64, 200u64) == 1.0
+
+    // Asymmetric p1/p3 values evaluate the documented cubic.
+    let b_asym = artery.state.ghost.Curve.Bezier([0.0, 0.25, 1.0, 1.0])
+    assert artery.state.ghost.sample_curve(b_asym, 100u64, 200u64) == 0.59375
+
+    // Y is clamped to [0, 1].
+    let b_low = artery.state.ghost.Curve.Bezier([0.0, -10.0, 1.0, -10.0])
+    assert artery.state.ghost.sample_curve(b_low, 100u64, 200u64) == 0.0
+    let b_high = artery.state.ghost.Curve.Bezier([0.0, 10.0, 1.0, 10.0])
+    assert artery.state.ghost.sample_curve(b_high, 100u64, 200u64) == 1.0
+}
+
+test "ghost_curve: sample_curve Spring underdamped, critical, and overdamped" {
+    let under: artery.state.ghost.Curve = .Spring { mass: 1.0, stiffness: 100.0, damping: 2.0 }
+    let critical: artery.state.ghost.Curve = .Spring { mass: 1.0, stiffness: 100.0, damping: 20.0 }
+    let over: artery.state.ghost.Curve = .Spring { mass: 1.0, stiffness: 100.0, damping: 40.0 }
+
+    // All springs start at 0 at t=0.
+    assert artery.state.ghost.sample_curve(under, 0u64, 1000u64) == 0.0
+    assert artery.state.ghost.sample_curve(critical, 0u64, 1000u64) == 0.0
+    assert artery.state.ghost.sample_curve(over, 0u64, 1000u64) == 0.0
+
+    // Underdamped (zeta=0.1) rises through (0,1) and its first overshoot clamps to 1.0.
+    let u100 = artery.state.ghost.sample_curve(under, 100u64, 1000u64)
+    assert u100 > 0.0 && u100 < 1.0
+    assert artery.state.ghost.sample_curve(under, 316u64, 1000u64) == 1.0
+
+    // Critical (zeta=1.0) and overdamped (zeta=2.0) use the non-oscillating branch.
+    let c100 = artery.state.ghost.sample_curve(critical, 100u64, 1000u64)
+    let c200 = artery.state.ghost.sample_curve(critical, 200u64, 1000u64)
+    let c1000 = artery.state.ghost.sample_curve(critical, 1000u64, 1000u64)
+    assert c100 > 0.0 && c100 < 1.0
+    assert c200 > c100 && c200 < 1.0
+    assert c1000 > 0.99 && c1000 <= 1.0
+
+    let o100 = artery.state.ghost.sample_curve(over, 100u64, 1000u64)
+    let o200 = artery.state.ghost.sample_curve(over, 200u64, 1000u64)
+    let o1000 = artery.state.ghost.sample_curve(over, 1000u64, 1000u64)
+    assert o100 > 0.0 && o100 < 1.0
+    assert o200 > o100 && o200 < 1.0
+    assert o1000 > 0.99 && o1000 <= 1.0
+
+    // Damping changes the envelope: every regime samples a distinct point at 100ms.
+    assert u100 != c100
+    assert o100 != c100
+    assert u100 != o100
+
+    // The underdamped oscillating branch must not equal the critical branch at 100ms.
+    assert u100 > 0.4 && u100 < 0.5
+    assert c100 > 0.2 && c100 < 0.3
+    assert o100 > 0.7 && o100 < 0.8
+}
+
+test "ghost_curve: Ghost alpha, scale, is_done across OutStyle and clock skew" {
+    let linear = artery.state.ghost.Curve.Linear
+    let spring: artery.state.ghost.Curve = .Spring { mass: 1.0, stiffness: 100.0, damping: 20.0 }
+
+    // Fade: alpha decreases with progress, scale stays 1.0.
+    let fade_g = ghost_curve_make_ghost("DP-1", 1u32, .Fade, linear, 200, 1000)
+    assert fade_g.alpha(1000) == 1.0
+    assert fade_g.alpha(1100) == 0.5
+    assert fade_g.alpha(1200) == 0.0
+    assert fade_g.scale(1100) == 1.0
+    assert !fade_g.is_done(1199)
+    assert fade_g.is_done(1200)
+
+    // Slide: never fades (alpha always 1.0), scale stays 1.0, done at duration.
+    let slide_g = ghost_curve_make_ghost("DP-1", 2u32, .Slide, linear, 200, 1000)
+    assert slide_g.alpha(1100) == 1.0
+    assert slide_g.alpha(1200) == 1.0
+    assert slide_g.scale(1100) == 1.0
+    assert !slide_g.is_done(1199)
+    assert slide_g.is_done(1200)
+
+    // Slidefade: fades like Fade but never zooms.
+    let slidefade_g = ghost_curve_make_ghost("DP-1", 3u32, .Slidefade, linear, 200, 1000)
+    assert slidefade_g.alpha(1000) == 1.0
+    assert slidefade_g.alpha(1100) == 0.5
+    assert slidefade_g.alpha(1200) == 0.0
+    assert slidefade_g.scale(1100) == 1.0
+    assert slidefade_g.is_done(1200)
+
+    // Zoom: fades and scales from 1.0 down by 0.12 across progress.
+    let zoom_g = ghost_curve_make_ghost("DP-1", 4u32, .Zoom, linear, 200, 1000)
+    assert zoom_g.alpha(1000) == 1.0
+    assert zoom_g.alpha(1100) == 0.5
+    assert zoom_g.alpha(1200) == 0.0
+    assert zoom_g.scale(1000) == 1.0
+    let zmid = zoom_g.scale(1100)
+    assert zmid < 0.95 && zmid > 0.93
+    let zend = zoom_g.scale(1200)
+    assert zend < 0.89 && zend > 0.87
+    assert !zoom_g.is_done(1199)
+    assert zoom_g.is_done(1200)
+
+    // Clock skew: now < started_ms clamps elapsed to 0.
+    let skewed = ghost_curve_make_ghost("DP-1", 5u32, .Zoom, linear, 200, 2000)
+    assert skewed.alpha(1500) == 1.0
+    assert skewed.scale(1500) == 1.0
+    assert !skewed.is_done(1500)
+    assert skewed.alpha(1999) == 1.0
+    assert skewed.scale(1999) == 1.0
+    assert !skewed.is_done(1999)
+    assert skewed.is_done(2200)
+
+    // duration_ms == 0 is immediately done even at/before start; curves short-circuit.
+    let zero_fade = ghost_curve_make_ghost("DP-1", 6u32, .Fade, linear, 0, 1000)
+    assert zero_fade.is_done(1000)
+    assert zero_fade.is_done(500)
+    assert zero_fade.alpha(1000) == 0.0
+    let zero_zoom = ghost_curve_make_ghost("DP-1", 7u32, .Zoom, linear, 0, 1000)
+    let z0 = zero_zoom.scale(1000)
+    assert z0 < 0.89 && z0 > 0.87
+
+    // Spring curve is considered done only at 3x duration.
+    let spring_g = ghost_curve_make_ghost("DP-1", 8u32, .Fade, spring, 200, 1000)
+    assert !spring_g.is_done(1599)
+    assert spring_g.is_done(1600)
+    assert !spring_g.is_done(1000)
+    assert spring_g.alpha(1000) == 1.0
+}
+
+test "ghost_curve: FadeState.prune isolates multi-output ghosts and popup fades" {
+    let linear = artery.state.ghost.Curve.Linear
+    let fade = artery.state.ghost.FadeState.new()
+    fade.push_ghost(ghost_curve_make_ghost("DP-1", 1u32, .Fade, linear, 200, 1000))
+    fade.push_ghost(ghost_curve_make_ghost("DP-2", 2u32, .Slide, linear, 400, 1000))
+    fade.push_ghost(ghost_curve_make_ghost("DP-3", 3u32, .Fade, linear, 0, 1000))
+    fade.popup_fades.push(artery.state.ghost.PopupFade {
+        surface_id: 50u64,
+        output_name: "DP-1",
+        started_ms: 1000u64,
+        duration_ms: 250u64,
+        curve: linear,
+        rendered_outputs: ["DP-1"],
+    })
+    fade.popup_fades.push(artery.state.ghost.PopupFade {
+        surface_id: 50u64,
+        output_name: "DP-2",
+        started_ms: 1000u64,
+        duration_ms: 250u64,
+        curve: linear,
+        rendered_outputs: [],
+    })
+    assert fade.ghosts.len() == 3
+
+    // At 1100ms: duration-0 DP-3 ghost is pruned; DP-1/DP-2 ghosts and both popup fades survive.
+    fade.prune(1100)
+    assert fade.ghosts.len() == 2
+    assert fade.ghosts[0].output_name == "DP-1"
+    assert fade.ghosts[1].output_name == "DP-2"
+    assert fade.popup_fades.len() == 2
+
+    // At 1200ms: DP-1 ghost finishes (200ms) but DP-2 ghost (400ms) and both popups (250ms) remain.
+    fade.prune(1200)
+    assert fade.ghosts.len() == 1
+    assert fade.ghosts[0].output_name == "DP-2"
+    assert fade.popup_fades.len() == 2
+
+    // Clock-skew prune keeps the still-active ghost.
+    fade.prune(999)
+    assert fade.ghosts.len() == 1
+    assert fade.ghosts[0].output_name == "DP-2"
+
+    // At 1250ms popup fades expire globally; DP-2 ghost still alive until its own 1400ms deadline.
+    fade.prune(1250)
+    assert fade.popup_fades.is_empty()
+    assert fade.ghosts.len() == 1
+    assert fade.ghosts[0].output_name == "DP-2"
+
+    // Pruning a done ghost on one output must not disturb another output's live ghost.
+    fade.prune(1399)
+    assert fade.ghosts.len() == 1
+    fade.prune(1400)
+    assert fade.ghosts.is_empty()
+}
