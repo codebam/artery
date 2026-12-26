@@ -245,3 +245,249 @@ test "parse_window_size and event type helpers" {
     assert is_reload("{\"type\":\"shell.reload\"}")
     assert !is_reload("{\"type\":\"quit\"}")
 }
+
+priv fn brt_read_text(fd: i32, cap: u64) -> str needs { BridgeSys } {
+    let buf: Vec<u8> = std.Vec.filled(cap, 0u8)
+    let got_n = std.ffi.CSize.from_u64(0u64)
+    let rc = read_fd_chunk(fd, mut buf, mut got_n)
+    if rc != LINE_OK {
+        return ""
+    }
+    let n = got_n.to_u64()
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push(buf[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "runtime flush_outbound writes queued lines over socketpair" {
+    provide { BridgeSys } {
+        let (a, b) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a)
+        defer close_fd(b)
+
+        let out = Outbound.new()
+        assert out.send("{\"type\":\"one\"}")
+        assert out.send("{\"type\":\"two\"}")
+        let expected = "{\"type\":\"one\"}\n{\"type\":\"two\"}\n"
+        assert out.queued_bytes() == expected.len()
+        assert flush_outbound(a, mut out)
+        assert !out.is_closed()
+        assert out.queued_len() == 0
+        assert out.queued_bytes() == 0
+        assert brt_read_text(b, 1024u64) == expected
+
+        // Closed outbound refuses to flush.
+        let closed = Outbound.new()
+        closed.close()
+        assert !flush_outbound(a, mut closed)
+
+        // Write error on an invalid fd fails closed and retains pending bytes.
+        let broken = Outbound.new()
+        assert broken.send("{\"type\":\"x\"}")
+        assert !flush_outbound(-1i32, mut broken)
+        assert broken.queued_bytes() > 0u64
+    }
+}
+
+test "runtime flush_outbound resumes after partial pending write" {
+    provide { BridgeSys } {
+        let (a, b) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a)
+        defer close_fd(b)
+
+        let out = Outbound.new()
+        assert out.send("alpha")
+        assert out.send("beta")
+        assert out.fill_pending()
+        assert out.pending_slice().len() == 11u64
+        out.advance_pending(6u64)
+        assert out.pending_slice().len() == 5u64
+        assert out.queued_bytes() == 5u64
+        assert flush_outbound(a, mut out)
+        assert out.queued_len() == 0
+        assert out.queued_bytes() == 0
+        assert brt_read_text(b, 64u64) == "beta\n"
+
+        // No duplicate of the already-written prefix reaches the peer.
+        let buf: Vec<u8> = std.Vec.filled(64u64, 0u8)
+        let got_n = std.ffi.CSize.from_u64(0u64)
+        let rrc = read_fd_chunk(b, mut buf, mut got_n)
+        assert rrc == LINE_AGAIN
+    }
+}
+
+test "runtime send_startup_queries emits config and output queries" {
+    provide { BridgeSys } {
+        let (a, b) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a)
+        defer close_fd(b)
+
+        let out = Outbound.new()
+        assert send_startup_queries(a, mut out)
+        let expected = "{\"type\":\"config.query\"}\n{\"type\":\"output.query\"}\n"
+        assert out.queued_len() == 0
+        assert out.queued_bytes() == 0
+        assert brt_read_text(b, 256u64) == expected
+
+        // Closed outbound returns false and writes nothing.
+        let closed = Outbound.new()
+        closed.close()
+        assert !send_startup_queries(a, mut closed)
+        let buf: Vec<u8> = std.Vec.filled(64u64, 0u8)
+        let got_n = std.ffi.CSize.from_u64(0u64)
+        let rrc = read_fd_chunk(b, mut buf, mut got_n)
+        assert rrc == LINE_AGAIN
+    }
+}
+
+test "runtime read_ipc_lines drains lines across chunked delivery and closes on EOF" {
+    provide { BridgeSys } {
+        let (a, b) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a)
+        defer close_fd(b)
+
+        let reader = LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(1024u64, 0u8)
+
+        // No data ready yet -> empty Lines.
+        let idle_ok = match read_ipc_lines(a, mut reader, mut buf) {
+            .Lines(lines) => lines.len() == 0u64
+            .Quit | .Closed => false
+        }
+        assert idle_ok
+
+        // First fragment has no newline; the reader retains it pending.
+        let part1 = std.bytes.of_str("{\"type\":\"view.")
+        assert write_fd(b, part1.view_of()) > 0i64
+        let first_ok = match read_ipc_lines(a, mut reader, mut buf) {
+            .Lines(lines) => lines.len() == 0u64
+            .Quit | .Closed => false
+        }
+        assert first_ok
+        assert !reader.is_closed()
+
+        let part2 = std.bytes.of_str("added\",\"id\":1}\n{\"type\":\"view.closed\",\"id\":1}\n")
+        assert write_fd(b, part2.view_of()) > 0i64
+        let two_ok = match read_ipc_lines(a, mut reader, mut buf) {
+            .Lines(lines) => lines.len() == 2u64 &&
+                lines[0] == "{\"type\":\"view.added\",\"id\":1}" &&
+                lines[1] == "{\"type\":\"view.closed\",\"id\":1}"
+            .Quit | .Closed => false
+        }
+        assert two_ok
+        assert !reader.is_closed()
+
+        // Peer half-close surfaces as Closed.
+        shutdown_write(b)
+        let closed_ok = match read_ipc_lines(a, mut reader, mut buf) {
+            .Closed => true
+            .Lines(_) | .Quit => false
+        }
+        assert closed_ok
+    }
+}
+
+test "runtime read_ipc_lines reports quit and line overrun" {
+    provide { BridgeSys } {
+        let (a, b) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a)
+        defer close_fd(b)
+
+        let reader = LineReader.new()
+        let buf: Vec<u8> = std.Vec.filled(256u64, 0u8)
+        let quit_line = std.bytes.of_str("{\"type\":\"quit\"}\n")
+        assert write_fd(b, quit_line.view_of()) > 0i64
+        let is_quit = match read_ipc_lines(a, mut reader, mut buf) {
+            .Quit => true
+            .Lines(_) | .Closed => false
+        }
+        assert is_quit
+
+        let (a2, b2) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a2)
+        defer close_fd(b2)
+        let reader2 = LineReader.new(4u64)
+        let buf2: Vec<u8> = std.Vec.filled(64u64, 0u8)
+        let long_line = std.bytes.of_str("12345\n")
+        assert write_fd(b2, long_line.view_of()) > 0i64
+        let is_closed = match read_ipc_lines(a2, mut reader2, mut buf2) {
+            .Closed => true
+            .Lines(_) | .Quit => false
+        }
+        assert is_closed
+        assert reader2.close_reason() == .Overrun
+    }
+}
+
+test "runtime pump_ipc_lines reads lines and flushes outbound" {
+    provide { BridgeSys } {
+        let (a, b) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a)
+        defer close_fd(b)
+
+        let reader = LineReader.new()
+        let out = Outbound.new()
+        assert out.send("{\"type\":\"pong\"}")
+        let incoming = std.bytes.of_str("{\"type\":\"ping\"}\n")
+        assert write_fd(b, incoming.view_of()) > 0i64
+        let read_ok = match pump_ipc_lines(a, mut reader, mut out) {
+            .Lines(lines) => lines.len() == 1u64 && lines[0] == "{\"type\":\"ping\"}"
+            .Quit | .Closed => false
+        }
+        assert read_ok
+        assert out.queued_len() == 0
+        assert out.queued_bytes() == 0
+        assert brt_read_text(b, 128u64) == "{\"type\":\"pong\"}\n"
+
+        // Pump flushes outbound even when no inbound line is available.
+        assert out.send("{\"type\":\"idle\"}")
+        let empty_ok = match pump_ipc_lines(a, mut reader, mut out) {
+            .Lines(lines) => lines.len() == 0u64
+            .Quit | .Closed => false
+        }
+        assert empty_ok
+        assert brt_read_text(b, 128u64) == "{\"type\":\"idle\"}\n"
+    }
+}
+
+test "runtime pump_ipc_lines quit skips flush and closed outbound fails" {
+    provide { BridgeSys } {
+        let (a, b) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a)
+        defer close_fd(b)
+
+        let reader = LineReader.new()
+        let out = Outbound.new()
+        assert out.send("{\"type\":\"pending\"}")
+        let quit_line = std.bytes.of_str("{\"type\":\"quit\"}\n")
+        assert write_fd(b, quit_line.view_of()) > 0i64
+        let is_quit = match pump_ipc_lines(a, mut reader, mut out) {
+            .Quit => true
+            .Lines(_) | .Closed => false
+        }
+        assert is_quit
+        assert out.queued_len() == 1u64
+        assert out.queued_bytes() > 0u64
+        let buf: Vec<u8> = std.Vec.filled(64u64, 0u8)
+        let got_n = std.ffi.CSize.from_u64(0u64)
+        let rrc = read_fd_chunk(b, mut buf, mut got_n)
+        assert rrc == LINE_AGAIN
+
+        // A closed outbound makes a successful read report Closed.
+        let (a2, b2) = socketpair() catch { e => { assert "$e" == ""; return } }
+        defer close_fd(a2)
+        defer close_fd(b2)
+        let reader2 = LineReader.new()
+        let out2 = Outbound.new()
+        out2.close()
+        let line = std.bytes.of_str("{\"type\":\"view.added\"}\n")
+        assert write_fd(b2, line.view_of()) > 0i64
+        let is_closed = match pump_ipc_lines(a2, mut reader2, mut out2) {
+            .Closed => true
+            .Lines(_) | .Quit => false
+        }
+        assert is_closed
+    }
+}
