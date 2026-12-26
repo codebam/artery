@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/epoll.h>
@@ -28,12 +29,16 @@ typedef struct {
 } TrackedFd;
 
 static TrackedFd g_tracked[MAX_TRACKED_FDS];
+static pthread_mutex_t g_tracked_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void track_fd(int32_t epfd, int32_t fd, uint64_t token) {
+static int32_t track_fd(int32_t epfd, int32_t fd, uint64_t token) {
+    int32_t rc = 0;
+    pthread_mutex_lock(&g_tracked_mu);
     for (int i = 0; i < MAX_TRACKED_FDS; i++) {
         if (g_tracked[i].in_use && g_tracked[i].epfd == epfd && g_tracked[i].fd == fd) {
             g_tracked[i].token = token;
-            return;
+            pthread_mutex_unlock(&g_tracked_mu);
+            return 0;
         }
     }
     for (int i = 0; i < MAX_TRACKED_FDS; i++) {
@@ -42,35 +47,47 @@ static void track_fd(int32_t epfd, int32_t fd, uint64_t token) {
             g_tracked[i].epfd = epfd;
             g_tracked[i].fd = fd;
             g_tracked[i].token = token;
-            return;
+            pthread_mutex_unlock(&g_tracked_mu);
+            return 0;
         }
     }
+    rc = -ENOSPC;
+    pthread_mutex_unlock(&g_tracked_mu);
+    return rc;
 }
 
 static void untrack_fd(int32_t epfd, int32_t fd) {
+    pthread_mutex_lock(&g_tracked_mu);
     for (int i = 0; i < MAX_TRACKED_FDS; i++) {
         if (g_tracked[i].in_use && g_tracked[i].epfd == epfd && g_tracked[i].fd == fd) {
             g_tracked[i].in_use = 0;
-            return;
+            break;
         }
     }
+    pthread_mutex_unlock(&g_tracked_mu);
 }
 
 static int32_t lookup_fd(int32_t epfd, uint64_t token) {
+    int32_t fd = -1;
+    pthread_mutex_lock(&g_tracked_mu);
     for (int i = 0; i < MAX_TRACKED_FDS; i++) {
         if (g_tracked[i].in_use && g_tracked[i].epfd == epfd && g_tracked[i].token == token) {
-            return g_tracked[i].fd;
+            fd = g_tracked[i].fd;
+            break;
         }
     }
-    return -1;
+    pthread_mutex_unlock(&g_tracked_mu);
+    return fd;
 }
 
 static void untrack_epfd(int32_t epfd) {
+    pthread_mutex_lock(&g_tracked_mu);
     for (int i = 0; i < MAX_TRACKED_FDS; i++) {
         if (g_tracked[i].in_use && g_tracked[i].epfd == epfd) {
             g_tracked[i].in_use = 0;
         }
     }
+    pthread_mutex_unlock(&g_tracked_mu);
 }
 
 static uint32_t mask_to_epoll(uint32_t mask) {
@@ -113,7 +130,11 @@ int32_t vein_loop_epoll_add(int32_t epfd, int32_t fd, uint32_t mask, uint64_t to
     if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) != 0) {
         return -errno;
     }
-    track_fd(epfd, fd, token);
+    int32_t rc = track_fd(epfd, fd, token);
+    if (rc != 0) {
+        (void)epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+        return rc;
+    }
     return 0;
 }
 
@@ -126,8 +147,7 @@ int32_t vein_loop_epoll_mod(int32_t epfd, int32_t fd, uint32_t mask, uint64_t to
     if (epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &ev) != 0) {
         return -errno;
     }
-    track_fd(epfd, fd, token);
-    return 0;
+    return track_fd(epfd, fd, token);
 }
 
 int32_t vein_loop_epoll_del(int32_t epfd, int32_t fd) {
@@ -176,7 +196,10 @@ int32_t vein_loop_timer_disarm(int32_t tfd) {
 uint64_t vein_loop_timer_read(int32_t tfd) {
     if (tfd < 0) return 0u;
     uint64_t exp = 0u;
-    ssize_t n = read(tfd, &exp, sizeof(exp));
+    ssize_t n;
+    do {
+        n = read(tfd, &exp, sizeof(exp));
+    } while (n < 0 && errno == EINTR);
     if (n != (ssize_t)sizeof(exp)) {
         return 0u;
     }
@@ -192,13 +215,25 @@ static void fill_sigset(sigset_t *set, uint32_t sig_mask) {
 }
 
 int32_t vein_loop_signal_create(uint32_t sig_mask) {
+    const uint32_t allowed = VEIN_LOOP_SIG_TERM | VEIN_LOOP_SIG_INT |
+                             VEIN_LOOP_SIG_CHLD | VEIN_LOOP_SIG_USR1;
+    if (sig_mask == 0u || (sig_mask & ~allowed) != 0u) {
+        return -EINVAL;
+    }
     sigset_t set;
+    sigset_t oldset;
     fill_sigset(&set, sig_mask);
-    if (sigprocmask(SIG_BLOCK, &set, NULL) != 0) {
-        return -errno;
+    int rc = pthread_sigmask(SIG_BLOCK, &set, &oldset);
+    if (rc != 0) {
+        return -rc;
     }
     int fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
-    return (fd >= 0) ? (int32_t)fd : -errno;
+    if (fd < 0) {
+        int err = errno;
+        (void)pthread_sigmask(SIG_SETMASK, &oldset, NULL);
+        return -err;
+    }
+    return (int32_t)fd;
 }
 
 int32_t vein_loop_signal_read(int32_t sfd) {
@@ -220,7 +255,10 @@ int32_t vein_loop_waker_create(void) {
 int32_t vein_loop_waker_wake(int32_t efd) {
     if (efd < 0) return -EINVAL;
     uint64_t val = 1u;
-    ssize_t n = write(efd, &val, sizeof(val));
+    ssize_t n;
+    do {
+        n = write(efd, &val, sizeof(val));
+    } while (n < 0 && errno == EINTR);
     if (n != (ssize_t)sizeof(val)) {
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
         return (n < 0) ? -errno : -EIO;
@@ -231,7 +269,10 @@ int32_t vein_loop_waker_wake(int32_t efd) {
 uint64_t vein_loop_waker_drain(int32_t efd) {
     if (efd < 0) return 0u;
     uint64_t val = 0u;
-    ssize_t n = read(efd, &val, sizeof(val));
+    ssize_t n;
+    do {
+        n = read(efd, &val, sizeof(val));
+    } while (n < 0 && errno == EINTR);
     if (n != (ssize_t)sizeof(val)) {
         return 0u;
     }
@@ -272,12 +313,12 @@ int32_t vein_loop_poll(
             rec.timer_expirations = vein_loop_timer_read(timer_fd);
             out_events[written++] = rec;
         } else if (signal_fd >= 0 && fd == signal_fd) {
-            int32_t signo = vein_loop_signal_read(signal_fd);
-            while (signo > 0 && written < cap) {
+            while (written < cap) {
+                int32_t signo = vein_loop_signal_read(signal_fd);
+                if (signo <= 0) break;
                 rec.kind = VEIN_LOOP_EV_SIGNAL;
                 rec.signal_no = signo;
                 out_events[written++] = rec;
-                signo = vein_loop_signal_read(signal_fd);
             }
         } else if (wake_fd >= 0 && fd == wake_fd) {
             rec.kind = VEIN_LOOP_EV_WAKE;
@@ -300,6 +341,7 @@ static int create_memfd_internal(const char *name) {
 }
 
 int32_t vein_loop_test_memfd_create(const char *name, uint64_t size_bytes) {
+    if (size_bytes > (uint64_t)INT64_MAX) return -EINVAL;
     int fd = create_memfd_internal(name);
     if (fd < 0) return -errno;
     if (size_bytes > 0) {
@@ -314,6 +356,7 @@ int32_t vein_loop_test_memfd_create(const char *name, uint64_t size_bytes) {
 
 int32_t vein_loop_test_memfd_truncate(int32_t fd, uint64_t new_size_bytes) {
     if (fd < 0) return -EINVAL;
+    if (new_size_bytes > (uint64_t)INT64_MAX) return -EINVAL;
     if (ftruncate(fd, (off_t)new_size_bytes) != 0) {
         return -errno;
     }
@@ -322,6 +365,8 @@ int32_t vein_loop_test_memfd_truncate(int32_t fd, uint64_t new_size_bytes) {
 
 int32_t vein_loop_test_memfd_write(int32_t fd, uint64_t offset, const uint8_t *data, size_t len) {
     if (fd < 0 || (!data && len > 0)) return -EINVAL;
+    if (offset > (uint64_t)INT64_MAX) return -EINVAL;
+    if (len > (size_t)INT32_MAX) len = (size_t)INT32_MAX;
     ssize_t n = pwrite(fd, data, len, (off_t)offset);
     if (n < 0) return -errno;
     return (int32_t)n;
