@@ -67,16 +67,6 @@ pub fn BackgroundEffectState.count_client_effects(s: BackgroundEffectState, clie
     n
 }
 
-priv fn BackgroundEffectState.other_live_rects(s: BackgroundEffectState, skip_idx: u64) -> u64 {
-    let n: u64 = 0u64
-    for j in 0..s.effects.len() {
-        if j != skip_idx && !s.effects[j].inert {
-            n += s.effects[j].rect_count
-        }
-    }
-    n
-}
-
 pub fn BackgroundEffectState.can_add_effect(s: BackgroundEffectState) -> bool {
     s.count_live_effects() < MAX_BG_EFFECTS
 }
@@ -101,15 +91,21 @@ pub fn BackgroundEffectState.set_surface_metrics(
     height: u32,
     region_ops: u64,
     rect_count: u64,
+    region_work: u64,
 ) -> bool {
+    if region_work > MAX_BG_REGION_WORK { return false }
     if !check_bg_effect_bounds(s.count_live_effects(), width, height, region_ops, rect_count) {
         return false
     }
     for i in 0..s.effects.len() {
         if s.effects[i].obj_id == obj_id {
-            if s.other_live_rects(i) + rect_count > MAX_BG_TOTAL_RECTS {
-                return false
-            }
+            // Destroyed surfaces stay inert and can never be reactivated.
+            if s.effects[i].inert { return false }
+            // Overflow-safe aggregate check: (total_rects - old_rects) + rect_count <= MAX_BG_RECTS.
+            let old_rects = s.effects[i].rect_count
+            let base_rects = if s.total_rects >= old_rects { s.total_rects - old_rects } else { 0u64 }
+            if base_rects > MAX_BG_RECTS { return false }
+            if rect_count > MAX_BG_RECTS - base_rects { return false }
             s.effects[i].width = width
             s.effects[i].height = height
             s.effects[i].region_ops = region_ops
@@ -131,7 +127,17 @@ pub fn BackgroundEffectState.commit_surface(
 ) needs { vein.VeinSys } {
     let changed = false
     for i in 0..s.effects.len() {
-        if s.effects[i].surface_id != surf_id || s.effects[i].inert { continue }
+        if s.effects[i].surface_id != surf_id { continue }
+        if s.effects[i].inert {
+            // Never activate an inert entry; clear pending state without touching liveness.
+            s.effects[i].has_pending_blur = false
+            s.effects[i].pending_region_obj_id = 0u64
+            s.effects[i].blur_region_id = 0u64
+            s.effects[i].committed_region = .None
+            s.effects[i].rect_count = 0u64
+            s.effects[i].active = false
+            continue
+        }
         if !s.effects[i].has_pending_blur { continue }
         s.effects[i].has_pending_blur = false
         let rid = s.effects[i].pending_region_obj_id
@@ -155,12 +161,19 @@ pub fn BackgroundEffectState.commit_surface(
             break
         }
         if regions.get_view(rid) is .Some(reg) {
+            let old_rects = s.effects[i].rect_count
+            let base_rects = if s.total_rects >= old_rects { s.total_rects - old_rects } else { 0u64 }
+            let exceeds_total = if base_rects > MAX_BG_RECTS {
+                true
+            } else {
+                reg.rects.len() > MAX_BG_RECTS - base_rects
+            }
             if reg.overflowed
                 || reg.op_count > MAX_BG_REGION_OPS
                 || reg.rects.len() > MAX_BG_RECTS
                 || reg.work_count > MAX_BG_REGION_WORK
                 || reg.rects.is_empty()
-                || s.other_live_rects(i) + reg.rects.len() > MAX_BG_TOTAL_RECTS
+                || exceeds_total
             {
                 s.effects[i].blur_region_id = 0u64
                 s.effects[i].committed_region = .None
@@ -576,5 +589,111 @@ test "bg effect commit_surface rejects region owned by a foreign client" {
         vein.VeinSys.wl_close_fd(fd_b)
         vein.VeinSys.wl_close_fd(fd_d)
         vein.VeinSys.wl_display_destroy(disp_id)
+    }
+}
+
+test "bg effect inert entries ignore set_surface_metrics and commit_surface activation" {
+    provide { vein.VeinSys } {
+        let bg = BackgroundEffectState.new()
+        assert bg.handle_event(bgt_get_effect(1u64, 10u64, 50u64, 100u64))
+        bg.on_obj_destroy(100u64)
+        assert bg.effects[0].inert
+        assert !bg.effects[0].active
+
+        // Stale non-zero blur region must not let an inert entry become active.
+        bg.effects[0].blur_region_id = 77u64
+        assert !bg.set_surface_metrics(50u64, 64u32, 64u32, 1u64, 1u64, 1u64)
+        assert !bg.effects[0].active
+        assert bg.effects[0].width == 0u32
+        assert bg.effects[0].rect_count == 0u64
+        assert bg.total_rects == 0u64
+
+        // Pending blur staged on an inert entry clears at commit without activating.
+        let regions: Map<u64, vein.compositor.WlRegion> = Map.new()
+        let reg = vein.compositor.WlRegion.new()
+        reg.add(0i32, 0i32, 32i32, 32i32)
+        regions.insert(88u64, move reg)
+        bg.effects[0].pending_region_obj_id = 88u64
+        bg.effects[0].has_pending_blur = true
+        bg.commit_surface(100u64, regions)
+        assert bg.effects[0].inert
+        assert !bg.effects[0].active
+        assert !bg.effects[0].has_pending_blur
+        assert bg.effects[0].pending_region_obj_id == 0u64
+        assert bg.effects[0].blur_region_id == 0u64
+        assert bg.effects[0].committed_region is .None
+        assert bg.total_rects == 0u64
+    }
+}
+
+test "bg effect set_surface_metrics bounds region_work and aggregate rects" {
+    provide { vein.VeinSys } {
+        let bg = BackgroundEffectState.new()
+        assert bg.handle_event(bgt_get_effect(1u64, 10u64, 50u64, 100u64))
+        assert bg.handle_event(bgt_get_effect(1u64, 11u64, 51u64, 101u64))
+        assert bg.effects.len() == 2u64
+
+        // Per-effect region_work cap rejects values above MAX_BG_REGION_WORK.
+        assert !bg.set_surface_metrics(50u64, 64u32, 64u32, 1u64, 1u64, MAX_BG_REGION_WORK + 1u64)
+        assert bg.effects[0].width == 0u32
+        assert bg.effects[0].rect_count == 0u64
+        assert bg.set_surface_metrics(50u64, 64u32, 64u32, 1u64, 700u64, MAX_BG_REGION_WORK)
+        assert bg.effects[0].rect_count == 700u64
+        assert bg.total_rects == 700u64
+
+        // Aggregate bound across two effects: 700 + 400 > 1024 rejected, 700 + 324 accepted.
+        assert !bg.set_surface_metrics(51u64, 64u32, 64u32, 1u64, 400u64, 1u64)
+        assert bg.effects[1].rect_count == 0u64
+        assert bg.total_rects == 700u64
+        assert bg.set_surface_metrics(51u64, 64u32, 64u32, 1u64, 324u64, 1u64)
+        assert bg.total_rects == MAX_BG_RECTS
+        assert bg.total_rects <= MAX_BG_RECTS
+
+        // Shrinking one effect frees headroom for the other.
+        assert bg.set_surface_metrics(50u64, 64u32, 64u32, 1u64, 100u64, 1u64)
+        assert bg.total_rects == 424u64
+        assert bg.set_surface_metrics(51u64, 64u32, 64u32, 1u64, 600u64, 1u64)
+        assert bg.total_rects == 700u64
+        assert bg.total_rects <= MAX_BG_RECTS
+    }
+}
+
+test "bg effect commit_surface enforces aggregate MAX_BG_RECTS across two effects" {
+    provide { vein.VeinSys } {
+        let bg = BackgroundEffectState.new()
+        let regions: Map<u64, vein.compositor.WlRegion> = Map.new()
+        let r1 = vein.compositor.WlRegion.new()
+        for i in 0..700u64 {
+            r1.rects.push(vein.util.RectI32.new(0i32, i.to_i32(), 8i32, 1i32))
+        }
+        r1.op_count = 1u64
+        r1.work_count = 700u64
+        let r2 = vein.compositor.WlRegion.new()
+        for i in 0..400u64 {
+            r2.rects.push(vein.util.RectI32.new(0i32, i.to_i32(), 8i32, 1i32))
+        }
+        r2.op_count = 1u64
+        r2.work_count = 400u64
+        regions.insert(31u64, move r1)
+        regions.insert(32u64, move r2)
+
+        assert bg.handle_event(bgt_get_effect(1u64, 10u64, 50u64, 100u64))
+        assert bg.handle_event(bgt_get_effect(1u64, 11u64, 51u64, 101u64))
+
+        assert bg.handle_event(bgt_set_region(1u64, 50u64, 31u64))
+        bg.commit_surface(100u64, regions)
+        assert bg.effects[0].active
+        assert bg.effects[0].rect_count == 700u64
+        assert bg.total_rects == 700u64
+
+        // Second effect's 400 rects would push aggregate to 1100 > 1024: drop cleanly.
+        assert bg.handle_event(bgt_set_region(1u64, 51u64, 32u64))
+        bg.commit_surface(101u64, regions)
+        assert !bg.effects[1].active
+        assert bg.effects[1].blur_region_id == 0u64
+        assert bg.effects[1].committed_region is .None
+        assert bg.effects[1].rect_count == 0u64
+        assert bg.total_rects == 700u64
+        assert bg.total_rects <= MAX_BG_RECTS
     }
 }
