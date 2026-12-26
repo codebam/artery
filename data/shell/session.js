@@ -40,7 +40,7 @@ function serialiseNode(node) {
   const children = node.children.map(serialiseNode).filter(Boolean);
   if (children.length === 0) return null;
   return {
-    type: 'split', dir: node.dir, layout: node.layout ?? 'split',
+    type: 'split', dir: node.dir, layout: 'split',
     weight: node.weight ?? 1, active: node.active ?? 0, children,
     ...(node.width !== undefined ? { width: node.width } : {}),
   };
@@ -342,12 +342,13 @@ function firstVersionToken(text) {
 /* A saved number only becomes layout state if it is a finite number; NaN and
  * Infinity parse (1e400 parses to Infinity) and reach the DOM style as a
  * string no layout can recover from. */
+const SESSION_MIN_WEIGHT = 0.15;
+
 function safeSessionWeight(value) {
   if (!Number.isFinite(value) || value <= 0) return 1;
-  /* The floor a divider drag already applies. A restored 0.01 would otherwise
-     let shiftWeightBetween clamp against total - MIN_WEIGHT and write a
-     negative flex-grow on the first drag. */
-  return Math.max(MIN_WEIGHT, Math.min(value, MAX_SESSION_WEIGHT));
+  /* Restored weights stay above a small floor so a stacked column never
+     serialises a zero flex-grow share back into the session file. */
+  return Math.max(SESSION_MIN_WEIGHT, Math.min(value, MAX_SESSION_WEIGHT));
 }
 
 /* Column widths in the scrolling strip are shares of the output, clamped the
@@ -513,7 +514,7 @@ function reviveNode(root, budget = { nodes: 0 }) {
       }
 
       const split = newSplit(node.dir === 'vertical' ? 'vertical' : 'horizontal');
-      split.layout = typeof node.layout === 'string' ? node.layout : 'split';
+      split.layout = 'split';
       split.weight = weight;
       frame.split = split;
       frame.active = Number.isInteger(node.active) && node.active >= 0 ? node.active : 0;
@@ -638,7 +639,11 @@ function restoreSessionImpl(text) {
     if (revived && revived.type === 'split' && revived.children.length === 0) {
       revived = null;
     }
-    if (revived) workspaces.set(workspace, revived);
+    if (revived) {
+      workspaces.set(workspace, revived);
+      normaliseForLayout(workspace);
+      treeGeneration++;
+    }
   });
   floatSlots = (Array.isArray(saved.floating) ? saved.floating : [])
     .slice(0, MAX_SESSION_NODES)
@@ -796,29 +801,12 @@ function moveViewToWorkspace(id, n) {
     floating.workspace = n;
   } else {
     removeLeaf(id);
-    /* Arriving on a workspace whose only window is a group joins that group,
-       when the rule asks for it — Hyprland's `group:group_on_movetoworkspace`,
-       which is what makes a move into a workspace holding one tabbed container
-       become another tab of it rather than a window beside it. */
-    const arriving = workspaceRoot(n);
-    const visible = visibleLeaves(arriving)
-      .filter((leaf) => views.has(leaf.id) && !isMinimized(leaf.id));
-    const only = visible.length === 1 ? findLeaf(visible[0].id) : null;
-    if (groupOnMoveToWorkspaceEnabled === true && only
-        && isGroup(only.parent) && !only.parent.locked) {
-      const group = only.parent;
-      group.children.push(newLeaf(id));
-      group.active = group.children.length - 1;
-      treeGeneration++;
-    } else if (layoutModeOf(n) === 'scrolling') {
-      const root = workspaceRoot(n);
-      root.dir = 'horizontal';
-      const leaf = newLeaf(id);
-      leaf.width = COLUMN_WIDTHS[1];
-      root.children.push(leaf);
-    } else {
-      workspaceRoot(n).children.push(newLeaf(id));
-    }
+    /* Arriving on a workspace lands as a new column at the end of its strip. */
+    const root = workspaceRoot(n);
+    root.dir = 'horizontal';
+    const leaf = newLeaf(id);
+    leaf.width = COLUMN_WIDTHS[1];
+    root.children.push(leaf);
   }
 
   /* Fullscreen is recorded per workspace, so it has to travel with the window.
