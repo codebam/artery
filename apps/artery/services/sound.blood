@@ -9,6 +9,8 @@ pub const MAX_DECODED_SAMPLES: u64 = DECODED_BUDGET_BYTES / 4
 pub const MAX_QUEUED_SOUNDS: u64 = 16
 pub const MAX_WAV_CHANNELS: u32 = 32
 pub const MAX_WAV_RATE: u32 = 384_000
+pub const MIN_WAV_RATE: u32 = 1_000
+pub const MAX_CACHE_ENTRIES: u64 = 128
 pub const AUDIO_FORMAT_F32LE: i32 = 0
 pub const AUDIO_FORMAT_S16LE: i32 = 1
 
@@ -107,15 +109,26 @@ pub fn decode_wav(bytes: [u8], max_samples: u64) -> PcmAudio fails { SoundError 
     if channels > MAX_WAV_CHANNELS {
         fail SoundError { message: "wav channel count exceeds cap" }
     }
-    if rate > MAX_WAV_RATE {
-        fail SoundError { message: "wav sample rate exceeds cap" }
+    if rate < MIN_WAV_RATE || rate > MAX_WAV_RATE {
+        fail SoundError { message: "wav sample rate out of range" }
     }
     if audio_format != 1 && audio_format != 3 {
         fail SoundError { message: "unsupported wav format tag" }
     }
-    let bytes_per_sample = (bits / 8).to_u64()
-    if bytes_per_sample == 0 || (bits % 8) != 0 {
+    if (bits % 8) != 0 {
         fail SoundError { message: "invalid wav bit depth" }
+    }
+    let supported_bits = if audio_format == 1 {
+        bits == 8 || bits == 16 || bits == 24 || bits == 32
+    } else {
+        bits == 32
+    }
+    if !supported_bits {
+        fail SoundError { message: "unsupported wav bit depth" }
+    }
+    let bytes_per_sample = (bits / 8).to_u64()
+    if bytes_per_sample == 0 || data_len % bytes_per_sample != 0 {
+        fail SoundError { message: "misaligned wav data chunk" }
     }
     let frame_bytes = bytes_per_sample * channels.to_u64()
     if frame_bytes == 0 || data_len % frame_bytes != 0 {
@@ -208,7 +221,7 @@ pub fn SoundCache.insert(mut c: SoundCache, path: str, pcm: PcmAudio) {
         c.order.retain { k => k != path }
     }
     let drop_n: u64 = 0
-    while c.bytes > c.budget - cost && drop_n < c.order.len() {
+    while (c.bytes > c.budget - cost || c.entries.len() >= MAX_CACHE_ENTRIES) && drop_n < c.order.len() {
         let oldest = c.order[drop_n]
         drop_n += 1
         if c.entries.remove(oldest) is .Some(gone) {
@@ -251,19 +264,25 @@ pub fn find_sound_in(dirs: [str], theme: str, name: str) -> Option<str> needs { 
     if !safe_sound_name(name) { return .None }
     let exts: [str; 3] = ["oga", "ogg", "wav"]
     let themes: [str; 2] = [theme.clone(), "freedesktop"]
+    let theme_count: u64 = if theme == "freedesktop" { 1 } else { 2 }
     for base in dirs {
-        for t in themes {
-            if !safe_sound_name(t) { continue }
-            let tdir = std.path.join(base, t)
-            let sdirs: [str; 2] = [std.path.join(tdir, "stereo"), tdir]
-            for sdir in sdirs {
-                for ext in exts {
-                    let cand = std.path.join(sdir, "$name.$ext")
-                    if (try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }) {
-                        return .Some(cand)
+        if base.is_empty() { continue }
+        let ti: u64 = 0
+        while ti < theme_count {
+            let t = themes[ti]
+            if safe_sound_name(t) {
+                let tdir = std.path.join(base, t)
+                let sdirs: [str; 2] = [std.path.join(tdir, "stereo"), tdir]
+                for sdir in sdirs {
+                    for ext in exts {
+                        let cand = std.path.join(sdir, "$name.$ext")
+                        if (try { std.sys.Fs.exists(cand)? } catch { std.sys.IoError { .. } => false }) {
+                            return .Some(cand)
+                        }
                     }
                 }
             }
+            ti += 1
         }
     }
     .None
@@ -279,7 +298,9 @@ pub fn play_pcm(pcm: PcmAudio) -> bool needs { ArteryPwSys } {
     let h = ArteryPwSys.audio_open(pcm.rate, pcm.channels, AUDIO_FORMAT_F32LE)
     if h.is_null() { return false }
     let written = ArteryPwSys.audio_write(h, raw.view_of(), std.ffi.CSize.from_u64(raw.len()))
-    let _ = ArteryPwSys.audio_drain(h)
+    if written >= 0 {
+        let _ = ArteryPwSys.audio_drain(h)
+    }
     ArteryPwSys.audio_destroy(h)
     written >= 0
 }
