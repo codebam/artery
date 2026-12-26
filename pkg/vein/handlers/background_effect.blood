@@ -3,6 +3,8 @@ namespace vein.handlers
 // ext_background_effect_manager_v1 & ext_background_effect_surface_v1
 // Resource bounds enforced strictly (matching Viewport background_effect.rs):
 pub const MAX_BG_EFFECTS: u64 = 64u64
+pub const MAX_BG_EFFECTS_PER_CLIENT: u64 = 16u64
+pub const MAX_BG_TOTAL_RECTS: u64 = 1024u64
 pub const MAX_BG_TEXELS: u64 = 4194304u64
 pub const MAX_BG_REGION_OPS: u64 = 256u64
 pub const MAX_BG_RECTS: u64 = 1024u64
@@ -49,14 +51,45 @@ pub fn check_bg_effect_bounds(
     true
 }
 
+pub fn BackgroundEffectState.count_live_effects(s: BackgroundEffectState) -> u64 {
+    let n: u64 = 0u64
+    for e in s.effects {
+        if !e.inert { n += 1u64 }
+    }
+    n
+}
+
+pub fn BackgroundEffectState.count_client_effects(s: BackgroundEffectState, client_id: u64) -> u64 {
+    let n: u64 = 0u64
+    for e in s.effects {
+        if !e.inert && e.client_id == client_id { n += 1u64 }
+    }
+    n
+}
+
+priv fn BackgroundEffectState.other_live_rects(s: BackgroundEffectState, skip_idx: u64) -> u64 {
+    let n: u64 = 0u64
+    for j in 0..s.effects.len() {
+        if j != skip_idx && !s.effects[j].inert {
+            n += s.effects[j].rect_count
+        }
+    }
+    n
+}
+
 pub fn BackgroundEffectState.can_add_effect(s: BackgroundEffectState) -> bool {
-    s.effects.len() < MAX_BG_EFFECTS
+    s.count_live_effects() < MAX_BG_EFFECTS
+}
+
+pub fn BackgroundEffectState.can_add_effect_for_client(s: BackgroundEffectState, client_id: u64) -> bool {
+    if s.count_live_effects() >= MAX_BG_EFFECTS { return false }
+    s.count_client_effects(client_id) < MAX_BG_EFFECTS_PER_CLIENT
 }
 
 priv fn BackgroundEffectState.recompute_total_rects(mut s: BackgroundEffectState) {
     let total: u64 = 0u64
     for e in s.effects {
-        total += e.rect_count
+        if !e.inert { total += e.rect_count }
     }
     s.total_rects = total
 }
@@ -69,11 +102,14 @@ pub fn BackgroundEffectState.set_surface_metrics(
     region_ops: u64,
     rect_count: u64,
 ) -> bool {
-    if !check_bg_effect_bounds(s.effects.len(), width, height, region_ops, rect_count) {
+    if !check_bg_effect_bounds(s.count_live_effects(), width, height, region_ops, rect_count) {
         return false
     }
     for i in 0..s.effects.len() {
         if s.effects[i].obj_id == obj_id {
+            if s.other_live_rects(i) + rect_count > MAX_BG_TOTAL_RECTS {
+                return false
+            }
             s.effects[i].width = width
             s.effects[i].height = height
             s.effects[i].region_ops = region_ops
@@ -95,8 +131,8 @@ pub fn BackgroundEffectState.commit_surface(
 ) {
     let changed = false
     for i in 0..s.effects.len() {
-        if s.effects[i].surface_id != surf_id { continue }
-        if !s.effects[i].has_pending_blur { return }
+        if s.effects[i].surface_id != surf_id || s.effects[i].inert { continue }
+        if !s.effects[i].has_pending_blur { continue }
         s.effects[i].has_pending_blur = false
         let rid = s.effects[i].pending_region_obj_id
         changed = true
@@ -114,6 +150,7 @@ pub fn BackgroundEffectState.commit_surface(
                 || reg.rects.len() > MAX_BG_RECTS
                 || reg.work_count > MAX_BG_REGION_WORK
                 || reg.rects.is_empty()
+                || s.other_live_rects(i) + reg.rects.len() > MAX_BG_TOTAL_RECTS
             {
                 s.effects[i].blur_region_id = 0u64
                 s.effects[i].committed_region = .None
@@ -126,6 +163,7 @@ pub fn BackgroundEffectState.commit_surface(
                 s.effects[i].rect_count = reg.rects.len()
                 s.effects[i].committed_region = .Some(reg.clone_region())
                 s.effects[i].active = true
+                s.effects[i].inert = false
             }
         } else {
             // Region object no longer exists: unset cleanly.
@@ -155,9 +193,8 @@ pub fn BackgroundEffectState.effective_blur_rects(
     if texels > MAX_BG_TEXELS { return [] }
     let surf_bounds = vein.util.RectI32.new(0i32, 0i32, surface_w, surface_h)
     for i in 0..s.effects.len() {
-        if i >= MAX_BG_EFFECTS { return [] }
         if s.effects[i].surface_id != surf_id { continue }
-        if !s.effects[i].active || s.effects[i].inert { return [] }
+        if !s.effects[i].active || s.effects[i].inert { continue }
         if s.effects[i].committed_region is .Some(reg) {
             if reg.overflowed
                 || reg.op_count > MAX_BG_REGION_OPS
@@ -213,6 +250,14 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
         )
         return true
     }
+    if r.kind == vein.wl.EV_CLIENT_DISCONNECT {
+        BackgroundEffectState.on_client_disconnect(mut s, r.client_id)
+        return false
+    }
+    if r.kind == vein.wl.EV_OBJ_DESTROY {
+        BackgroundEffectState.on_obj_destroy(mut s, r.obj_id)
+        return false
+    }
     if r.kind != vein.wl.EV_REQUEST {
         return false
     }
@@ -221,7 +266,7 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
         if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT {
             let surf_id = r.args[1].obj_id
             for e in s.effects {
-                if e.surface_id == surf_id {
+                if !e.inert && e.surface_id == surf_id {
                     vein.wl.post_error(
                         r.obj_id,
                         vein.proto.ENUM_EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_BACKGROUND_EFFECT_EXISTS,
@@ -230,10 +275,14 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
                     return true
                 }
             }
-            if !s.can_add_effect() {
+            if !s.can_add_effect_for_client(r.client_id) {
                 vein.VeinSys.wl_post_no_memory(r.client_id)
                 return true
             }
+            // Reclaim inert slots from destroyed wl_surfaces so dead entries never
+            // accumulate ahead of live slots or starve active clients.
+            s.effects.retain { e => !e.inert }
+            s.recompute_total_rects()
             s.effects.push(BackgroundEffectSurface {
                 obj_id: r.new_obj_id,
                 surface_id: surf_id,
@@ -260,6 +309,10 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
             let region_id = r.args[0].obj_id
             for i in 0..s.effects.len() {
                 if s.effects[i].obj_id == r.obj_id {
+                    // Only the owning client may stage blur on its effect object.
+                    if s.effects[i].client_id != r.client_id {
+                        return true
+                    }
                     if s.effects[i].inert {
                         vein.wl.post_error(
                             r.obj_id,
@@ -268,6 +321,14 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
                         )
                         return true
                     }
+                    // Verify region ownership for live Wayland resources (0 unsets blur).
+                    // Synthetic/non-handle IDs report client 0 and are resolved via `regions` at commit.
+                    if region_id != 0u64 {
+                        let reg_client = vein.VeinSys.wl_obj_client(region_id)
+                        if reg_client != 0u64 && reg_client != r.client_id {
+                            return true
+                        }
+                    }
                     // Double-buffered: stage until wl_surface.commit.
                     s.effects[i].pending_region_obj_id = region_id
                     s.effects[i].has_pending_blur = true
@@ -275,6 +336,11 @@ pub fn BackgroundEffectState.handle_event(mut s: BackgroundEffectState, ev: vein
                 }
             }
         } else if r.opcode == vein.proto.REQ_EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY {
+            for e in s.effects {
+                if e.obj_id == r.obj_id && e.client_id != r.client_id {
+                    return true
+                }
+            }
             s.effects.retain { e => e.obj_id != r.obj_id }
             s.recompute_total_rects()
             vein.wl.destroy_resource(r.obj_id)
