@@ -322,8 +322,25 @@ int32_t artery_sys_current_user(char *out_buf, size_t out_cap) {
     return (int32_t)n;
 }
 
+/* Strict PAM service name allowlist: [A-Za-z0-9._-]+ with no ".." substring. */
+static int pam_service_name_valid(const char *service) {
+    if (!service || !service[0] || strstr(service, "..") != NULL) {
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)service; *p; p++) {
+        unsigned char c = *p;
+        if (!((c >= 'A' && c <= 'Z') ||
+              (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') ||
+              c == '.' || c == '_' || c == '-')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int32_t artery_sys_pam_service_exists(const char *service) {
-    if (!service || !service[0]) {
+    if (!pam_service_name_valid(service)) {
         return 0;
     }
     char path[256];
@@ -421,6 +438,15 @@ int32_t artery_pam_async_submit(
     if (!service || !user || !password) {
         return -EINVAL;
     }
+    size_t service_len = strlen(service);
+    size_t user_len = strlen(user);
+    if (service_len >= sizeof(g_pam_async.job_service) ||
+        user_len >= sizeof(g_pam_async.job_user)) {
+        return -ENAMETOOLONG;
+    }
+    if (!pam_service_name_valid(service)) {
+        return -EINVAL;
+    }
     pthread_mutex_lock(&g_pam_async.mu);
     if (g_pam_async.busy || g_pam_async.has_job || g_pam_async.has_result) {
         pthread_mutex_unlock(&g_pam_async.mu);
@@ -447,8 +473,8 @@ int32_t artery_pam_async_submit(
     }
     memcpy(pw_copy, password, pw_len + 1);
     g_pam_async.job_gen = generation;
-    snprintf(g_pam_async.job_service, sizeof(g_pam_async.job_service), "%s", service);
-    snprintf(g_pam_async.job_user, sizeof(g_pam_async.job_user), "%s", user);
+    memcpy(g_pam_async.job_service, service, service_len + 1);
+    memcpy(g_pam_async.job_user, user, user_len + 1);
     g_pam_async.job_password = pw_copy;
     g_pam_async.busy = 1;
     g_pam_async.has_job = 1;
