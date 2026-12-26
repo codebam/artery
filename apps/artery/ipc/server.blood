@@ -7,6 +7,8 @@ pub const HARD_BACKLOG: u64 = 67_108_864
 pub const MAX_DISPATCH_PER_READ: u64 = 32
 pub const MAX_PENDING_IN: u64 = 1_048_576
 pub const STUCK_TIMEOUT_MS: u64 = 5_000
+/// Maximum decoded `session.save` state payload retained in `state.saved_session` (1 MiB).
+pub const MAX_SESSION_SAVE_BYTES: u64 = 1_048_576
 
 /// Connected IPC client tracked by the compositor control socket server.
 pub struct IpcClient {
@@ -267,6 +269,14 @@ priv struct ErrorMsg {
     pub message: str
 }
 
+@derive(std.Json)
+priv struct SessionLockErrorMsg {
+    @std.Json(rename: "type")
+    pub kind: str = "session.lock.error"
+    pub generation: u64
+    pub message: str
+}
+
 priv fn send_err(mut state: artery.state.ArteryState, client_id: u64, context: str, message: str) {
     state.ipc.send_to(client_id, std.json.encode(ErrorMsg { context: context.clone(), message: message.clone() }))
 }
@@ -340,6 +350,54 @@ priv fn validate_session_state_json(s: str) -> bool {
     let raw = std.bytes.of_str(t)
     let cur = std.json.Cursor.new(raw.view_of())
     (cur.opt_u64("version") catch { std.json.Bad { .. } => .None }) == .Some(1u64)
+}
+
+/// Returns `clipboard.history` JSON with only the entry matching `target_id` removed.
+priv fn clipboard_history_without_id(history_json: str, target_id: u64) -> str {
+    let fallback = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+    let parsed = std.json.Value.parse(history_json) catch { std.json.Bad { .. } => return fallback }
+    let entries_val = match artery_ipc.j_get(parsed, "entries") {
+        .Some(v) => v,
+        .None => return fallback,
+    }
+    match entries_val {
+        .List { items } => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"type\":\"clipboard.history\",\"entries\":[")
+            let first = true
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let drop_it = match artery_ipc.j_get(item, "id") {
+                    .Some(iv) => iv.as_u64() == .Some(target_id),
+                    .None => false,
+                }
+                if !drop_it {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str(std.json.Value.encode(item))
+                }
+            }
+            out.push_str("]}")
+            out.to_str() ?? fallback
+        },
+        _ => fallback,
+    }
+}
+
+/// Decodes a JSON string value into `artery_ipc.Secret`, volatile-zeroing intermediate buffers.
+priv fn password_secret_from_json_string(field_raw: [u8]) -> Option<artery_ipc.Secret> {
+    let at: u64 = 0u64
+    let bytes = std.json.get_str_bytes(field_raw, mut at) catch { std.json.Bad { .. } => return .None }
+    let s = bytes.to_str() catch {
+        std.Malformed { .. } => {
+            bytes.zeroize()
+            return .None
+        },
+    }
+    let secret = artery_ipc.Secret.new(s)
+    std.text.zeroize(mut s)
+    bytes.zeroize()
+    .Some(secret)
 }
 
 priv fn validate_bind_chord(chord: str) -> bool {
@@ -659,11 +717,17 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         let id = (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) ?? 0u64
         state.pending_clip_paste_id = .Some(id)
     } else if req_type == "clipboard.forget" {
-        state.pending_clip_forget = true
-        state.clipboard_history_json = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+        if (cur.opt_u64("id") catch { std.json.Bad { .. } => .None }) is .Some(forget_id) {
+            state.clipboard_history_json = clipboard_history_without_id(state.clipboard_history_json, forget_id)
+        } else {
+            state.pending_clip_forget = true
+            state.clipboard_history_json = "{\"type\":\"clipboard.history\",\"entries\":[]}"
+        }
     } else if req_type == "session.save" {
         let st = (cur.opt_str("state") catch { std.json.Bad { .. } => .None }) ?? ""
-        if !validate_session_state_json(st) {
+        if st.len() > MAX_SESSION_SAVE_BYTES {
+            send_err(mut state, client_id, "session.save", "session.save: state exceeds maximum size of $MAX_SESSION_SAVE_BYTES bytes")
+        } else if !validate_session_state_json(st) {
             send_err(mut state, client_id, "session.save", "session.save: state must be a JSON object with version 1")
         } else {
             state.saved_session = .Some(st)
@@ -691,7 +755,17 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
         let d = if state.lock_power.is_drawing() { "true" } else { "false" }
         state.ipc.send_to(client_id, "{\"type\":\"session.lock.state\",\"locked\":$l,\"drawing\":$d,\"generation\":${state.lock_power.lock_generation}}")
     } else if req_type == "session.lock.drawn" {
-        let gen = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) ?? state.lock_power.lock_generation
+        let from_shell = client_id == 0 || is_shell
+        if !from_shell {
+            send_err(mut state, client_id, "session.lock.drawn", "session.lock.drawn: shell only")
+            state.dispatch_client = 0
+            return
+        }
+        let .Some(gen) = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) else {
+            send_err(mut state, client_id, "session.lock.drawn", "session.lock.drawn: missing generation")
+            state.dispatch_client = 0
+            return
+        }
         if !state.lock_power.locked || gen != state.lock_power.lock_generation {
             artery.sys.log_err("the shell says it drew lock $gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
         } else {
@@ -700,16 +774,52 @@ pub fn dispatch_line(mut state: artery.state.ArteryState, client_id: u64, line: 
             state.needs_render = true
         }
     } else if req_type == "session.unlock" {
-        if (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) is .Some(req_gen) {
-            if req_gen != state.lock_power.lock_generation {
-                artery.sys.log_err("a password arrived for lock $req_gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
+        let .Some(req_gen) = (cur.opt_u64("generation") catch { std.json.Bad { .. } => .None }) else {
+            send_err(mut state, client_id, "session.unlock", "session.unlock: missing generation")
+            state.dispatch_client = 0
+            return
+        }
+        if req_gen != state.lock_power.lock_generation || !state.lock_power.locked || !state.lock_power.lock_owned_by_shell {
+            artery.sys.log_err("a password arrived for lock $req_gen, but the current lock is ${state.lock_power.lock_generation}; dropping")
+            state.dispatch_client = 0
+            return
+        }
+        let pw_field = match (cur.get_field("password") catch { std.json.Bad { .. } => .None }) {
+            .Some(fc) => fc,
+            .None => {
+                send_err(mut state, client_id, "session.unlock", "session.unlock: missing password")
                 state.dispatch_client = 0
                 return
-            }
+            },
         }
-        let pw = (cur.opt_str("password") catch { std.json.Bad { .. } => .None }) ?? ""
-        let cur_gen = state.lock_power.lock_generation
-        state.pending_unlock = .Some((cur_gen, pw))
+        let pw_raw = pw_field.raw() catch {
+            std.json.Bad { .. } => {
+                send_err(mut state, client_id, "session.unlock", "session.unlock: invalid password")
+                state.dispatch_client = 0
+                return
+            },
+        }
+        let secret = match password_secret_from_json_string(pw_raw) {
+            .Some(sec) => sec,
+            .None => {
+                send_err(mut state, client_id, "session.unlock", "session.unlock: invalid password")
+                state.dispatch_client = 0
+                return
+            },
+        }
+        // Hand the password to the background PAM worker synchronously (it copies and
+        // zeroizes its own buffer in C), then volatile-zero every str/Secret copy here
+        // instead of parking plaintext in an unzeroized state.pending_unlock string.
+        let plain = secret.expose()
+        let submit_res = state.lock_power.auth.submit_async(req_gen, plain)
+        std.text.zeroize(mut plain)
+        secret.zeroize()
+        if submit_res is .Some(v) {
+            state.ipc.broadcast(std.json.encode(SessionLockErrorMsg {
+                generation: v.generation,
+                message: v.message ?? "authentication failed",
+            }), false)
+        }
     } else if req_type == "workspace.list"
         || req_type.starts_with("notification.")
         || req_type.starts_with("tray.")
@@ -1054,5 +1164,183 @@ test "control_socket launcher list sanitizes apps json and launch string ids" {
         let nlines = take_test_ipc_lines(mut state, 1)
         assert nlines.len() == 1
         assert nlines[0].contains("no such application")
+    }
+}
+
+test "control_socket session lock drawn requires shell and explicit generation" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+        add_test_ipc_client(mut state, 2, true, false)
+        state.lock_session_now()
+        let gen = state.lock_power.lock_generation
+        assert gen > 0
+
+        // Trusted non-shell client cannot spoof lock rendering.
+        dispatch_line(mut state, 2, "{\"type\":\"session.lock.drawn\",\"generation\":$gen}")
+        assert state.lock_power.lock_drawn_generation != gen
+        let non_shell_lines = take_test_ipc_lines(mut state, 2)
+        assert non_shell_lines.len() == 1
+        assert non_shell_lines[0].contains("\"error\"")
+
+        // Shell omitting generation must not fall back to lock_generation.
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock.drawn\"}")
+        assert state.lock_power.lock_drawn_generation != gen
+        let missing_lines = take_test_ipc_lines(mut state, 1)
+        assert missing_lines.len() == 1
+        assert missing_lines[0].contains("\"error\"")
+
+        // Stale/mismatched generation is dropped without marking drawn.
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock.drawn\",\"generation\":${gen + 1}}")
+        assert state.lock_power.lock_drawn_generation != gen
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        // Shell with current generation marks drawn.
+        dispatch_line(mut state, 1, "{\"type\":\"session.lock.drawn\",\"generation\":$gen}")
+        assert state.lock_power.lock_drawn_generation == gen
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        // Internal compositor client (id 0) counts as shell.
+        state.lock_session_now()
+        let gen2 = state.lock_power.lock_generation
+        state.lock_power.lock_drawn_generation = 0
+        dispatch_line(mut state, 0, "{\"type\":\"session.lock.drawn\",\"generation\":$gen2}")
+        assert state.lock_power.lock_drawn_generation == gen2
+    }
+}
+
+test "control_socket session unlock requires explicit generation and zeroizes secret" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        // Unlocked session drops unlock attempts rather than queueing passwords.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":0,\"password\":\"***\"}")
+        assert state.pending_unlock.is_none()
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        state.lock_session_now()
+        let gen = state.lock_power.lock_generation
+
+        // Missing generation is refused and never parked in pending_unlock.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"password\":\"***\"}")
+        assert state.pending_unlock.is_none()
+        let mlines = take_test_ipc_lines(mut state, 1)
+        assert mlines.len() == 1
+        assert mlines[0].contains("\"error\"")
+
+        // Stale generation is dropped before touching PAM.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":${gen + 1},\"password\":\"***\"}")
+        assert state.pending_unlock.is_none()
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+
+        // Missing password or wrong-typed generation is refused cleanly.
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":$gen}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        dispatch_line(mut state, 1, "{\"type\":\"session.unlock\",\"generation\":\"x\",\"password\":\"***\"}")
+        assert take_test_ipc_lines(mut state, 1).len() == 1
+        assert state.pending_unlock.is_none()
+
+        // Secret decoding unescapes into a redacted Secret and zeroizes cleanly.
+        let raw_pw = std.bytes.of_str("\"pa\\\"ss\\n\\t\\u0041\"")
+        let opt = password_secret_from_json_string(raw_pw.view_of())
+        assert opt is .Some(_)
+        let secret = match opt { .Some(v) => v, .None => artery_ipc.Secret.new("") }
+        assert secret.expose() == "pa\"ss\n\tA"
+        assert std.text.show(secret) == "<secret>"
+        secret.zeroize()
+        assert secret.expose().is_empty()
+
+        let raw_bad = std.bytes.of_str("123")
+        assert password_secret_from_json_string(raw_bad.view_of()).is_none()
+
+        // std.text.zeroize wipes an owned str buffer and clears its length.
+        let tmp = std.text.repeat("s3cr3t", 4)
+        std.text.zeroize(mut tmp)
+        assert tmp.is_empty()
+    }
+}
+
+test "control_socket session save enforces size cap and keeps previous layout" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, true)
+
+        let w1 = std.json.Writer.new()
+        w1.begin_object()
+        w1.field_str("type", "session.save")
+        w1.field_str("state", "{\"version\":1,\"probe\":42}")
+        w1.end_object()
+        dispatch_line(mut state, 1, w1.finish())
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert (state.saved_session ?? "") == "{\"version\":1,\"probe\":42}"
+
+        // A valid version-1 object just over the 1 MiB cap is refused before storage.
+        let big_b = std.bytes.Bytes.new()
+        big_b.push_str("{\"version\":1,\"pad\":\"")
+        big_b.push_str(std.text.repeat("x", MAX_SESSION_SAVE_BYTES))
+        big_b.push_str("\"}")
+        let big_state = big_b.to_str()?
+        assert big_state.len() > MAX_SESSION_SAVE_BYTES
+        let w2 = std.json.Writer.new()
+        w2.begin_object()
+        w2.field_str("type", "session.save")
+        w2.field_str("state", big_state)
+        w2.end_object()
+        dispatch_line(mut state, 1, w2.finish())
+        let elines = take_test_ipc_lines(mut state, 1)
+        assert elines.len() == 1
+        assert elines[0].contains("\"error\"")
+        assert elines[0].contains("maximum size")
+        assert (state.saved_session ?? "") == "{\"version\":1,\"probe\":42}"
+
+        // Subsequent normal save still succeeds.
+        let w3 = std.json.Writer.new()
+        w3.begin_object()
+        w3.field_str("type", "session.save")
+        w3.field_str("state", "{\"version\":1,\"probe\":43}")
+        w3.end_object()
+        dispatch_line(mut state, 1, w3.finish())
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        assert (state.saved_session ?? "").contains("43")
+    }
+}
+
+test "control_socket clipboard forget honors optional id instead of wiping all" {
+    provide { artery.sys.ArterySys } {
+        let state = artery.state.ArteryState.new(1920, 1080)
+        add_test_ipc_client(mut state, 1, true, false)
+        add_test_ipc_client(mut state, 2, false, false)
+        state.clipboard_history_json = "{\"type\":\"clipboard.history\",\"entries\":[{\"id\":1,\"text\":\"one\"},{\"id\":2,\"text\":\"two\"},{\"id\":3,\"text\":\"three\"}]}"
+
+        // Untrusted clients still cannot mutate clipboard history.
+        dispatch_line(mut state, 2, "{\"type\":\"clipboard.forget\",\"id\":2}")
+        assert !state.pending_clip_forget
+        assert state.clipboard_history_json.contains("two")
+        assert take_test_ipc_lines(mut state, 2).len() == 1
+
+        // Forgetting one id leaves the other entries intact and queues no full wipe.
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\",\"id\":2}")
+        assert !state.pending_clip_forget
+        assert take_test_ipc_lines(mut state, 1).is_empty()
+        let parsed1 = std.json.Value.parse(state.clipboard_history_json)?
+        let entries1 = parsed1.get("entries")?
+        assert entries1.len() == 2
+        assert !state.clipboard_history_json.contains("two")
+        assert state.clipboard_history_json.contains("one")
+        assert state.clipboard_history_json.contains("three")
+
+        // Unknown id leaves remaining entries intact.
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\",\"id\":999}")
+        assert !state.pending_clip_forget
+        assert state.clipboard_history_json.contains("one")
+        assert state.clipboard_history_json.contains("three")
+
+        // Omitted id still forgets everything.
+        dispatch_line(mut state, 1, "{\"type\":\"clipboard.forget\"}")
+        assert state.pending_clip_forget
+        let parsed2 = std.json.Value.parse(state.clipboard_history_json)?
+        let entries2 = parsed2.get("entries")?
+        assert entries2.len() == 0
     }
 }
