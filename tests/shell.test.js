@@ -1225,39 +1225,57 @@ if (sessionTest) {
       globalThis.__shell.notificationDndForTest === true);
     emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
 
-    /* The version header is shared with the compositor's checker (item 4): a
-     * duplicate top-level `version` key, or a non-integer version token, is
-     * refused here exactly as `check_layout` refuses to write it — even
-     * though `JSON.parse` alone would read them as version 1. The duplicate
-     * `workspaces` case below is this restore's own rule: the checker does
-     * not read that key, but the trees come from it. */
+    /* Version and shape validation runs on the `JSON.parse` result directly:
+     * standard last-wins for duplicate keys and numeric 1 for 1.0/1e0, while
+     * non-objects, wrong versions and non-object `workspaces` are refused. */
     {
       const plant = (state) => {
         globalThis.__shell.views.clear();
+        emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
         emit({ type: 'session.restore', state });
+        return globalThis.__shell.notificationDndForTest;
       };
-      plant('{"version":2,"version":1,"workspaces":{"471":{"type":"leaf","app":"foot"}}}');
-      check('a duplicate "version" key is refused, initial 2 and all',
-        treeLeaves(471) === null);
-      plant('{"version":1,"version":1,"workspaces":{"472":{"type":"leaf","app":"foot"}}}');
-      check('a duplicate "version" key is refused even when both say 1',
-        treeLeaves(472) === null);
-      plant('{"version":1,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
-      check('a duplicate "workspaces" key is refused',
-        treeLeaves(473) === null);
-      plant('{"version":1.0,"workspaces":{"474":{"type":"leaf","app":"foot"}}}');
-      check('a non-integer version token (1.0) is refused',
-        treeLeaves(474) === null);
-      plant('{"version":1e0,"workspaces":{"475":{"type":"leaf","app":"foot"}}}');
-      check('an exponent version token (1e0) is refused',
-        treeLeaves(475) === null);
-      /* And the ordinary document still restores. */
-      plant('{"version":1,"workspaces":{"476":{"type":"leaf","app":"foot"}}}');
-      check('a plain version-1 document still restores',
+      const withDnd = (fields) => JSON.stringify({ notification_dnd: true, ...fields });
+
+      check('a duplicate "version" key takes the last value (2 then 1 restores)',
+        plant('{"version":2,"version":1,"notification_dnd":true,"workspaces":{}}') === true);
+      check('a duplicate "version" key takes the last value (1 then 2 refuses)',
+        plant('{"version":1,"version":2,"notification_dnd":true,"workspaces":{}}') === false);
+      plant('{"version":1,"notification_dnd":true,"workspaces":{},"workspaces":{"473":{"type":"leaf","app":"foot"}}}');
+      check('a duplicate "workspaces" key takes the last object',
+        treeLeaves(473) !== null);
+      globalThis.__shell.workspaces.delete(473);
+
+      check('1.0 and 1e0 parse to integer version 1 and restore',
+        plant('{"version":1.0,"notification_dnd":true,"workspaces":{}}') === true
+          && plant('{"version":1e0,"notification_dnd":true,"workspaces":{}}') === true);
+
+      check('non-object documents are refused',
+        plant('null') === false
+          && plant('[]') === false
+          && plant('42') === false
+          && plant('"hi"') === false);
+      check('missing or non-integer versions are refused',
+        plant(withDnd({ workspaces: {} })) === false
+          && plant(withDnd({ version: '1', workspaces: {} })) === false
+          && plant(withDnd({ version: 1.5, workspaces: {} })) === false
+          && plant(withDnd({ version: 0, workspaces: {} })) === false);
+      check('missing, array or primitive workspaces is refused',
+        plant(withDnd({ version: 1 })) === false
+          && plant(withDnd({ version: 1, workspaces: [] })) === false
+          && plant(withDnd({ version: 1, workspaces: null })) === false
+          && plant(withDnd({ version: 1, workspaces: 'x' })) === false);
+      check('malformed JSON is refused without throwing',
+        plant('{"version":1,"workspaces":') === false);
+
+      /* Restore one real workspace tree cleanly, then drop it so the next
+       * block's foot slots are the only ones available. */
+      emit({ type: 'shell.command', command: 'notifications.dnd', args: ['off'] });
+      globalThis.__shell.views.clear();
+      emit({ type: 'session.restore',
+        state: '{"version":1,"workspaces":{"476":{"type":"leaf","app":"foot"}}}' });
+      check('a plain version-1 workspace tree restores',
         treeLeaves(476) !== null && treeLeaves(476)[0].app === 'foot');
-      /* The 476 slot is a pending foot slot now; the duplicate-slot block
-       * below opens feet that must land in 463's slots, not this one's.
-       * Remove the tree so the next block starts clean. */
       globalThis.__shell.workspaces.delete(476);
     }
 
