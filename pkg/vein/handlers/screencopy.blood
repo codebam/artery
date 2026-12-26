@@ -259,6 +259,24 @@ priv fn ScreencopyState.validate_buffer_for_size(
     let min_bytes = min_stride * h.to_u64()
     if min_bytes == 0u64 || min_bytes > MAX_CAPTURE_BYTES { return false }
 
+    // Fast SHM metadata check: verify real width/height/stride/format before
+    // falling back to the SIGBUS-guarded copy path below.
+    let meta = vein.wl.ShmCopyMeta {
+        width: 0u32,
+        height: 0u32,
+        stride: 0u32,
+        format: 0u32,
+        offset: 0i32,
+        data_len: 0u32,
+    }
+    if vein.VeinSys.wl_shm_buffer_meta(buffer_id, mut meta) == 0i32 {
+        let fmt_ok = meta.format == WL_SHM_FORMAT_ARGB8888 || meta.format == WL_SHM_FORMAT_XRGB8888
+        if meta.width != w || meta.height != h || meta.stride.to_u64() < min_stride || !fmt_ok {
+            return false
+        }
+        if meta.data_len.to_u64() > MAX_CAPTURE_BYTES { return false }
+        return meta.data_len.to_u64() >= (h.to_u64() - 1u64) * meta.stride.to_u64() + min_stride
+    }
     let shm_bytes = vein.VeinSys.wl_shm_buffer_size(buffer_id)
     if shm_bytes > 0u32 {
         let sz = shm_bytes.to_u64()
@@ -453,16 +471,25 @@ pub fn ScreencopyState.complete_wlr_frame_with_flags(
 }
 
 pub fn ScreencopyState.complete_copy_frame(mut s: ScreencopyState, frame_obj: u64, ok: bool, reason: u32, sec: u64, nsec: u32) needs { vein.VeinSys } {
+    // Only complete frames that are still tracked. A stopped or rejected
+    // CREATE_FRAME never enters copy_frames, and completing an already-retired
+    // (tombstoned) frame again must not emit events or clear a session's active
+    // frame. A tracked frame rejected at CAPTURE still gets its FAILED event.
     // Retire the frame in place so undestroyed objects stop counting against
     // MAX_PENDING_CAPTURE_FRAMES(_PER_CLIENT) while keeping `captured` set to
     // reject late ATTACH_BUFFER/CAPTURE requests. Do not remove from the Vec
     // here: artery runtime iterates copy_frames by index while completing.
+    let frame_found = false
     for i in 0..s.copy_frames.len() {
         if s.copy_frames[i].obj_id == frame_obj {
+            frame_found = true
             s.copy_frames[i].captured = true
             s.copy_frames[i].buffer_id = 0u64
             break
         }
+    }
+    if !frame_found {
+        return
     }
     let sess_transform: u32 = vein.proto.ENUM_WL_OUTPUT_TRANSFORM_NORMAL
     let sess_w: u32 = 0u32
@@ -607,6 +634,38 @@ pub fn ScreencopyState.send_cursor_hotspot(mut s: ScreencopyState, cs_obj_id: u6
     }
 }
 
+priv fn ScreencopyState.stop_cursor_sessions_for_source(
+    mut s: ScreencopyState,
+    kind: CaptureSourceKind,
+    target_id: u64,
+) {
+    for i in 0..s.cursor_sessions.len() {
+        let cs = s.cursor_sessions[i]
+        let hit = false
+        for src in s.sources {
+            if src.obj_id != cs.source_obj_id { continue }
+            if src.kind != kind { continue }
+            let resolved = if src.resolved_target_id != 0u64 { src.resolved_target_id } else { src.target_id }
+            if resolved == target_id || src.target_id == target_id {
+                hit = true
+                break
+            }
+        }
+        if !hit && cs.capture_session_obj_id != 0u64 {
+            for sess in s.sessions {
+                if sess.obj_id == cs.capture_session_obj_id && sess.source_kind == kind && sess.target_id == target_id {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit {
+            s.cursor_sessions[i].stopped = true
+            s.cursor_sessions[i].entered = false
+        }
+    }
+}
+
 pub fn ScreencopyState.notify_output_removed(mut s: ScreencopyState, output_id: u64) needs { vein.VeinSys } {
     let keep_wlr: Vec<ScreencopyFrame> = []
     for f in s.wlr_frames {
@@ -639,6 +698,7 @@ pub fn ScreencopyState.notify_output_removed(mut s: ScreencopyState, output_id: 
     if !failed_frames.is_empty() {
         s.copy_frames.retain { f => !failed_frames.contains(f.obj_id) }
     }
+    s.stop_cursor_sessions_for_source(.Output, output_id)
 }
 
 pub fn ScreencopyState.notify_toplevel_closed(mut s: ScreencopyState, window_id: u64) needs { vein.VeinSys } {
@@ -663,6 +723,7 @@ pub fn ScreencopyState.notify_toplevel_closed(mut s: ScreencopyState, window_id:
     if !failed_frames.is_empty() {
         s.copy_frames.retain { f => !failed_frames.contains(f.obj_id) }
     }
+    s.stop_cursor_sessions_for_source(.ForeignToplevel, window_id)
 }
 
 /// Fail all pending screencopy and copy-capture frames when session locks.
@@ -683,6 +744,10 @@ pub fn ScreencopyState.reap_all_on_lock(mut s: ScreencopyState) needs { vein.Vei
     s.copy_frames.clear()
     for sess in mut s.sessions {
         sess.active_frame = 0u64
+    }
+    for i in 0..s.cursor_sessions.len() {
+        s.cursor_sessions[i].stopped = true
+        s.cursor_sessions[i].entered = false
     }
 }
 
@@ -1049,6 +1114,14 @@ pub fn ScreencopyState.handle_event(
             if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY
                 || r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE
             {
+                if r.opcode == vein.proto.REQ_ZWLR_SCREENCOPY_FRAME_V1_COPY_WITH_DAMAGE
+                    && vein.VeinSys.wl_obj_version(r.obj_id) < 2u32
+                {
+                    s.wlr_frames[i].used = true
+                    s.wlr_frames[i].buffer_id = 0u64
+                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
+                    return true
+                }
                 if s.wlr_frames[i].used {
                     vein.wl.post_error(r.obj_id, vein.proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED, "screencopy frame already used")
                     return true
@@ -1059,7 +1132,11 @@ pub fn ScreencopyState.handle_event(
                 let fh = s.wlr_frames[i].height
                 if !s.validate_buffer_for_size(buf_id, fw, fh, false, s.wlr_frames[i].client_id) {
                     s.wlr_frames[i].buffer_id = 0u64
-                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_SCREENCOPY_FRAME_V1_FAILED, [], [])
+                    vein.wl.post_error(
+                        r.obj_id,
+                        vein.proto.ENUM_ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER,
+                        "invalid screencopy buffer",
+                    )
                     return true
                 }
                 s.wlr_frames[i].buffer_id = buf_id
@@ -1218,7 +1295,35 @@ pub fn ScreencopyState.handle_event(
                 }
                 s.cursor_sessions[i].capture_session_obj_id = r.new_obj_id
                 let src_id = s.cursor_sessions[i].source_obj_id
-                let stopped = s.cursor_sessions[i].stopped
+                let cs_stopped = s.cursor_sessions[i].stopped
+                let src_found = false
+                let src_kind: CaptureSourceKind = .Output
+                let src_target: u64 = 0u64
+                let src_alive = false
+                for src in s.sources {
+                    if src.obj_id == src_id {
+                        src_found = true
+                        src_kind = src.kind
+                        src_target = if src.resolved_target_id != 0u64 { src.resolved_target_id } else { src.target_id }
+                        break
+                    }
+                }
+                if src_found {
+                    if src_kind is .Output {
+                        if resolve_output_in_space(src_target, space) is .Some(_info) {
+                            src_alive = true
+                        }
+                    } else {
+                        for win in space.windows {
+                            if win.id == src_target && win.geometry.width > 0i32 && win.geometry.height > 0i32 {
+                                src_alive = true
+                                break
+                            }
+                        }
+                    }
+                }
+                let stopped = cs_stopped || !src_found || !src_alive
+                s.cursor_sessions[i].stopped = stopped
                 s.sessions.push(CopyCaptureSession {
                     obj_id: r.new_obj_id,
                     source_obj_id: src_id,
@@ -1227,8 +1332,8 @@ pub fn ScreencopyState.handle_event(
                     height: s.cursor_height,
                     active_frame: 0u64,
                     client_id: r.client_id,
-                    source_kind: .Output,
-                    target_id: 0u64,
+                    source_kind: src_kind,
+                    target_id: src_target,
                     transform: vein.proto.ENUM_WL_OUTPUT_TRANSFORM_NORMAL,
                     stopped,
                     is_cursor_session: true,
@@ -1274,6 +1379,15 @@ pub fn ScreencopyState.handle_event(
         for i in 0..s.sessions.len() {
             if s.sessions[i].obj_id != r.obj_id || s.sessions[i].client_id != r.client_id { continue }
             if r.opcode == vein.proto.REQ_EXT_IMAGE_COPY_CAPTURE_SESSION_V1_CREATE_FRAME {
+                if s.sessions[i].stopped {
+                    vein.wl.post_event(
+                        r.new_obj_id,
+                        vein.proto.EV_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILED,
+                        [vein.wl.RawArg.uint(vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED)],
+                        [],
+                    )
+                    return true
+                }
                 if s.sessions[i].active_frame != 0u64 {
                     vein.wl.post_error(
                         r.obj_id,
@@ -1343,7 +1457,20 @@ pub fn ScreencopyState.handle_event(
                 let dy = r.args[1].i
                 let dw = r.args[2].i
                 let dh = r.args[3].i
-                if dx < 0i32 || dy < 0i32 || dw <= 0i32 || dh <= 0i32 {
+                let sess_id = s.copy_frames[i].session_obj_id
+                let sess_w: u32 = 0u32
+                let sess_h: u32 = 0u32
+                for si in 0..s.sessions.len() {
+                    if s.sessions[si].obj_id == sess_id {
+                        sess_w = s.sessions[si].width
+                        sess_h = s.sessions[si].height
+                        break
+                    }
+                }
+                if dx < 0i32 || dy < 0i32 || dw <= 0i32 || dh <= 0i32
+                    || dx.to_i64() + dw.to_i64() > sess_w.to_i64()
+                    || dy.to_i64() + dh.to_i64() > sess_h.to_i64()
+                {
                     vein.wl.post_error(
                         r.obj_id,
                         vein.proto.ENUM_EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_INVALID_BUFFER_DAMAGE,
