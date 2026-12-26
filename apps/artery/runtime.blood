@@ -4908,8 +4908,35 @@ priv fn ArteryRuntime.surface_intersects_output(
             if !v.placed || v.box_rect.width <= 0i32 || v.box_rect.height <= 0i32 {
                 return true
             }
-            let r = v.box_rect
-            return r.x < ox + ow && r.x + r.width > ox && r.y < oy + oh && r.y + r.height > oy
+            let rx = v.box_rect.x
+            let ry = v.box_rect.y
+            let rw = v.box_rect.width
+            let rh = v.box_rect.height
+            if v.clip is .Some(cr) {
+                if cr.width <= 0i32 || cr.height <= 0i32 {
+                    // Empty clip (offscreen scrolling column): keep ownership on the view's own output
+                    // rather than falsely intersecting an adjacent monitor its unclipped box_rect crosses.
+                    if !v.output_name.is_empty() {
+                        return v.output_name == o.name
+                    }
+                    if cr.x > 0i32 && rx >= cr.x {
+                        return ox + ow == cr.x
+                    }
+                    return cr.x >= ox && cr.x < ox + ow && cr.y >= oy && cr.y < oy + oh
+                }
+                let x0 = std.num.max(rx, cr.x)
+                let y0 = std.num.max(ry, cr.y)
+                let x1 = std.num.min(rx + rw, cr.x + cr.width)
+                let y1 = std.num.min(ry + rh, cr.y + cr.height)
+                if x1 <= x0 || y1 <= y0 {
+                    return !v.output_name.is_empty() && v.output_name == o.name
+                }
+                rx = x0
+                ry = y0
+                rw = x1 - x0
+                rh = y1 - y0
+            }
+            return rx < ox + ow && rx + rw > ox && ry < oy + oh && ry + rh > oy
         }
     }
     for pi in 0..rt.space.popups.popups.len() {
@@ -7755,12 +7782,13 @@ priv fn ArteryRuntime.sync_views(mut rt: ArteryRuntime, mut state: artery.state.
                             rt.focus_wl_surface(surf_id)
                             rt.refresh_pointer_constraints(mut state)
                         }
-                        let vr_map = state.views.items[vidx].box_rect
-                        rt.sync_surface_outputs(state, surf_id, tl_window_id, vr_map.x, vr_map.y, vr_map.width, vr_map.height)
+                        let (ex, ey, ew, eh) = view_effective_output_rect(state.views.items[vidx], rt.space.outputs.view_of())
+                        rt.sync_surface_outputs(state, surf_id, tl_window_id, ex, ey, ew, eh)
                     }
                     if state.views.items[vidx].placed {
                         let r = state.views.items[vidx].box_rect
-                        rt.sync_surface_outputs(state, surf_id, tl_window_id, r.x, r.y, r.width, r.height)
+                        let (ex, ey, ew, eh) = view_effective_output_rect(state.views.items[vidx], rt.space.outputs.view_of())
+                        rt.sync_surface_outputs(state, surf_id, tl_window_id, ex, ey, ew, eh)
                         if r.width > 0 && r.height > 0 && (rt.links[li].last_cfg_w != r.width || rt.links[li].last_cfg_h != r.height) {
                             rt.links[li].last_cfg_w = r.width
                             rt.links[li].last_cfg_h = r.height
@@ -7853,6 +7881,9 @@ pub fn ArteryRuntime.sync_view_configures(mut rt: ArteryRuntime, state: artery.s
             if v.placed {
                 let r = v.box_rect
                 let wl_wid = rt.links[li].wl_win_id
+                let surf_id = rt.links[li].surface_id
+                let (ex, ey, ew, eh) = view_effective_output_rect(v, rt.space.outputs.view_of())
+                rt.sync_surface_outputs(state, surf_id, wl_wid, ex, ey, ew, eh)
                 if tl_by_win.lookup(wl_wid) is .Some(ti) {
                     let fs_changed = rt.handlers.xdg.toplevels[ti].fullscreen != v.fullscreen
                     let mx_changed = rt.handlers.xdg.toplevels[ti].maximized != v.maximized
@@ -10218,7 +10249,15 @@ pub fn ArteryRuntime.surface_flush_matches_outputs(
             return true
         }
     }
-    false
+    // Never starve unknown or completely offscreen surfaces that intersect no awake DRM output.
+    let intersects_any_awake = for oi in 0..rt.drm_outputs.len() {
+        if rt.drm_outputs[oi].dpms_on && rt.surface_intersects_output(state, surf_id, oi) {
+            break true
+        }
+    } else {
+        false
+    }
+    !intersects_any_awake
 }
 
 /// Fire queued `wl_surface.frame` callbacks on the 16ms vblank cadence (avoids
@@ -11783,14 +11822,68 @@ pub fn ArteryRuntime.sync_surface_outputs(
     }
 }
 
+/// Effective logical rectangle for output membership (`wl_surface.enter`/leave,
+/// color output, and vblank callback scoping). Respects `v.clip` so an offscreen
+/// scrolling column clipped to 0 width stays bound to its owning output instead of
+/// falsely entering an adjacent monitor whose coordinates its unclipped `box_rect` crosses.
+priv fn view_effective_output_rect(
+    v: artery.state.views.View,
+    outputs: [vein.desktop.Output],
+) -> (i32, i32, i32, i32) {
+    let bx = v.box_rect.x
+    let by = v.box_rect.y
+    let bw = v.box_rect.width
+    let bh = v.box_rect.height
+    if v.clip is .Some(cr) {
+        if cr.width > 0i32 && cr.height > 0i32 && bw > 0i32 && bh > 0i32 {
+            let x0 = std.num.max(bx, cr.x)
+            let y0 = std.num.max(by, cr.y)
+            let x1 = std.num.min(bx + bw, cr.x + cr.width)
+            let y1 = std.num.min(by + bh, cr.y + cr.height)
+            if x1 > x0 && y1 > y0 {
+                return (x0, y0, x1 - x0, y1 - y0)
+            }
+        }
+        // Clipped completely away (offscreen scrolling column): anchor to owning output.
+        if !v.output_name.is_empty() {
+            for oi in 0..outputs.len() {
+                if outputs[oi].name == v.output_name {
+                    let lr = outputs[oi].logical_rect()
+                    return (lr.x, lr.y, 1i32, 1i32)
+                }
+            }
+        }
+        if cr.x > 0i32 && bx >= cr.x {
+            for oi in 0..outputs.len() {
+                let lr = outputs[oi].logical_rect()
+                if lr.x + lr.width == cr.x {
+                    return (lr.x, lr.y, 1i32, 1i32)
+                }
+            }
+        }
+        for oi in 0..outputs.len() {
+            let lr = outputs[oi].logical_rect()
+            if cr.x >= lr.x && cr.x < lr.x + lr.width && cr.y >= lr.y && cr.y < lr.y + lr.height {
+                return (lr.x, lr.y, 1i32, 1i32)
+            }
+        }
+        if !outputs.is_empty() {
+            let lr0 = outputs[0].logical_rect()
+            return (lr0.x, lr0.y, 1i32, 1i32)
+        }
+        return (0i32, 0i32, 0i32, 0i32)
+    }
+    (bx, by, bw, bh)
+}
+
 pub fn ArteryRuntime.sync_all_view_outputs(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { vein.VeinSys } {
     for li in 0..rt.links.len() {
         let vid = rt.links[li].view_id
         let surf_id = rt.links[li].surface_id
         let wl_win_id = rt.links[li].wl_win_id
         if state.views.find_index(vid) is .Some(vidx) {
-            let r = state.views.items[vidx].box_rect
-            rt.sync_surface_outputs(state, surf_id, wl_win_id, r.x, r.y, r.width, r.height)
+            let (ex, ey, ew, eh) = view_effective_output_rect(state.views.items[vidx], rt.space.outputs.view_of())
+            rt.sync_surface_outputs(state, surf_id, wl_win_id, ex, ey, ew, eh)
         }
     }
     for lmi in 0..rt.space.layer_maps.len() {
@@ -15065,6 +15158,33 @@ test "frame callback and fifo flush output scoping targets only flipped outputs"
         assert rt.surface_flush_matches_outputs(state, 51u64, [1u64])
         let empty_filter: Vec<u64> = []
         assert rt.surface_flush_matches_outputs(state, 50u64, empty_filter.view_of())
+
+        // Offscreen scrolling column on DP-1 whose unclipped box_rect crosses into DP-2
+        // with an empty clip must stay bound to DP-1 and flush on DP-1's flip (not DP-2).
+        let out2 = vein.desktop.Output.new(
+            22u64, "DP-2", "Artery", "DP-2", "0002",
+            508i32, 286i32, 1920i32, 1080i32, 60000i32
+        )
+        out2.x = 1920i32
+        rt.space.outputs[0].id = 11u64
+        rt.space.outputs[0].name = "DP-1"
+        rt.space.add_output(move out2)
+        let off_vid = state.views.insert(60u64, false, .None)
+        if state.views.find_index(off_vid) is .Some(idx) {
+            state.views.items[idx].placed = true
+            state.views.items[idx].output_name = "DP-1"
+            state.views.items[idx].box_rect = artery.state.views.Rect { x: 1920, y: 0, width: 960, height: 1080 }
+            state.views.items[idx].clip = .Some(artery.state.views.Rect { x: 1920, y: 0, width: 0, height: 1080 })
+            let (ex, ey, ew, eh) = view_effective_output_rect(state.views.items[idx], rt.space.outputs.view_of())
+            assert ex == 0i32 && ey == 0i32 && ew == 1i32 && eh == 1i32
+            rt.sync_surface_outputs(state, 60u64, 0u64, ex, ey, ew, eh)
+        }
+        assert rt.surface_flush_matches_outputs(state, 60u64, [0u64])
+        assert !rt.surface_flush_matches_outputs(state, 60u64, [1u64])
+
+        // Unknown surface with no output membership is never starved by single-output flips.
+        assert rt.surface_flush_matches_outputs(state, 9999u64, [0u64])
+
         rt.event_loop.destroy()
         rt.display.destroy()
     }
