@@ -205,8 +205,8 @@ const API_EXPORTS = `
 ({
   formatBytes, showStatusOsd, syncButtons, renderBarModules, syncBarWidgets,
   syncBarRight, renderBarWidgets, barOnScreen, anyBarClockOnScreen,
-  nextClockBoundary, earliestBoundary, nextClockTickAt, renderClocks,
-  nextCalendarMidnight, batteryText, checkLowBattery, batteryTimeRemaining,
+  nextClockBoundary, nextClockTickAt, renderClocks,
+  batteryText, checkLowBattery, batteryTimeRemaining,
   forgetLowBatteryToast, weatherText, weatherDefsOnScreen, weatherKeyActive,
   refreshWeather, armWeatherRefresh, fetchWeather, geocode, weatherLine,
   condition, widgetTitle,
@@ -252,7 +252,6 @@ function createBarSandbox(options = {}) {
     trayItems: [],
     trayMenuOpen: null,
     notificationDndManual: false,
-    calendarOpen: false,
     statusOsdTimer: null,
     statusOsdOutput: null,
     mprisPlayer: null,
@@ -365,14 +364,6 @@ describe('clock helpers and rendering', () => {
     assert.equal(api.nextClockBoundary(999, 1000), 1000);
   });
 
-  it('earliestBoundary handles null and picks the smaller deadline', () => {
-    const { api } = createBarSandbox();
-    assert.equal(api.earliestBoundary(null, 500), 500);
-    assert.equal(api.earliestBoundary(300, 500), 300);
-    assert.equal(api.earliestBoundary(800, 500), 500);
-    assert.equal(api.earliestBoundary(500, 500), 500);
-  });
-
   it('barOnScreen checks element presence, bar-hidden and has-fullscreen', () => {
     const { api } = createBarSandbox();
     assert.equal(api.barOnScreen({ el: null }), false);
@@ -402,27 +393,20 @@ describe('clock helpers and rendering', () => {
     // No clockShowsSeconds / lockIsUp in the context at all.
     assert.equal(typeof sandbox.clockShowsSeconds, 'undefined');
     assert.equal(typeof sandbox.lockIsUp, 'undefined');
-    sandbox.calendarOpen = false;
     assert.equal(api.nextClockTickAt(now), null);
 
     const out = makeBarOutput('DP-1');
     sandbox.outputs.set('DP-1', out);
     assert.equal(api.nextClockTickAt(now), (Math.floor(now / 60000) + 1) * 60000);
 
-    // With clockShowsSeconds present and true -> second boundary.
+    // Bar clock is minute-precision (calendar popup and seconds format dropped).
     sandbox.clockShowsSeconds = () => true;
-    assert.equal(api.nextClockTickAt(now), (Math.floor(now / 1000) + 1) * 1000);
+    assert.equal(api.nextClockTickAt(now), (Math.floor(now / 60000) + 1) * 60000);
 
     // Lock helper present -> minute boundary even with no visible clock.
     sandbox.outputs.clear();
     sandbox.lockIsUp = () => true;
     assert.equal(api.nextClockTickAt(now), (Math.floor(now / 60000) + 1) * 60000);
-
-    // Open calendar picks local midnight when it is the earliest deadline.
-    sandbox.lockIsUp = () => false;
-    sandbox.calendarOpen = true;
-    const midnight = new Date(2026, 11, 26, 0, 0, 0, 0).getTime();
-    assert.equal(api.nextClockTickAt(now), midnight);
   });
 
   it('renderClocks skips missing output.modules and off-screen clocks safely', () => {
@@ -440,7 +424,7 @@ describe('clock helpers and rendering', () => {
     sandbox.outputs.set('vis-a', visibleA);
     sandbox.outputs.set('vis-b', visibleB);
 
-    // refreshCalendarDay and notifyShellExtensionsState absent -> must not throw.
+    // Absent optional globals -> renderClocks must not throw.
     assert.doesNotThrow(() => api.renderClocks());
     assert.equal(missingModules.el.textContent, '');
     assert.equal(hiddenClock.modules.clock.textContent, '');
@@ -1202,7 +1186,7 @@ describe('weather cache, fetch and refresh deadlines', () => {
     assert.equal(api.weatherCache.get('bergen').text, 'OLD');
   });
 
-  it('guards non-finite temperatures and maps WMO 85-86 to snow glyph', () => {
+  it('guards non-finite temperatures and maps codes without glyph to bare temperature', () => {
     const { api } = createBarSandbox();
     for (const bad of [NaN, Infinity, -Infinity, '20', null, undefined]) {
       assert.equal(api.weatherLine(0, bad), '');
@@ -1210,10 +1194,13 @@ describe('weather cache, fetch and refresh deadlines', () => {
     assert.equal(api.weatherLine(0, 21.6), '☀ 22°C');
     assert.equal(api.weatherLine(84, 3), '3°C'); // code without glyph -> bare temperature
 
-    assert.equal(api.condition(85), '❄');
-    assert.equal(api.condition(86), '❄');
-    assert.equal(api.weatherLine(85, -3.2), '❄ -3°C');
-    assert.equal(api.weatherLine(86, 0), '❄ 0°C');
+    // Codes without a dedicated glyph (like 84-86) render temperature only.
+    assert.equal(api.condition(85), '');
+    assert.equal(api.condition(86), '');
+    assert.equal(api.weatherLine(85, -3.2), '-3°C');
+    assert.equal(api.weatherLine(86, 0), '0°C');
+    assert.equal(api.condition(71), '❄');
+    assert.equal(api.weatherLine(71, -3.2), '❄ -3°C');
     assert.equal(api.condition(84), '');
     assert.equal(api.condition(87), '');
   });
