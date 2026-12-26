@@ -86,6 +86,12 @@ pub fn ClipboardPortalState.new() -> ClipboardPortalState {
     std.Default.default()
 }
 
+/// Normalize a MIME type by lowercasing ASCII and removing whitespace so common
+/// `text/plain; charset=UTF-8` variants compare equal to `text/plain;charset=utf-8`.
+priv fn normalize_mime(m: str) -> str {
+    std.text.ascii_lower_str(m).replace(" ", "").replace("\t", "")
+}
+
 /// Select the preferred text MIME type from a remote session's advertised list.
 pub fn clipboard_text_mime(mimes: [str]) -> Option<str> {
     let preferred: Vec<str> = [
@@ -96,8 +102,9 @@ pub fn clipboard_text_mime(mimes: [str]) -> Option<str> {
         "TEXT",
     ]
     for p in preferred {
+        let np = normalize_mime(p)
         for m in mimes {
-            if m == p {
+            if !m.is_empty() && normalize_mime(m) == np {
                 return .Some(m.clone())
             }
         }
@@ -107,10 +114,18 @@ pub fn clipboard_text_mime(mimes: [str]) -> Option<str> {
 
 priv fn bound_mimes(mimes: [str]) -> Vec<str> {
     let out: Vec<str> = []
-    for m in mimes {
+    let raw_cap = MAX_CLIPBOARD_MIMES * 4u64
+    let scan = std.num.min(mimes.len(), raw_cap)
+    for i in 0..scan {
         if out.len() >= MAX_CLIPBOARD_MIMES { break }
+        let m = mimes[i]
         if !m.is_empty() && m.len() <= MAX_CLIPBOARD_MIME_LEN {
-            out.push(m.clone())
+            let dup = for j in 0..out.len() {
+                if out[j] == m { break true }
+            } else { false }
+            if !dup {
+                out.push(m.clone())
+            }
         }
     }
     out
@@ -384,8 +399,12 @@ pub fn ClipboardPortalState.set_selection_at(
     if !clipboard_owner_matches(st, entry, sender) {
         return .Err("caller does not own clipboard session")
     }
+    let had_input = !mimes.is_empty()
     let clean = bound_mimes(mimes.view_of())
     if clean.is_empty() {
+        if had_input {
+            return .Err("invalid clipboard mime types")
+        }
         let was_owner = entry.owns_selection
         entry.owns_selection = false
         entry.mimes = []
@@ -409,15 +428,11 @@ pub fn ClipboardPortalState.set_selection_at(
             transfer_signal: .None,
         })
     }
-    // Supersede any previous outstanding transfer for this session.
-    if st.owners.get_cloned(session_handle) is .Some(prev_serial) {
-        if st.outstanding.remove(prev_serial) is .Some(prev_tr) {
-            if prev_tr.read_fd >= 0i32 {
-                let _ = artery.sys.ArterySys.fd_close(prev_tr.read_fd)
-            }
-            if prev_tr.write_fd >= 0i32 {
-                let _ = artery.sys.ArterySys.fd_close(prev_tr.write_fd)
-            }
+    // Supersede any previous outstanding or in-flight writing transfer for this session.
+    let (_, stale_fds) = st.drop_session_transfers(session_handle)
+    for fd in stale_fds {
+        if fd >= 0i32 {
+            let _ = artery.sys.ArterySys.fd_close(fd)
         }
     }
     entry.owns_selection = true
@@ -606,6 +621,7 @@ pub fn ClipboardPortalState.finish_selection_write(
         let _ = st.owners.remove(session_handle)
         if st.sessions.get_cloned(session_handle) is .Some(entry) {
             entry.owns_selection = false
+            entry.mimes = []
             st.sessions.insert(session_handle.clone(), entry)
         }
     }
@@ -717,10 +733,19 @@ pub fn ClipboardPortalState.on_local_selection_changed(
     signals
 }
 
+/// True for a syntactically valid non-empty D-Bus object path prefix.
+priv fn valid_object_path(p: str) -> bool {
+    !p.is_empty() && p.starts_with("/")
+}
+
 /// Encode `SelectionOwnerChanged(o session_handle, a{sv} options)` signal body.
 pub fn encode_selection_owner_changed(sig: ClipboardOwnerSignal) -> artery_dbus.TlvEncoder {
     let enc = artery_dbus.TlvEncoder.new()
-    enc.push_path(sig.session_handle)
+    if valid_object_path(sig.session_handle) {
+        enc.push_path(sig.session_handle)
+    } else {
+        enc.push_path("/")
+    }
     let opts = artery_dbus.TlvEncoder.new()
     let k1 = artery_dbus.TlvEncoder.new()
     k1.push_str("mime_types")
@@ -746,7 +771,11 @@ pub fn encode_selection_owner_changed(sig: ClipboardOwnerSignal) -> artery_dbus.
 /// Encode `SelectionTransfer(o session_handle, s mime_type, u serial)` signal body.
 pub fn encode_selection_transfer(sig: ClipboardTransferSignal) -> artery_dbus.TlvEncoder {
     let enc = artery_dbus.TlvEncoder.new()
-    enc.push_path(sig.session_handle)
+    if valid_object_path(sig.session_handle) {
+        enc.push_path(sig.session_handle)
+    } else {
+        enc.push_path("/")
+    }
     enc.push_str(sig.mime_type)
     enc.push_u32(sig.serial)
     enc
