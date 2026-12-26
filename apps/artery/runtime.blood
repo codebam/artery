@@ -3859,9 +3859,8 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     rt.evdev_mod_keys = 0u32
                     state.input.modifiers = 0u32
                     state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":false}", false)
-                    for out in mut rt.drm_outputs {
-                        out.tearing_fail_strikes = 0u32
-                        out.tearing_disabled = false
+                    for oi in 0..rt.drm_outputs.len() {
+                        rt.reset_tearing_latch(oi)
                     }
                     if rt.drm is .Some(d) {
                         for out in mut rt.drm_outputs {
@@ -5397,8 +5396,9 @@ pub fn ArteryRuntime.gc_retired_drm_fbs(mut rt: ArteryRuntime) needs { vein.back
 }
 
 /// Returns true only when `output_idx` should allow async tearing page flips:
-/// unlocked, not in overview, no top/overlay layers or overlays covering the output,
-/// and a single fullscreen/sole-covering view requests tearing via `rule_tearing` or
+/// unlocked, not in overview, no top/overlay layers, overlays, XWayland
+/// override-redirect windows, IM popups, or DnD icons covering the output,
+/// and a single fullscreen view requests tearing via `rule_tearing` or
 /// `wp_tearing_control_v1` (`Async`).
 pub fn ArteryRuntime.output_wants_tearing(
     rt: ArteryRuntime,
@@ -5416,6 +5416,22 @@ pub fn ArteryRuntime.output_wants_tearing(
     let oy = o.y.to_i32()
     let ow = o.width.to_i32()
     let oh = o.height.to_i32()
+    if rt.direct_scanout_im_dnd_blocked(state, ox, oy, ow, oh) {
+        return false
+    }
+    if rt.x11wm is .Some(wm_chk) {
+        let or_overlap = for xw in wm_chk.windows {
+            if !xw.mapped || !xw.override_redirect { continue }
+            if xw.x < ox + ow && xw.x + xw.width > ox && xw.y < oy + oh && xw.y + xw.height > oy {
+                break true
+            }
+        } else {
+            false
+        }
+        if or_overlap {
+            return false
+        }
+    }
     for ovi in 0..state.overlays.len() {
         let r = state.overlays[ovi].rect
         if r.x < ox + ow && r.x + r.width > ox && r.y < oy + oh && r.y + r.height > oy {
@@ -5462,8 +5478,7 @@ pub fn ArteryRuntime.output_wants_tearing(
         if v.overview_scaled {
             return false
         }
-        let covers = vx <= ox && vy <= oy && vx + vw >= ox + ow && vy + vh >= oy + oh
-        if !v.fullscreen && !covers {
+        if !v.fullscreen {
             return false
         }
         if v.rule_tearing {
@@ -5475,6 +5490,13 @@ pub fn ArteryRuntime.output_wants_tearing(
         return false
     }
     false
+}
+
+priv fn ArteryRuntime.reset_tearing_latch(mut rt: ArteryRuntime, oi: u64) {
+    if oi < rt.drm_outputs.len() {
+        rt.drm_outputs[oi].tearing_fail_strikes = 0u32
+        rt.drm_outputs[oi].tearing_disabled = false
+    }
 }
 
 /// Attempt a DRM page flip with optional async tearing and a 3-strike driver refusal latch.
@@ -5630,6 +5652,19 @@ priv fn ArteryRuntime.approx_surface_size(rt: ArteryRuntime, surf_id: u64, fallb
     (fallback_w, fallback_h)
 }
 
+priv fn ArteryRuntime.direct_scanout_surface_opaque(rt: ArteryRuntime, surf_id: u64, ow: i32, oh: i32) -> bool {
+    (rt.dmabuf_surface_opaque.get_cloned(surf_id) ?? false)
+        || rt.surface_is_opaque_full(surf_id, ow, oh)
+}
+
+priv fn ArteryRuntime.store_scanout_fb(mut rt: ArteryRuntime, bid: u64, created: u32) {
+    if created != 0u32 {
+        rt.dmabuf_fb_by_buf.insert(bid, created)
+    } else {
+        let _ = rt.dmabuf_fb_by_buf.remove(bid)
+    }
+}
+
 priv fn ArteryRuntime.direct_scanout_im_dnd_blocked(rt: ArteryRuntime, state: artery.state.ArteryState, ox: i32, oy: i32, ow: i32, oh: i32) -> bool {
     for imi in 0..rt.handlers.input_ext.im_popups.len() {
         let imp = rt.handlers.input_ext.im_popups[imi]
@@ -5758,7 +5793,7 @@ priv fn ArteryRuntime.try_direct_scanout_output(
             }
             if !has_subs && gx_chk == 0i32 && gy_chk == 0i32 {
                 if rt.surface_buf_id.get_cloned(v.surface_id) is .Some(bid) {
-                    let is_opq_surf = v.fullscreen || rt.surface_is_opaque_full(v.surface_id, ow, oh)
+                    let is_opq_surf = rt.direct_scanout_surface_opaque(v.surface_id, ow, oh)
                     let fb_id: u32 = match rt.dmabuf_fb_by_buf.get_cloned(bid) {
                         .Some(cached_fb) => cached_fb
                         .None => {
@@ -5802,7 +5837,7 @@ priv fn ArteryRuntime.try_direct_scanout_output(
                                             artery.sys.log_err("drm-trace: direct-addfb bid=$bid fb=$created fmt=$scanout_fmt np=$p_cnt mod0=${p_mods[0]}")
                                         }
                                     }
-                                    rt.dmabuf_fb_by_buf.insert(bid, created)
+                                    rt.store_scanout_fb(bid, created)
                                 } else if rt.drm_trace && rt.drm_trace_count < 16u32 {
                                     rt.drm_trace_count += 1u32
                                     artery.sys.log_err("drm-trace: direct-skip fmt_ok=$fmt_ok opq=$is_opq_surf fmt=${dbuf.format} np=$np db=${dbuf.width}x${dbuf.height}")
@@ -5829,7 +5864,7 @@ priv fn ArteryRuntime.try_direct_scanout_output(
                                 artery.sys.log_err("drm-trace: direct-reject crtc=$o_crtc fb=$fb_id rc=$drc")
                             }
                             d.rm_fb(fb_id)
-                            rt.dmabuf_fb_by_buf.insert(bid, 0u32)
+                            rt.store_scanout_fb(bid, 0u32)
                         }
                     }
                 }
@@ -5924,9 +5959,15 @@ pub fn ArteryRuntime.build_drm_output_frame(
             let eff_op = v.opacity * v.rule_opacity
             let rad = if v.fullscreen || v.square { 0.0f32 } else { state.corner_radius.to_f32() }
             if eff_op >= 0.999f32 && rad == 0.0f32 {
-                let is_opq = (rt.dmabuf_surface_opaque.get_cloned(v.surface_id) ?? false)
+                let alpha_ok = match rt.compositor.surfaces.get_view(v.surface_id) {
+                    .Some(sv) => sv.current.alpha_f64() >= 0.999
+                    .None => true
+                }
+                let is_opq = alpha_ok && (
+                    (rt.dmabuf_surface_opaque.get_cloned(v.surface_id) ?? false)
                     || (rt.find_surface_pixels(v.surface_id) is .Some(pi) && rt.surface_pixels[pi].format == 1u32)
-                    || ((v.fullscreen || rt.surface_is_opaque_full(v.surface_id, ow, oh)) && (rt.dmabuf_surfaces.contains(v.surface_id) || rt.find_surface_pixels(v.surface_id).is_some()))
+                    || rt.surface_is_opaque_full(v.surface_id, ow, oh)
+                )
                 if is_opq {
                     occluder_si = si.to_i64()
                 }
@@ -6207,6 +6248,7 @@ priv fn ArteryRuntime.present_drm_gpu(
                 artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} present_fb failed (rc=$rc); will retry modeset")
             }
             let _ = d.set_dpms(o_conn, o_crtc, true)
+            rt.reset_tearing_latch(oi)
             rt.drm_outputs[oi].dirty = true
             rt.gamma_reapply_after_wake = true
             busy_outputs.push(oi)
@@ -6601,6 +6643,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                     rt.drm_outputs[oi].dirty = false
                     artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS off (rc=$drc)")
                 } else {
+                    rt.reset_tearing_latch(oi)
                     rt.drm_outputs[oi].dirty = true
                     state.needs_render = true
                     rt.xw.cursor_pos_dirty = true
@@ -15060,6 +15103,193 @@ test "popup_screen_rect checks unmapped ancestor, ancestor geometry, and signed 
             }
         }
         assert rt.popup_screen_rect(state, p2) is .None
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "build_drm_output_frame preserves background under translucent fullscreen view" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys } {
+        let display = vein.wl.Display.create()?
+        let comp = vein.compositor.CompositorState.new(0u64)
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-occluder-alpha",
+            space: vein.desktop.Space.new(),
+            compositor: comp,
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 11u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 64u32, height: 64u32, refresh_mhz: 60000i32, name: "OUT-0",
+        })
+        rt.single_pixel_surfaces.insert(500u64, (10u8, 20u8, 30u8, 255u8))
+        let lm = vein.desktop.LayerMap.new(1u64)
+        let ls = vein.desktop.LayerSurface.new(10u64, 500u64, 1u64, .Background, "bg")
+        ls.mapped = true
+        ls.configured_rect = vein.desktop.Rect.new(0i32, 0i32, 64i32, 64i32)
+        lm.layers.push(move ls)
+        rt.space.layer_maps.push(move lm)
+
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+        let v = artery.state.views.View.new(1u32, 600u64, false)
+        v.mapped = true
+        v.visible = true
+        v.fullscreen = true
+        v.box_rect = artery.state.views.Rect { x: 0i32, y: 0i32, width: 64i32, height: 64i32 }
+        state.views.items.push(move v)
+        state.stack_order.push(1u32)
+        rt.single_pixel_surfaces.insert(600u64, (255u8, 0u8, 0u8, 255u8))
+        rt.surface_pixels.push(ShmSurfacePixels {
+            surface_id: 600u64, width: 64u32, height: 64u32, stride: 256u32, format: 0u32,
+            pixels: std.Vec.filled(64u64 * 64u64 * 4u64, 255u8),
+        })
+        rt.dmabuf_surface_opaque.insert(600u64, true)
+
+        // Translucent wl_surface alpha (< 0.999) => opaque format is not enough.
+        let ss = vein.compositor.SurfaceState.new(600u64, 1u64)
+        ss.current.alpha_modifier = 0x8000_0000u32
+        rt.compositor.surfaces.insert(600u64, move ss)
+        let f1 = rt.build_drm_output_frame(state, 0u64, 0i32, 0i32, 64i32, 64i32, false, false, false)
+        assert f1.elements.len() == 2u64
+
+        // Full alpha + opaque format => view culls background layer.
+        let ss2 = vein.compositor.SurfaceState.new(600u64, 1u64)
+        rt.compositor.surfaces.insert(600u64, move ss2)
+        let f2 = rt.build_drm_output_frame(state, 0u64, 0i32, 0i32, 64i32, 64i32, false, false, false)
+        assert f2.elements.len() == 1u64
+
+        // Full alpha but ARGB SHM (format 0) and no opaque region/flag => no cull.
+        rt.dmabuf_surface_opaque.insert(600u64, false)
+        rt.surface_pixels[0].format = 0u32
+        let f3 = rt.build_drm_output_frame(state, 0u64, 0i32, 0i32, 64i32, 64i32, false, false, false)
+        assert f3.elements.len() == 2u64
+
+        // SHM XRGB8888 (format 1) is a real opaque format => culls.
+        rt.surface_pixels[0].format = 1u32
+        let f4 = rt.build_drm_output_frame(state, 0u64, 0i32, 0i32, 64i32, 64i32, false, false, false)
+        assert f4.elements.len() == 1u64
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "output_wants_tearing requires fullscreen and blocks OR IM and DnD" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-tearing-guards",
+            space: vein.desktop.Space.new(),
+            compositor: vein.compositor.CompositorState.new(0u64),
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 11u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 800u32, height: 600u32, refresh_mhz: 60000i32, name: "OUT-0",
+        })
+        let state = artery.state.ArteryState.new(800u32, 600u32)
+        let v = artery.state.views.View.new(1u32, 600u64, false)
+        v.mapped = true
+        v.visible = true
+        v.box_rect = artery.state.views.Rect { x: 0i32, y: 0i32, width: 800i32, height: 600i32 }
+        state.views.items.push(move v)
+        state.stack_order.push(1u32)
+        let st = vein.compositor.SurfaceState.new(600u64, 1u64)
+        st.current.tearing_control = .Async
+        rt.compositor.surfaces.insert(600u64, move st)
+
+        // Covering but not fullscreen => no tearing.
+        assert !rt.output_wants_tearing(state, 0u64)
+        if state.views.find_index(1u32) is .Some(vidx) {
+            state.views.items[vidx].fullscreen = true
+        }
+        assert rt.output_wants_tearing(state, 0u64)
+
+        // IM popup overlapping output blocks tearing.
+        rt.handlers.input_ext.im_popups.push(vein.handlers.ImPopupRecord {
+            obj_id: 900u64, client_id: 1u64, surface_id: 0u64,
+            text_input_rect: vein.util.RectI32.new(100i32, 200i32, 50i32, 20i32),
+        })
+        assert !rt.output_wants_tearing(state, 0u64)
+        rt.handlers.input_ext.im_popups = []
+        assert rt.output_wants_tearing(state, 0u64)
+
+        // Active DnD icon overlapping output blocks tearing.
+        rt.handlers.selection.dnd_active = true
+        rt.handlers.selection.dnd_icon_surface_id = 777u64
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        assert !rt.output_wants_tearing(state, 0u64)
+        rt.handlers.selection.dnd_active = false
+        assert rt.output_wants_tearing(state, 0u64)
+
+        // Overlapping XWayland override-redirect window blocks tearing.
+        let wins: Vec<vein.xwayland.X11WindowState> = []
+        let xw = vein.xwayland.X11WindowState.new(77u32)
+        xw.mapped = true
+        xw.override_redirect = true
+        xw.x = 10i32
+        xw.y = 10i32
+        xw.width = 100i32
+        xw.height = 100i32
+        wins.push(move xw)
+        rt.x11wm = .Some(vein.xwayland.X11Wm {
+            handle: 0u64, root: 1u32, wm_window: 2u32, client_scale: 1i32,
+            publish_xsettings: false, xsettings_serial: 0u32, focus: .None,
+            keyboard_grabbed_win: 0u32, auto_focus_on_map: true, locked: false,
+            windows: move wins,
+            selection: vein.xwayland.SelectionBridgeState.new(),
+            pending_activations: [], pending_parent_changes: [], pending_props_changes: [],
+        })
+        assert !rt.output_wants_tearing(state, 0u64)
+
+        // Wake/modeset reset clears both tearing flags.
+        rt.drm_outputs[0].tearing_disabled = true
+        rt.drm_outputs[0].tearing_fail_strikes = 3u32
+        rt.reset_tearing_latch(0u64)
+        assert !rt.drm_outputs[0].tearing_disabled
+        assert rt.drm_outputs[0].tearing_fail_strikes == 0u32
+
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "direct scanout opacity requires opaque dmabuf or opaque region and avoids caching add_fb failure" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+        let display = vein.wl.Display.create()?
+        let ev_loop = vein.loop.EventLoop.create(false)?
+        let rt = ArteryRuntime {
+            display,
+            socket_name: "wayland-test-scanout-opq",
+            space: vein.desktop.Space.new(),
+            compositor: vein.compositor.CompositorState.new(0u64),
+            handlers: vein.handlers.ProtocolHandlers.new(true),
+            event_loop: ev_loop,
+        }
+        assert !rt.direct_scanout_surface_opaque(700u64, 800i32, 600i32)
+        rt.dmabuf_surface_opaque.insert(701u64, true)
+        assert rt.direct_scanout_surface_opaque(701u64, 800i32, 600i32)
+        rt.dmabuf_surface_opaque.insert(702u64, false)
+        let ss = vein.compositor.SurfaceState.new(702u64, 1u64)
+        ss.current.opaque_region = .Some(vein.compositor.WlRegion.from_rect(vein.util.RectI32.new(0i32, 0i32, 800i32, 600i32)))
+        rt.compositor.surfaces.insert(702u64, move ss)
+        assert rt.direct_scanout_surface_opaque(702u64, 800i32, 600i32)
+
+        // add_fb failure (0) must not be cached permanently.
+        rt.store_scanout_fb(99u64, 0u32)
+        assert rt.dmabuf_fb_by_buf.get_cloned(99u64) is .None
+        rt.store_scanout_fb(99u64, 123u32)
+        assert rt.dmabuf_fb_by_buf.get_cloned(99u64) is .Some(123u32)
+        rt.store_scanout_fb(99u64, 0u32)
+        assert rt.dmabuf_fb_by_buf.get_cloned(99u64) is .None
 
         rt.event_loop.destroy()
         rt.display.destroy()
