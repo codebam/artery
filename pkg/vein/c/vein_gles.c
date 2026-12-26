@@ -1363,6 +1363,100 @@ uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t w
     return mk_h(s->gen, idx);
 }
 
+int32_t vein_gles_update_shm(uint64_t ctx_id, uint64_t tex_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc) {
+    GlesCtx *c = get_ctx(ctx_id);
+    GlesTexSlot *s = get_tex(c, tex_id);
+    if (!c || !s || !pixels || width == 0u || height == 0u) return -1;
+    if (width > (uint32_t)INT32_MAX || height > (uint32_t)INT32_MAX) return -1;
+    if ((uint64_t)stride < (uint64_t)width * 4ull) return -1;
+    if ((uint64_t)(stride / 4u) > (uint64_t)INT32_MAX) return -1;
+    if ((uint64_t)stride * (uint64_t)height > (uint64_t)SIZE_MAX) return -1;
+    // Only update plain 2D SHM textures; never touch EGLImage/dmabuf or external-OES textures.
+    if (s->is_external || s->egl_image != EGL_NO_IMAGE_KHR || s->target != GL_TEXTURE_2D || s->tex == 0u) return -1;
+    if (s->width != (int32_t)width || s->height != (int32_t)height || s->fourcc != fourcc) return -1;
+    if (fourcc != DRM_FORMAT_ARGB8888 && fourcc != DRM_FORMAT_XRGB8888 &&
+        fourcc != DRM_FORMAT_ABGR8888 && fourcc != DRM_FORMAT_XBGR8888) {
+        return -1;
+    }
+    if (vein_gles_make_current(ctx_id) != 0) return -1;
+
+    glBindTexture(GL_TEXTURE_2D, s->tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+    int updated = 0;
+    if ((stride & 3u) == 0u && c->has_bgra_ext &&
+        (fourcc == DRM_FORMAT_ARGB8888 || fourcc == DRM_FORMAT_XRGB8888)) {
+        while (glGetError() != GL_NO_ERROR) {}
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / 4u));
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)width, (GLsizei)height, 0x80E1 /* GL_BGRA_EXT */, GL_UNSIGNED_BYTE, pixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (glGetError() == GL_NO_ERROR) {
+            updated = 1;
+        }
+    } else if ((stride & 3u) == 0u && fourcc == DRM_FORMAT_ABGR8888) {
+        while (glGetError() != GL_NO_ERROR) {}
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(stride / 4u));
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        if (glGetError() == GL_NO_ERROR) {
+            updated = 1;
+        }
+    }
+
+    if (!updated) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        size_t row_bytes = (size_t)width * 4u;
+        if ((size_t)height > SIZE_MAX / row_bytes) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            return -1;
+        }
+        uint8_t *rgba = (uint8_t *)malloc(row_bytes * (size_t)height);
+        if (!rgba) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            return -1;
+        }
+        for (uint32_t y = 0; y < height; y++) {
+            const uint8_t *src = pixels + (size_t)y * (size_t)stride;
+            uint8_t *dst = rgba + (size_t)y * row_bytes;
+            if (fourcc == DRM_FORMAT_ARGB8888) {
+                for (uint32_t x = 0; x < width; x++) {
+                    dst[x*4+0] = src[x*4+2];
+                    dst[x*4+1] = src[x*4+1];
+                    dst[x*4+2] = src[x*4+0];
+                    dst[x*4+3] = src[x*4+3];
+                }
+            } else if (fourcc == DRM_FORMAT_XRGB8888) {
+                for (uint32_t x = 0; x < width; x++) {
+                    dst[x*4+0] = src[x*4+2];
+                    dst[x*4+1] = src[x*4+1];
+                    dst[x*4+2] = src[x*4+0];
+                    dst[x*4+3] = 255u;
+                }
+            } else if (fourcc == DRM_FORMAT_XBGR8888) {
+                for (uint32_t x = 0; x < width; x++) {
+                    dst[x*4+0] = src[x*4+0];
+                    dst[x*4+1] = src[x*4+1];
+                    dst[x*4+2] = src[x*4+2];
+                    dst[x*4+3] = 255u;
+                }
+            } else {
+                memcpy(dst, src, row_bytes);
+            }
+        }
+        while (glGetError() != GL_NO_ERROR) {}
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)width, (GLsizei)height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        GLenum update_err = glGetError();
+        free(rgba);
+        if (update_err != GL_NO_ERROR) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            return -1;
+        }
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return 0;
+}
+
 uint64_t vein_gles_import_dmabuf(uint64_t ctx_id, const VeinGlesDmabuf *desc) {
     GlesCtx *c = get_ctx(ctx_id);
     if (!c || !desc || !c->has_dmabuf_import) return 0u;

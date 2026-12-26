@@ -60,6 +60,8 @@ int32_t  vein_gles_query_dmabuf_formats(
 
 // Textures (SHM & DMA-BUF)
 uint64_t vein_gles_upload_shm(uint64_t ctx_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);
+// Returns 0 on success (in-place glTexSubImage2D update), -1 on dimension/format mismatch or failure.
+int32_t  vein_gles_update_shm(uint64_t ctx_id, uint64_t tex_id, const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);
 uint64_t vein_gles_import_dmabuf(uint64_t ctx_id, const VeinGlesDmabuf *desc);
 void     vein_gles_destroy_texture(uint64_t ctx_id, uint64_t tex_id);
 
