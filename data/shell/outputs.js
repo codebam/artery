@@ -408,9 +408,11 @@ function switchWorkspace(name, n, preferConfiguredOutput = true) {
      before it — sway's workspace_auto_back_and_forth. The same key becomes a
      toggle between two workspaces, which is most of what switching is: you
      were somewhere, you looked at something else, you want to go back, and you
-     should not have to remember where you came from to do it. */
-  if (output.workspace === n && output.previous != null &&
-      output.previous !== n) {
+     should not have to remember where you came from to do it. With the setting
+     off the repeated key is a no-op instead; workspaceBack() still reaches the
+     previous workspace whatever this says. */
+  if (workspaceAutoBackAndForth && output.workspace === n &&
+      output.previous != null && output.previous !== n) {
     n = output.previous;
   }
 
