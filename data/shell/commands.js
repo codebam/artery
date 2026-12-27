@@ -229,6 +229,16 @@ function handleShellCommand(command, args) {
       if (id !== null) setMinimized(id, args[1] === '1', false);
       break;
     }
+    case 'window.floating.set': {
+      const id = parseStrictInt(args[0]);
+      const on = args[1] === '1';
+      if (id !== null && views.has(id) && !isFullscreen(id) && !isMaximized(id)
+          && isFloating(id) !== on) {
+        setFloating(id, on);
+        reapplyWindowRule(id);
+      }
+      break;
+    }
     case 'layout.resize.delta': {
       const id = parseStrictInt(args[0]);
       const dx = parseStrictNumber(args[1]);
@@ -1272,6 +1282,15 @@ function dispatchViewport(message) {
       const view = views.get(message.id);
       if (view) {
         view.parent = Number.isFinite(message.parent) ? message.parent : null;
+        /* A dialog parented after map (xdg-foreign file picker or late set_parent)
+           was initially inserted into the scrolling strip at full column height;
+           float it at its natural size once its parent is known. */
+        if (view.parent !== null && !isFloating(message.id)
+            && !isFullscreen(message.id) && !isMaximized(message.id)) {
+          setFloating(message.id, true);
+          reapplyWindowRule(message.id);
+          saveSession();
+        }
       }
       break;
     }

@@ -219,12 +219,15 @@ function setFloating(id, floating, rect = null) {
        the element a floating window is absolutely positioned inside — not the
        page. Using page coordinates here would offset every dialog on the second
        monitor by the width of the first. */
+    const hasNatural = Number.isFinite(view.naturalWidth) && view.naturalWidth > 0
+      && Number.isFinite(view.naturalHeight) && view.naturalHeight > 0
+      && !(view.naturalWidth <= 1 && view.naturalHeight <= 1);
     const rawWidth = Number.isFinite(rect?.width) && rect.width > 0
       ? rect.width
-      : (Number.isFinite(view.naturalWidth) && view.naturalWidth > 0 ? view.naturalWidth : 640);
+      : (hasNatural ? view.naturalWidth : 640);
     const rawHeight = Number.isFinite(rect?.height) && rect.height > 0
       ? rect.height
-      : (Number.isFinite(view.naturalHeight) && view.naturalHeight > 0 ? view.naturalHeight : 480);
+      : (hasNatural ? view.naturalHeight : 480);
     const minWidth = Math.max(1, view.minWidth || 1);
     const minHeight = Math.max(1, view.minHeight || 1);
     const width = Math.min(area.width, Math.max(rawWidth, minWidth));

@@ -5286,6 +5286,50 @@ emit({ type: 'view.removed', id: 4 });
       !sh.maximizedForTest.has(maxWs) && !sh.maximizedForTest.has(998));
     emit({ type: 'view.removed', id: 1966 });
 
+    /* 2h. Late-parented (xdg-foreign) and late-modal dialogs float at natural size
+     * instead of staying stretched in a full-height scrolling column; 1x1 dummy
+     * initial dimensions fall back to 640x480 rather than a 1px sliver. */
+    emit({
+      type: 'view.added', id: 1967, title: 'parent-browser', app_id: 'chromium-browser',
+      tag: null, output: 'DP-1', min_width: 500, min_height: 87,
+      floating: false, minimized: false, width: 1200, height: 900,
+    });
+    emit({
+      type: 'view.added', id: 1968, title: 'Open File', app_id: 'xdg-desktop-portal-gtk',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 520, height: 360,
+    });
+    check('late-parented dialog starts tiled before view.parent arrives',
+      sh.floatingForTest(1968) === null);
+    emit({ type: 'view.parent', id: 1968, parent: 1967 });
+    const fl1968 = sh.floatingForTest(1968);
+    check('view.parent floats late-parented dialog at its natural dimensions',
+      fl1968 !== null && fl1968.width === 520 && fl1968.height === 360);
+
+    emit({
+      type: 'view.added', id: 1969, title: 'Late Modal', app_id: 'chromium-browser',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: false, minimized: false, width: 420, height: 280,
+    });
+    emit({ type: 'shell.command', command: 'window.floating.set', args: ['1969', '1'] });
+    const fl1969 = sh.floatingForTest(1969);
+    check('window.floating.set floats late modal dialog at natural size',
+      fl1969 !== null && fl1969.width === 420 && fl1969.height === 280);
+
+    emit({
+      type: 'view.added', id: 1971, title: 'Tiny Init Dialog', app_id: 'chromium-browser',
+      tag: null, output: 'DP-1', min_width: 0, min_height: 0,
+      floating: true, minimized: false, width: 1, height: 1,
+    });
+    const fl1971 = sh.floatingForTest(1971);
+    check('1x1 dummy initial dialog dimensions fall back to 640x480 instead of a 1px sliver',
+      fl1971 !== null && fl1971.width === 640 && fl1971.height === 480);
+
+    emit({ type: 'view.removed', id: 1971 });
+    emit({ type: 'view.removed', id: 1969 });
+    emit({ type: 'view.removed', id: 1968 });
+    emit({ type: 'view.removed', id: 1967 });
+
   }
 
   {
