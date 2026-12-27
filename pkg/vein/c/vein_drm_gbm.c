@@ -66,6 +66,9 @@ typedef struct {
     int32_t  last_x;
     int32_t  last_y;
     int32_t  has_pos;
+    uint8_t  vis_state;  // 0 = unknown, 1 = visible, 2 = hidden
+    uint8_t  has_image;  // 1 once pixels + image_sig have been written
+    uint64_t image_sig;
     uint64_t size;
     uint8_t *map;
 } CursorBuf;
@@ -839,6 +842,12 @@ int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_
             if (!slot->flip_pending) slot->flip_pending = 0u;
             slot->modeset_done = 0u;
         }
+        if (rc == 0 && crtc_id != 0u) {
+            for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+                if (ctx->cursor_crtc_set[i] == crtc_id) ctx->cursor_crtc_set[i] = 0u;
+                if (ctx->cursor_bufs[i].crtc_id == crtc_id) ctx->cursor_bufs[i].vis_state = 0u;
+            }
+        }
         return rc;
     }
 
@@ -855,6 +864,12 @@ int32_t vein_drm_set_dpms(uint64_t drm_id, uint32_t connector_id, uint32_t crtc_
     if (slot && rc == 0) {
         slot->flip_pending = 0u;
         slot->modeset_done = 0u;
+    }
+    if (rc == 0 && crtc_id != 0u) {
+        for (uint32_t i = 0; i < VEIN_MAX_DUMB_OUTS; i++) {
+            if (ctx->cursor_crtc_set[i] == crtc_id) ctx->cursor_crtc_set[i] = 0u;
+            if (ctx->cursor_bufs[i].crtc_id == crtc_id) ctx->cursor_bufs[i].vis_state = 0u;
+        }
     }
     return rc;
 }
@@ -1602,6 +1617,40 @@ static int32_t cursor_pos_minus_hot(int32_t pos, int32_t hot) {
     return (int32_t)d;
 }
 
+static uint64_t cursor_image_signature(
+    const uint8_t *bgra,
+    uint32_t width,
+    uint32_t height,
+    uint32_t max_w,
+    uint32_t max_h,
+    int32_t hot_x,
+    int32_t hot_y
+) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint64_t prime = 1099511628211ULL;
+    if (!bgra || width == 0u || height == 0u) {
+        h ^= 1ULL; h *= prime;
+        return h;
+    }
+    uint32_t cw = width < max_w ? width : max_w;
+    uint32_t ch = height < max_h ? height : max_h;
+    uint64_t meta[4] = { (uint64_t)cw, (uint64_t)ch, (uint64_t)(uint32_t)hot_x, (uint64_t)(uint32_t)hot_y };
+    for (int i = 0; i < 4; i++) {
+        h ^= meta[i];
+        h *= prime;
+    }
+    size_t copy_bytes = (size_t)cw * 4u;
+    size_t src_stride = (size_t)width * 4u;
+    for (uint32_t y = 0; y < ch; y++) {
+        const uint8_t *row = bgra + (size_t)y * src_stride;
+        for (size_t x = 0; x < copy_bytes; x++) {
+            h ^= (uint64_t)row[x];
+            h *= prime;
+        }
+    }
+    return h;
+}
+
 int32_t vein_drm_set_cursor_image(
     uint64_t drm_id,
     uint32_t crtc_id,
@@ -1616,6 +1665,11 @@ int32_t vein_drm_set_cursor_image(
     if (bgra && width != 0u && height != 0u && (size_t)width > SIZE_MAX / 4u) return -EINVAL;
     CursorBuf *cb = ensure_crtc_cursor(ctx, crtc_id, NULL);
     if (!cb) return -ENODEV;
+
+    uint64_t sig = cursor_image_signature(bgra, width, height, cb->w, cb->h, hot_x, hot_y);
+    if (cb->has_image && cb->image_sig == sig) {
+        return 0;
+    }
 
     memset(cb->map, 0, (size_t)cb->size);
     if (!bgra || width == 0u || height == 0u) {
@@ -1636,6 +1690,8 @@ int32_t vein_drm_set_cursor_image(
         cb->hot_x = hot_x;
         cb->hot_y = hot_y;
     }
+    cb->has_image = 1u;
+    cb->image_sig = sig;
 
     // Only push drmModeSetCursor2 immediately if the cursor is currently visible on this CRTC;
     // otherwise keep the updated BO ready for the next vein_drm_move_cursor(..., visible=1) call
@@ -1649,9 +1705,11 @@ int32_t vein_drm_set_cursor_image(
     }
     if (rc != 0) {
         cursor_crtc_clear(ctx, crtc_id);
+        cb->vis_state = 0u;
         return -(errno ? errno : EIO);
     }
     cursor_crtc_mark_set(ctx, crtc_id);
+    cb->vis_state = 1u;
     if (cb->has_pos) {
         (void)drmModeMoveCursor(ctx->fd, crtc_id,
             cursor_pos_minus_hot(cb->last_x, cb->hot_x),
@@ -1668,26 +1726,45 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
     if (!cb) return -ENODEV;
     if (created) {
         draw_default_cursor_pixels(cb);
+        cb->has_image = 1u;
+        cb->image_sig = cursor_image_signature(NULL, 0u, 0u, cb->w, cb->h, 0, 0);
     }
     if (!visible) {
+        // Avoid calling drmModeSetCursor(0) on every mouse move for inactive monitors:
+        // on atomic KMS drivers (amdgpu), disabling the cursor plane is a synchronous
+        // commit that stalls until the inactive monitor's vblank (throttling cursor Hz).
+        if (cb->vis_state == 2u && !cursor_crtc_is_set(ctx, crtc_id)) {
+            return 0;
+        }
         cursor_crtc_clear(ctx, crtc_id);
         int crc = drmModeSetCursor(ctx->fd, crtc_id, 0u, 0u, 0u);
-        return crc == 0 ? 0 : drm_neg_err(crc, errno);
+        if (crc == 0) {
+            cb->vis_state = 2u;
+            return 0;
+        }
+        cb->vis_state = 0u;
+        return drm_neg_err(crc, errno);
+    }
+    if (cb->vis_state == 1u && cursor_crtc_is_set(ctx, crtc_id)
+        && cb->has_pos && cb->last_x == x && cb->last_y == y) {
+        return 0;
     }
     cb->last_x = x;
     cb->last_y = y;
     cb->has_pos = 1;
     int32_t mx = cursor_pos_minus_hot(x, cb->hot_x);
     int32_t my = cursor_pos_minus_hot(y, cb->hot_y);
-    if (!cursor_crtc_is_set(ctx, crtc_id)) {
+    if (!cursor_crtc_is_set(ctx, crtc_id) || cb->vis_state != 1u) {
         int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
         if (rc != 0) {
             rc = drmModeSetCursor(ctx->fd, crtc_id, cb->handle, cb->w, cb->h);
         }
         if (rc != 0) {
+            cb->vis_state = 0u;
             return -(errno ? errno : EIO);
         }
         cursor_crtc_mark_set(ctx, crtc_id);
+        cb->vis_state = 1u;
     }
     if (drmModeMoveCursor(ctx->fd, crtc_id, mx, my) != 0) {
         int rc = drmModeSetCursor2(ctx->fd, crtc_id, cb->handle, cb->w, cb->h, cb->hot_x, cb->hot_y);
@@ -1696,13 +1773,17 @@ int32_t vein_drm_move_cursor(uint64_t drm_id, uint32_t crtc_id, int32_t x, int32
         }
         if (rc != 0) {
             cursor_crtc_clear(ctx, crtc_id);
+            cb->vis_state = 0u;
             return -(errno ? errno : EIO);
         }
         cursor_crtc_mark_set(ctx, crtc_id);
+        cb->vis_state = 1u;
         if (drmModeMoveCursor(ctx->fd, crtc_id, mx, my) != 0) {
+            cb->vis_state = 0u;
             return -(errno ? errno : EIO);
         }
     }
+    cb->vis_state = 1u;
     return 0;
 }
 

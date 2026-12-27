@@ -100,6 +100,7 @@ pub struct DrmOutputSlot {
     pub output_id: u64 = 0u64
     pub tearing_fail_strikes: u32 = 0u32
     pub tearing_disabled: bool = false
+    pub presented_once: bool = false
 }
 
 /// Queued surface commit deferred by `wp_fifo_v1.wait_barrier` or `wp_commit_timing_v1`.
@@ -4316,7 +4317,9 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 rt.dispatch_pointer_motion(mut state, cx, cy, last_ptr_tms, now_ms)
             }
             let hw_ok = false
+            let any_on_out = false
             let last_err: i32 = 0i32
+            let locked_cur = state.lock_power.locked || rt.handlers.session_lock.locked
             if rt.drm is .Some(d) {
                 let px_i = cx.to_i32()
                 let py_i = cy.to_i32()
@@ -4327,21 +4330,59 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     let ow = o.width.to_i32()
                     let oh = o.height.to_i32()
                     let on_out = o.dpms_on && !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
+                    if on_out {
+                        any_on_out = true
+                    }
                     let rc = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
                     if rc == 0i32 && on_out {
                         hw_ok = true
+                        // Under VRR (VRR_ENABLED=1) on amdgpu, moving only the hardware cursor
+                        // plane does not trigger a display scanout cycle, leaving the panel at its
+                        // 48-60Hz VRR floor / wallpaper rate. Submit a zero-render front-FB page
+                        // flip on non-fullscreen desktop outputs so the panel scans out cursor
+                        // motion at full refresh rate (e.g. 240Hz) without interfering with
+                        // fullscreen game/video VRR pacing.
+                        if moved_ptr
+                            && o.vrr_active
+                            && !o.dirty
+                            && o.presented_once
+                            && !locked_cur
+                            && rt.drm_wake_retry_until_ms <= now_ms
+                            && o.active_direct_fb == 0u32
+                            && o.pending_direct_fb == 0u32
+                        {
+                            let front_fb = if o.gpu_front == 0u32 { o.gpu_fb_0 } else { o.gpu_fb_1 }
+                            if front_fb != 0u32 {
+                                let out_rect = artery.state.views.Rect { x: ox, y: oy, width: ow, height: oh }
+                                let has_fs = false
+                                for vi in 0..state.views.items.len() {
+                                    let vv = state.views.items[vi]
+                                    if vv.mapped && vv.visible && !vv.minimized && vv.fullscreen
+                                        && artery.state.views.clip_covers(vv.box_rect, out_rect)
+                                    {
+                                        has_fs = true
+                                        break
+                                    }
+                                }
+                                if !has_fs && d.present_fb(o.connector_id, o.crtc_id, o.mode_idx, 0u32) == 0i32 {
+                                    let _ = d.present_fb(o.connector_id, o.crtc_id, o.mode_idx, front_fb)
+                                }
+                            }
+                        }
                     } else if rc != 0i32 && on_out {
                         last_err = rc
                     }
                 }
             }
-            rt.hw_cursor_ok = hw_ok
-            if !hw_ok {
-                if !rt.hw_cursor_warned {
-                    rt.hw_cursor_warned = true
-                    artery.sys.log_err("drm: hw cursor unavailable (rc=$last_err), using software cursor")
+            if any_on_out {
+                rt.hw_cursor_ok = hw_ok
+                if !hw_ok {
+                    if !rt.hw_cursor_warned {
+                        rt.hw_cursor_warned = true
+                        artery.sys.log_err("drm: hw cursor unavailable (rc=$last_err), using software cursor")
+                    }
+                    state.needs_render = true
                 }
-                state.needs_render = true
             }
         }
     }
@@ -6709,6 +6750,7 @@ priv fn ArteryRuntime.present_drm_gpu(
             rt.drm_outputs[oi].gpu_front = back_idx
             rt.drm_outputs[oi].pending_direct_fb = 0u32
             rt.drm_outputs[oi].dirty = false
+            rt.drm_outputs[oi].presented_once = true
             rt.drm_present_err_logged = false
             flipped_outputs.push((oi, o_crtc))
         } else if rc == 1i32 {
@@ -7120,6 +7162,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                 if !want_on {
                     let _ = d.move_cursor(crtc_id, 0i32, 0i32, false)
                     rt.drm_outputs[oi].dirty = false
+                    rt.drm_outputs[oi].presented_once = false
                     artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS off (rc=$drc)")
                 } else {
                     rt.reset_tearing_latch(oi)
