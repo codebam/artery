@@ -676,6 +676,67 @@ resetDesk();
     output.workspace >= 1 && output.workspace <= 9);
 }
 
+/* workspace_auto_back_and_forth gates the same-workspace toggle. Absent is on,
+ * for compatibility with what this shell has always done; false leaves a
+ * repeated switch as a no-op while explicit workspace.back keeps working. */
+{
+  const outs = globalThis.__shell.outputs;
+  const output = outs.get(globalThis.__shell.activeOutput);
+  const base = output.workspace;
+  const other = base === 2 ? 3 : 2;
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('default config switches to the workspace asked for',
+    output.workspace === other);
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('default config toggles back to the previous workspace',
+    output.workspace === base);
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    workspace_auto_back_and_forth: true });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('enabled config switches to the workspace asked for',
+    output.workspace === other);
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('enabled config toggles back to the previous workspace',
+    output.workspace === base);
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    workspace_auto_back_and_forth: false });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('disabled config still switches to the workspace asked for',
+    output.workspace === other);
+  const previousBeforeRepeat = output.previous;
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('disabled same-workspace switch is a no-op',
+    output.workspace === other);
+  check('and leaves the previous workspace history untouched',
+    output.previous === previousBeforeRepeat);
+  emit({ type: 'shell.command', command: 'workspace.back', args: [] });
+  check('explicit previous still works while the toggle is disabled',
+    output.workspace === base);
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    'workspace-auto-back-and-forth': false });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('hyphenated config spelling disables the same-workspace toggle',
+    output.workspace === other);
+  emit({ type: 'shell.command', command: 'workspace.back', args: [] });
+  check('explicit previous still works with the hyphenated spelling',
+    output.workspace === base);
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES,
+    workspace_auto_back_and_forth: true });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  emit({ type: 'shell.command', command: 'workspace.switch', args: [String(other)] });
+  check('reload turning the setting back on restores the toggle',
+    output.workspace === base);
+
+  emit({ type: 'config', layout: mode, rules: HARNESS_RULES });
+}
+
 /* The thumb-button gestures step one workspace on or back, wrapping at the
  * edges — browser back/forward, but for the workspace strip. */
 {

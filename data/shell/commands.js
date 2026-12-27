@@ -1184,6 +1184,14 @@ function applyConfigMessage(message, outputLayoutDuplicateAllowed = false) {
   /* Absent means on, matching the compositor's own default: only an
      explicit false keeps focus on the monitor it is on. */
   focusCrossesOutputs = message.focus_crosses_outputs !== false;
+  /* Whether a repeated switch to the workspace an output already shows goes
+     back to the previous one. Absent means on, as it has always been; only a
+     boolean false turns the gesture off. The hyphenated spelling is sway's own
+     and is accepted directly as well as the canonical underscore key. */
+  const autoBack = message.workspace_auto_back_and_forth !== undefined
+    ? message.workspace_auto_back_and_forth
+    : message['workspace-auto-back-and-forth'];
+  workspaceAutoBackAndForth = autoBack !== false;
   /* Load every explicitly declared extension before selecting one. The
    * initial session/view replay is gated in finishLayoutConfig above.
    *

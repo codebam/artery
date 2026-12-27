@@ -693,6 +693,10 @@ let disabledRuleNames = new Set();
  * it has always done. The compositor honours the same setting for the tiling
  * layout, where it does the directional focus itself. */
 let focusCrossesOutputs = true;
+/* Whether asking for the workspace an output already shows goes back to the
+ * one before it — sway's workspace_auto_back_and_forth. From the config file;
+ * true unless it says otherwise, which is what this shell has always done. */
+let workspaceAutoBackAndForth = true;
 /* Notifications on screen, newest last. The compositor owns the D-Bus side and
  * hands them here; what they look like and how long they stay is the shell's.
  * Each entry carries the output its element was appended to, so drop and
