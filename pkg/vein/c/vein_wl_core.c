@@ -1242,9 +1242,13 @@ static void on_global_bind(struct wl_client *client, void *data, uint32_t versio
             }
             if (bound_ver >= 2u) wl_resource_post_event(res, 2u);
         } else {
-            if (gs->output_id != 0u) {
-                ObjSlot *os = get_obj(oid);
-                if (os) os->output_id = gs->output_id;
+            ObjSlot *os = get_obj(oid);
+            if (os) {
+                if (gs->output_id != 0u) {
+                    os->output_id = gs->output_id;
+                } else if (disp->out_w > 0 && disp->out_h > 0) {
+                    os->output_id = 1u;
+                }
             }
             int32_t ow = disp->out_w > 0 ? disp->out_w : 1920;
             int32_t oh = disp->out_h > 0 ? disp->out_h : 1080;
