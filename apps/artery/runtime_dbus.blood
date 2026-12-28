@@ -27,8 +27,10 @@ pub const SCREENSHOT_MAX_AGE_NS: i64 = 300_000_000_000i64
 pub const SCREENSHOT_REAP_INTERVAL_MS: u64 = 60_000u64
 pub const MAX_CLIPBOARD_BYTES: u64 = 4_194_304u64
 pub const RESTORE_STATE_REL_PATH: str = "viewport/screencast-restore.json"
-pub const PW_NODE_ID_MAX_CHECKS: u32 = 10u32
-pub const PW_NODE_ID_POLL_MS: u32 = 1u32
+/// Bounded async PipeWire node-readiness deadline for a pending portal Start.
+/// The compositor keeps servicing input/IPC while the stream connects; a
+/// still-unready node is cancelled and its handle destroyed at this deadline.
+pub const PW_PENDING_START_TIMEOUT_MS: u64 = 500u64
 /// Maximum SNI IconPixmap entries accepted for a single tray item.
 pub const MAX_PIXMAP_COUNT: u64 = 16u64
 /// Maximum accepted width or height for an SNI IconPixmap entry.
@@ -119,6 +121,43 @@ pub struct PendingConsentPick {
 }
 
 @derive(Copy, Eq)
+pub enum PendingStartDecision {
+    Pending
+    Ready
+    TimedOut
+}
+
+@derive(Copy, Eq)
+pub enum PendingStartKind {
+    ScreenCast
+    RemoteDesktop
+}
+
+/// In-flight portal start waiting for its PipeWire node id to become ready.
+/// Owned by `DbusRuntimeState.pending_screencast_starts` until completion or
+/// cancellation; a terminal transition always drops the handle exactly once.
+pub struct PendingScreencastStart {
+    pub id: u64
+    pub kind: PendingStartKind
+    pub req_path: str
+    pub sess_path: str
+    pub sender: str
+    pub serial: u32
+    pub src: PickSource
+    pub stream: artery.services.ScreencastStream
+    pub cursor_mode: u32
+    pub started_ms: u64
+    pub deadline_ms: u64
+    pub app_id: str = ""
+    pub persist_mode: u32 = 0u32
+    pub token: str = ""
+    pub how: str = ""
+    pub consent_pk: Option<PendingConsentPick> = .None
+    pub user_devices: u32 = 0u32
+    pub clip_allowed: bool = false
+}
+
+@derive(Copy, Eq)
 pub enum PortalInjectedInput {
     PointerMotion { dx: f64, dy: f64 }
     PointerMotionAbsolute { stream_id: u32, x: f64, y: f64 }
@@ -174,6 +213,10 @@ pub struct DbusRuntimeState {
     pub cast_sessions: Map<str, CastSession> = Map.new()
     pub stream_cursor_modes: Map<u32, u32> = Map.new()
     pub pw_streams: Vec<artery.services.ScreencastStream> = []
+    pub pending_screencast_starts: Vec<PendingScreencastStart> = []
+    pub next_pending_start_id: u64 = 1u64
+    pub pending_start_completions: u64 = 0u64
+    pub pending_start_cleanups: u64 = 0u64
     pub cast_buf: Vec<u8> = []
     pub next_pick_id: u32 = 1u32
     pub pending_pick: Option<PendingScreencastPick> = .None
@@ -2228,7 +2271,7 @@ priv fn handle_method_call(
     }
 
     if msg.iface == "org.freedesktop.impl.portal.Request" && msg.member == "Close" {
-        handle_portal_request_close(mut rt, mut state, dc, msg)
+        handle_portal_request_close(mut rt, mut state, dc, msg, now_ms)
         return
     }
 
@@ -2374,6 +2417,12 @@ priv fn handle_portal_session_close(
         return
     }
 
+    // Cancel any in-flight pending start for this session and fail its portal reply.
+    let pending_start_replies = cancel_pending_starts_for_session(mut rt.dbus_state, sess_path, "close", now_ms)
+    for i in 0..pending_start_replies.len() {
+        reply_portal_result_raw(dc, pending_start_replies[i].0, pending_start_replies[i].1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+    }
+
     // ScreenCast stream cleanup.
     let keep_pw: Vec<artery.services.ScreencastStream> = []
     let closed_any = false
@@ -2455,12 +2504,19 @@ priv fn handle_portal_request_close(
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     msg: artery_dbus.DbusMessage,
-) needs { artery_dbus.ArteryDbusSys, std.mem.Arena } {
+    now_ms: u64,
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
     let rpath = msg.path.clone()
     let is_fe = is_authorized_portal_frontend(mut rt, dc, msg.sender)
 
     // 1. Release Inhibit hold matching req_path.
     let _ = release_inhibits_by_req_path(mut rt.dbus_state, mut state, rpath, msg.sender, is_fe)
+
+    // Cancel any in-flight pending start for this request and fail its portal reply.
+    let pending_start_replies = cancel_pending_starts_for_req(mut rt.dbus_state, rpath, msg.sender, is_fe, "request-close", now_ms)
+    for i in 0..pending_start_replies.len() {
+        reply_portal_result_raw(dc, pending_start_replies[i].0, pending_start_replies[i].1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+    }
 
     // 2. Cancel pending ScreenCast pick matching req_path (only when owned by caller or frontend).
     if rt.dbus_state.pending_pick is .Some(pk) {
@@ -2632,6 +2688,12 @@ priv fn cleanup_departed_portal_sessions(
     }
 
     let replies: Vec<(str, u32)> = []
+
+    // Cancel in-flight pending starts owned by the departed peer or a dropped session.
+    let pending_start_replies = cancel_pending_starts_for_departed(mut d, old_owner, all_sess_drop, 0u64)
+    for i in 0..pending_start_replies.len() {
+        replies.push((pending_start_replies[i].0.clone(), pending_start_replies[i].1))
+    }
 
     // Cancel pending ScreenCast source pick owned by the departed peer or dropped session.
     if d.pending_pick is .Some(pk) {
@@ -4042,51 +4104,258 @@ pub fn collect_pick_sources(
     sources
 }
 
-priv fn open_pw_stream_for_source(
-    mut rt: artery.runtime.ArteryRuntime,
-    sess_path: str,
+/// Bounded monotonic deadline for a pending PipeWire stream start.
+pub fn pending_start_deadline(started_ms: u64) -> u64 {
+    if started_ms > std.u64.MAX - PW_PENDING_START_TIMEOUT_MS {
+        std.u64.MAX
+    } else {
+        started_ms + PW_PENDING_START_TIMEOUT_MS
+    }
+}
+
+/// Pure pending-start transition: the monotonic deadline wins over late
+/// readiness at/after the deadline, readiness wins before it, and a zero node
+/// keeps the start pending.
+pub fn pending_start_decision(
+    started_ms: u64,
+    deadline_ms: u64,
+    now_ms: u64,
+    node_id: u32,
+) -> PendingStartDecision {
+    if now_ms < started_ms {
+        return .Pending
+    }
+    if now_ms >= deadline_ms {
+        return .TimedOut
+    }
+    if node_id != 0u32 {
+        return .Ready
+    }
+    .Pending
+}
+
+pub fn has_pending_start_for_session(d: DbusRuntimeState, sess_path: str) -> bool {
+    for i in 0..d.pending_screencast_starts.len() {
+        if d.pending_screencast_starts[i].sess_path == sess_path {
+            return true
+        }
+    }
+    false
+}
+
+/// Create a PipeWire screen-capture stream without blocking or polling.
+priv fn create_pw_stream_for_source(
     src: PickSource,
-    cursor_mode: u32,
-) -> u32 needs { artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
+) -> Option<artery.services.ScreencastStream> needs { artery.services.ArteryPwSys, std.mem.Arena } {
     let chosen_w = if src.width > 0u32 { src.width } else { 1920u32 }
     let chosen_h = if src.height > 0u32 { src.height } else { 1080u32 }
-    let stream_opt = try {
+    try {
         artery.services.ScreencastStream.create("viewport-screencast", chosen_w, chosen_h, 60u32, false)?
     } catch {
         std.Malformed { .. } => .None
     }
-    let pw_node: u32 = 0u32
-    if stream_opt is .Some(st) {
-        // Bounded short readiness polling: one immediate check plus at most
-        // PW_NODE_ID_MAX_CHECKS - 1 one-millisecond sleeps instead of a
-        // 500ms blocking spin so the compositor loop is never stalled.
-        let checks_done: u32 = 0u32
-        while pw_node == 0u32 && checks_done < PW_NODE_ID_MAX_CHECKS {
-            if checks_done > 0u32 {
-                artery.sys.ArterySys.sleep_ms(PW_NODE_ID_POLL_MS)
-            }
-            pw_node = artery.services.ArteryPwSys.video_node_id(st.handle)
-            checks_done += 1u32
-        }
-        if pw_node != 0u32 {
-            st.node_id = pw_node
-            st.session_path = sess_path.clone()
-            st.source_type = src.source_type
-            st.output_name = src.target_name.clone()
-            st.view_id = src.view_id
-            st.src_x = src.src_x
-            st.src_y = src.src_y
-            rt.dbus_state.stream_cursor_modes.insert(pw_node, cursor_mode)
-            rt.dbus_state.pw_streams.push(st)
-        } else {
-            artery.sys.log_err("screencast: PipeWire video_node_id stayed 0 after $checks_done short checks; dropping stream for ${src.target_name}")
-            st.destroy()
-        }
-    } else {
-        artery.sys.log_err("screencast: failed to create PipeWire stream for ${src.target_name}")
-    }
-    pw_node
 }
+
+/// Non-blocking node-readiness probe for a pending start. The cached stream
+/// node_id supports deterministic fake-node unit tests; production probes the
+/// live PipeWire handle only when it is non-null.
+pub fn pending_start_node(entry: PendingScreencastStart) -> u32 needs { artery.services.ArteryPwSys } {
+    if entry.stream.node_id != 0u32 {
+        return entry.stream.node_id
+    }
+    if entry.stream.handle.is_null() {
+        return 0u32
+    }
+    artery.services.ArteryPwSys.video_node_id(entry.stream.handle)
+}
+
+pub fn enqueue_pending_screencast_start(
+    mut rt: artery.runtime.ArteryRuntime,
+    req_path: str,
+    sess_path: str,
+    sender: str,
+    serial: u32,
+    src: PickSource,
+    stream: artery.services.ScreencastStream,
+    cursor_mode: u32,
+    app_id: str,
+    persist_mode: u32,
+    token: str,
+    how: str,
+    now_ms: u64,
+) -> u64 {
+    let id = rt.dbus_state.next_pending_start_id
+    rt.dbus_state.next_pending_start_id = id.saturating_add(1u64)
+    rt.dbus_state.pending_screencast_starts.push(PendingScreencastStart {
+        id,
+        kind: .ScreenCast,
+        req_path: req_path.clone(),
+        sess_path: sess_path.clone(),
+        sender: sender.clone(),
+        serial,
+        src: src.clone(),
+        stream: stream.clone(),
+        cursor_mode,
+        started_ms: now_ms,
+        deadline_ms: pending_start_deadline(now_ms),
+        app_id: app_id.clone(),
+        persist_mode,
+        token: token.clone(),
+        how: how.clone(),
+    })
+    id
+}
+
+pub fn enqueue_pending_remote_consent_start(
+    mut rt: artery.runtime.ArteryRuntime,
+    pk: PendingConsentPick,
+    user_devices: u32,
+    clip_allowed: bool,
+    src: PickSource,
+    stream: artery.services.ScreencastStream,
+    cursor_mode: u32,
+    now_ms: u64,
+) -> u64 {
+    let id = rt.dbus_state.next_pending_start_id
+    rt.dbus_state.next_pending_start_id = id.saturating_add(1u64)
+    rt.dbus_state.pending_screencast_starts.push(PendingScreencastStart {
+        id,
+        kind: .RemoteDesktop,
+        req_path: pk.req_path.clone(),
+        sess_path: pk.sess_path.clone(),
+        sender: pk.sender.clone(),
+        serial: pk.serial,
+        src: src.clone(),
+        stream: stream.clone(),
+        cursor_mode,
+        started_ms: now_ms,
+        deadline_ms: pending_start_deadline(now_ms),
+        consent_pk: .Some(pk.clone()),
+        user_devices,
+        clip_allowed,
+    })
+    id
+}
+
+priv fn attach_pw_stream_to_runtime(
+    mut rt: artery.runtime.ArteryRuntime,
+    stream: artery.services.ScreencastStream,
+    pw_node: u32,
+    sess_path: str,
+    src: PickSource,
+    cursor_mode: u32,
+) {
+    let st = stream.clone()
+    st.node_id = pw_node
+    st.session_path = sess_path.clone()
+    st.source_type = src.source_type
+    st.output_name = src.target_name.clone()
+    st.view_id = src.view_id
+    st.src_x = src.src_x
+    st.src_y = src.src_y
+    rt.dbus_state.stream_cursor_modes.insert(pw_node, cursor_mode)
+    rt.dbus_state.pw_streams.push(st)
+}
+
+/// Drop a pending start exactly once: destroy its PipeWire handle, remove any
+/// queued RemoteDesktop consent, and bump the cleanup counter.
+priv fn drop_pending_start_entry(
+    mut d: DbusRuntimeState,
+    entry: PendingScreencastStart,
+    reason: str,
+    now_ms: u64,
+) -> (str, u32) needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    if entry.kind is .RemoteDesktop {
+        if entry.consent_pk is .Some(pk) {
+            d.rd_portal.pending_consents.retain { c => c.req_path != pk.req_path }
+        }
+    }
+    let st = entry.stream.clone()
+    if !st.handle.is_null() {
+        st.destroy()
+    }
+    d.pending_start_cleanups += 1u64
+    let elapsed = if now_ms > entry.started_ms { now_ms - entry.started_ms } else { 0u64 }
+    artery.sys.log_err("screencast: pending start ${entry.sess_path} cancelled ($reason) after ${elapsed}ms (cleanup #${d.pending_start_cleanups})")
+    (entry.sender.clone(), entry.serial)
+}
+
+pub fn cancel_all_pending_starts(
+    mut d: DbusRuntimeState,
+    reason: str,
+    now_ms: u64,
+) -> Vec<(str, u32)> needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    let old = std.mem.take(mut d.pending_screencast_starts)
+    let replies: Vec<(str, u32)> = []
+    for entry in move old {
+        replies.push(drop_pending_start_entry(mut d, entry, reason, now_ms))
+    }
+    replies
+}
+
+pub fn cancel_pending_starts_for_session(
+    mut d: DbusRuntimeState,
+    sess_path: str,
+    reason: str,
+    now_ms: u64,
+) -> Vec<(str, u32)> needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    let old = std.mem.take(mut d.pending_screencast_starts)
+    let keep: Vec<PendingScreencastStart> = []
+    let replies: Vec<(str, u32)> = []
+    for entry in move old {
+        if entry.sess_path == sess_path {
+            replies.push(drop_pending_start_entry(mut d, entry, reason, now_ms))
+        } else {
+            keep.push(move entry)
+        }
+    }
+    d.pending_screencast_starts = keep
+    replies
+}
+
+pub fn cancel_pending_starts_for_req(
+    mut d: DbusRuntimeState,
+    req_path: str,
+    sender: str,
+    is_fe: bool,
+    reason: str,
+    now_ms: u64,
+) -> Vec<(str, u32)> needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    let old = std.mem.take(mut d.pending_screencast_starts)
+    let keep: Vec<PendingScreencastStart> = []
+    let replies: Vec<(str, u32)> = []
+    for entry in move old {
+        if entry.req_path == req_path && portal_owner_matches(entry.sender, sender, is_fe) {
+            replies.push(drop_pending_start_entry(mut d, entry, reason, now_ms))
+        } else {
+            keep.push(move entry)
+        }
+    }
+    d.pending_screencast_starts = keep
+    replies
+}
+
+pub fn cancel_pending_starts_for_departed(
+    mut d: DbusRuntimeState,
+    old_owner: str,
+    drop_paths: Vec<str>,
+    now_ms: u64,
+) -> Vec<(str, u32)> needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    let old = std.mem.take(mut d.pending_screencast_starts)
+    let keep: Vec<PendingScreencastStart> = []
+    let replies: Vec<(str, u32)> = []
+    for entry in move old {
+        if entry.sender == old_owner || drop_paths.contains(entry.sess_path) {
+            replies.push(drop_pending_start_entry(mut d, entry, "sender-loss", now_ms))
+        } else {
+            keep.push(move entry)
+        }
+    }
+    d.pending_screencast_starts = keep
+    replies
+}
+
+
 
 pub fn push_streams_entry(mut results: artery_dbus.TlvEncoder, pw_node: u32, src: PickSource) {
     let chosen_w = if src.width > 0u32 { src.width } else { 1920u32 }
@@ -4177,6 +4446,7 @@ priv fn finish_screencast_start(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
+    req_path: str,
     dest: str,
     serial: u32,
     sess_path: str,
@@ -4192,8 +4462,8 @@ priv fn finish_screencast_start(
             return
         }
     }
-    if cs.started {
-        artery.sys.log_err("portal screencast: refusing to start already-started session $sess_path")
+    if cs.started || has_pending_start_for_session(rt.dbus_state, sess_path) {
+        artery.sys.log_err("portal screencast: refusing to start already-started or pending session $sess_path")
         reply_portal_result_raw(dc, dest, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
     }
@@ -4215,26 +4485,63 @@ priv fn finish_screencast_start(
     } else {
         ""
     }
-    let pw_node = open_pw_stream_for_source(mut rt, sess_path, src, cs.cursor_mode)
-    if pw_node == 0u32 {
+    let stream_opt = create_pw_stream_for_source(src)
+    if stream_opt is .None {
+        artery.sys.log_err("screencast: failed to create PipeWire stream for ${src.target_name}")
         reply_portal_result_raw(dc, dest, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
     }
+    let .Some(st) = stream_opt else { return }
+    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+    let _ = enqueue_pending_screencast_start(
+        mut rt, req_path, sess_path, dest, serial, src, st, cs.cursor_mode,
+        cs.app_id, persist_mode, token, how, now_ms,
+    )
+    // Probe readiness immediately once; an already-ready node completes now,
+    // otherwise the main loop drives the pending entry until deadline.
+    poll_screencast_pending_starts(mut rt, mut state, now_ms)
+}
 
+priv fn complete_screencast_start(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    entry: PendingScreencastStart,
+    pw_node: u32,
+    now_ms: u64,
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
+    let cs = match rt.dbus_state.cast_sessions.get_cloned(entry.sess_path) {
+        .Some(s) => s
+        .None => {
+            let r = drop_pending_start_entry(mut rt.dbus_state, entry, "session-gone", now_ms)
+            if rt.dbus_session is .Some(dc) {
+                reply_portal_result_raw(dc, r.0, r.1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            }
+            return
+        }
+    }
+    if cs.started {
+        let r = drop_pending_start_entry(mut rt.dbus_state, entry, "stray-duplicate-completion", now_ms)
+        if rt.dbus_session is .Some(dc) {
+            reply_portal_result_raw(dc, r.0, r.1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+        return
+    }
+    attach_pw_stream_to_runtime(mut rt, entry.stream, pw_node, entry.sess_path, entry.src, entry.cursor_mode)
+    let src = entry.src.clone()
     if src.source_type == artery.services.SOURCE_WINDOW {
-        artery.sys.log_err("sharing Window { app_id: \"${src.target_name}\" } as pipewire node $pw_node $how")
+        artery.sys.log_err("sharing Window { app_id: \"${src.target_name}\" } as pipewire node $pw_node ${entry.how}")
     } else {
-        artery.sys.log_err("sharing ${src.target_name} as pipewire node $pw_node $how")
+        artery.sys.log_err("sharing ${src.target_name} as pipewire node $pw_node ${entry.how}")
     }
 
     let results = artery_dbus.TlvEncoder.new()
     push_streams_entry(mut results, pw_node, src)
-    push_dict_u32(mut results, "persist_mode", persist_mode)
+    push_dict_u32(mut results, "persist_mode", entry.persist_mode)
 
-    if persist_mode == 1u32 || persist_mode == 2u32 {
+    if entry.persist_mode == 1u32 || entry.persist_mode == 2u32 {
         let keep_all: Vec<RestoreEntry> = []
         for i in 0..rt.dbus_state.restore_entries.len() {
-            if rt.dbus_state.restore_entries[i].app_id != cs.app_id {
+            if rt.dbus_state.restore_entries[i].app_id != entry.app_id {
                 keep_all.push(rt.dbus_state.restore_entries[i].clone())
             }
         }
@@ -4250,8 +4557,8 @@ priv fn finish_screencast_start(
         let chosen_w = if src.width > 0u32 { src.width } else { 1920u32 }
         let chosen_h = if src.height > 0u32 { src.height } else { 1080u32 }
         keep_r.push(RestoreEntry {
-            token: token.clone(),
-            app_id: cs.app_id.clone(),
+            token: entry.token.clone(),
+            app_id: entry.app_id.clone(),
             source_type: src.source_type,
             target_name: src.target_name.clone(),
             width: chosen_w,
@@ -4261,14 +4568,14 @@ priv fn finish_screencast_start(
         let _ = rt.dbus_state.rd_portal.remember_source(artery.services.RememberedSource {
             vendor: artery.services.RESTORE_VENDOR,
             version: artery.services.RESTORE_VERSION,
-            app_id: cs.app_id.clone(),
+            app_id: entry.app_id.clone(),
             source_type: src.source_type,
             target_name: src.target_name.clone(),
         })
         rt.dbus_state.restore_dirty = true
 
         let tok_map = artery_dbus.TlvEncoder.new()
-        push_dict_str(mut tok_map, "token", token)
+        push_dict_str(mut tok_map, "token", entry.token)
         let tok_map_arr = artery_dbus.TlvEncoder.new()
         tok_map_arr.push_array("{sv}", tok_map)
 
@@ -4286,9 +4593,130 @@ priv fn finish_screencast_start(
     }
 
     cs.started = true
-    rt.dbus_state.cast_sessions.insert(sess_path.clone(), cs)
+    rt.dbus_state.cast_sessions.insert(entry.sess_path.clone(), cs)
     state.ipc.broadcast("{\"type\":\"screencast.active\",\"active\":true}", false)
-    reply_portal_result_raw(dc, dest, serial, artery.services.PORTAL_RESPONSE_SUCCESS, results)
+    rt.dbus_state.pending_start_completions += 1u64
+    let elapsed = if now_ms > entry.started_ms { now_ms - entry.started_ms } else { 0u64 }
+    artery.sys.log_err("screencast: pending start ${entry.sess_path} ready node=$pw_node elapsed=${elapsed}ms (completion #${rt.dbus_state.pending_start_completions})")
+    if rt.dbus_session is .Some(dc) {
+        reply_portal_result_raw(dc, entry.sender, entry.serial, artery.services.PORTAL_RESPONSE_SUCCESS, results)
+    }
+}
+
+/// Resolve a RemoteDesktop consent once its selected PipeWire source is ready
+/// (or failed/timed out). Returns `(portal_response_code, reply_props)`.
+priv fn resolve_remote_consent_result(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    pk: PendingConsentPick,
+    allow: bool,
+    user_devices: u32,
+    clip_allowed: bool,
+    chosen_src: Option<PickSource>,
+    pw_node: u32,
+) -> (u32, artery_dbus.TlvEncoder) needs { artery.services.ArteryPwSys } {
+    let res = rt.dbus_state.rd_portal.resolve_remote_consent(
+        pk.req_path, allow, user_devices, clip_allowed, pw_node,
+    )
+    let out = artery_dbus.TlvEncoder.new()
+    match res {
+        .Ok((_, code, granted, clip_on)) => {
+            if code == artery.services.PORTAL_RESPONSE_SUCCESS {
+                let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
+                push_dict_u32(mut out, "devices", granted)
+                push_dict_bool(mut out, "clipboard_enabled", eff_clip)
+                if chosen_src is .Some(src) {
+                    push_streams_entry(mut out, pw_node, src)
+                    state.ipc.broadcast("{\"type\":\"screencast.active\",\"active\":true}", false)
+                }
+            } else if pw_node != 0u32 {
+                close_pw_stream_by_node(mut rt, pw_node)
+            }
+            (code, out)
+        }
+        .Err(_) => {
+            if pw_node != 0u32 {
+                close_pw_stream_by_node(mut rt, pw_node)
+            }
+            (artery.services.PORTAL_RESPONSE_FAILED, out)
+        }
+    }
+}
+
+priv fn complete_remote_consent_start(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    entry: PendingScreencastStart,
+    pw_node: u32,
+    now_ms: u64,
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
+    let src = entry.src.clone()
+    attach_pw_stream_to_runtime(mut rt, entry.stream, pw_node, entry.sess_path, entry.src, entry.cursor_mode)
+    rt.dbus_state.pending_start_completions += 1u64
+    let elapsed = if now_ms > entry.started_ms { now_ms - entry.started_ms } else { 0u64 }
+    artery.sys.log_err("screencast: pending remote-desktop start ${entry.sess_path} ready node=$pw_node elapsed=${elapsed}ms (completion #${rt.dbus_state.pending_start_completions})")
+    if entry.consent_pk is .Some(pk) {
+        let (code, out) = resolve_remote_consent_result(
+            mut rt, mut state, pk, true, entry.user_devices, entry.clip_allowed, .Some(src), pw_node,
+        )
+        if rt.dbus_session is .Some(dc) {
+            reply_portal_result_raw(dc, pk.sender, pk.serial, code, out)
+        }
+    }
+}
+
+priv fn complete_pending_start(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    entry: PendingScreencastStart,
+    pw_node: u32,
+    now_ms: u64,
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
+    match entry.kind {
+        .ScreenCast => complete_screencast_start(mut rt, mut state, entry, pw_node, now_ms),
+        .RemoteDesktop => complete_remote_consent_start(mut rt, mut state, entry, pw_node, now_ms),
+    }
+}
+
+/// Drive bounded pending startup: non-blocking node-readiness checks against a
+/// monotonic deadline, cancelled on lock. Unrelated compositor work keeps
+/// running between ticks; each terminal transition drops the handle once.
+pub fn poll_screencast_pending_starts(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    now_ms: u64,
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
+    if rt.dbus_state.pending_screencast_starts.is_empty() {
+        return
+    }
+    let locked = state.lock_power.locked || rt.handlers.session_lock.locked
+    let old = std.mem.take(mut rt.dbus_state.pending_screencast_starts)
+    let keep: Vec<PendingScreencastStart> = []
+    let replies: Vec<(str, u32)> = []
+    for entry in move old {
+        if locked {
+            replies.push(drop_pending_start_entry(mut rt.dbus_state, entry, "lock", now_ms))
+            continue
+        }
+        let node = pending_start_node(entry)
+        match pending_start_decision(entry.started_ms, entry.deadline_ms, now_ms, node) {
+            .Pending => {
+                keep.push(move entry)
+            }
+            .Ready => {
+                complete_pending_start(mut rt, mut state, entry, node, now_ms)
+            }
+            .TimedOut => {
+                replies.push(drop_pending_start_entry(mut rt.dbus_state, entry, "timeout", now_ms))
+            }
+        }
+    }
+    rt.dbus_state.pending_screencast_starts = keep
+    if rt.dbus_session is .Some(dc) {
+        for i in 0..replies.len() {
+            reply_portal_result_raw(dc, replies[i].0, replies[i].1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+    }
 }
 
 priv fn finish_consent_pick(
@@ -4306,8 +4734,6 @@ priv fn finish_consent_pick(
         .RemoteDesktop => {
             state.ipc.broadcast("{\"type\":\"screencast.pick.done\",\"id\":$pid}", false)
             state.needs_render = true
-            let pw_node: u32 = 0u32
-            let chosen_src: Option<PickSource> = .None
             if allow && !pk.sources.is_empty() {
                 let sel_idx = if pk.selected.to_u64() < pk.sources.len() { pk.selected.to_u64() } else { 0u64 }
                 let src = pk.sources[sel_idx].clone()
@@ -4315,37 +4741,21 @@ priv fn finish_consent_pick(
                     .Some(s) => s.cursor_mode
                     .None => artery.services.CURSOR_MODE_EMBEDDED
                 }
-                pw_node = open_pw_stream_for_source(mut rt, pk.sess_path, src, cm)
-                if pw_node != 0u32 {
-                    chosen_src = .Some(src)
+                let stream_opt = create_pw_stream_for_source(src)
+                if stream_opt is .Some(st) {
+                    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+                    let _ = enqueue_pending_remote_consent_start(
+                        mut rt, pk, user_devices, clip_allowed, src, st, cm, now_ms,
+                    )
+                    poll_screencast_pending_starts(mut rt, mut state, now_ms)
+                    return
                 }
+                artery.sys.log_err("screencast: failed to create PipeWire stream for ${src.target_name}")
             }
-            let res = rt.dbus_state.rd_portal.resolve_remote_consent(
-                pk.req_path, allow, user_devices, clip_allowed, pw_node,
+            let (code, out) = resolve_remote_consent_result(
+                mut rt, mut state, pk, allow, user_devices, clip_allowed, .None, 0u32,
             )
-            match res {
-                .Ok((_, code, granted, clip_on)) => {
-                    let out = artery_dbus.TlvEncoder.new()
-                    if code == artery.services.PORTAL_RESPONSE_SUCCESS {
-                        let eff_clip = rt.dbus_state.clipboard_portal.grant_session(pk.sess_path, clip_on)
-                        push_dict_u32(mut out, "devices", granted)
-                        push_dict_bool(mut out, "clipboard_enabled", eff_clip)
-                        if chosen_src is .Some(src) {
-                            push_streams_entry(mut out, pw_node, src)
-                            state.ipc.broadcast("{\"type\":\"screencast.active\",\"active\":true}", false)
-                        }
-                    } else if pw_node != 0u32 {
-                        close_pw_stream_by_node(mut rt, pw_node)
-                    }
-                    reply_portal_result_raw(dc, pk.sender, pk.serial, code, out)
-                }
-                .Err(_) => {
-                    if pw_node != 0u32 {
-                        close_pw_stream_by_node(mut rt, pw_node)
-                    }
-                    reply_portal_result_raw(dc, pk.sender, pk.serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
-                }
-            }
+            reply_portal_result_raw(dc, pk.sender, pk.serial, code, out)
         }
         .GlobalShortcuts => {
             state.ipc.broadcast("{\"type\":\"shortcuts.pick.done\",\"id\":$pid}", false)
@@ -4458,7 +4868,7 @@ pub fn handle_screencast_pick_key(
                 let _ = provide { std.mem.Arena } {
                     finish_screencast_start(
                         mut rt, mut state, dc,
-                        pk.sender, pk.serial, pk.sess_path,
+                        pk.req_path.clone(), pk.sender, pk.serial, pk.sess_path,
                         chosen, false, "", "by user choice",
                     )
                 }
@@ -4646,6 +5056,11 @@ priv fn handle_portal_screencast(
             }
         }
         // Allow ScreenCast.SelectSources on RemoteDesktop sessions (per xdg-desktop-portal spec).
+        if has_pending_start_for_session(rt.dbus_state, sess_path) {
+            artery.sys.log_err("portal screencast: SelectSources refused (session start pending sess=$sess_path)")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
         if rt.dbus_state.rd_portal.sessions.contains_str(sess_path) {
             match rt.dbus_state.rd_portal.select_sources_with_options(
                 sess_path, source_types, cursor_mode, persist_mode, restore_token,
@@ -4663,8 +5078,8 @@ priv fn handle_portal_screencast(
                 return
             }
         }
-        if cs.started {
-            artery.sys.log_err("portal screencast: SelectSources refused (session already started sess=$sess_path)")
+        if cs.started || has_pending_start_for_session(rt.dbus_state, sess_path) {
+            artery.sys.log_err("portal screencast: SelectSources refused (session already started or pending sess=$sess_path)")
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             return
         }
@@ -4704,8 +5119,8 @@ priv fn handle_portal_screencast(
                 return
             }
         }
-        if cs.started {
-            artery.sys.log_err("portal screencast: Start refused (session already started sess=$sess_path)")
+        if cs.started || has_pending_start_for_session(rt.dbus_state, sess_path) {
+            artery.sys.log_err("portal screencast: Start refused (session already started or pending sess=$sess_path)")
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             return
         }
@@ -4730,7 +5145,7 @@ priv fn handle_portal_screencast(
                                     let oh = if m.height > 0 { m.height.to_u32() } else { re.height }
                                     finish_screencast_start(
                                         mut rt, mut state, dc,
-                                        msg.sender, msg.serial, sess_path,
+                                        req_path, msg.sender, msg.serial, sess_path,
                                         PickSource {
                                             kind: "output",
                                             label: o.name.clone(),
@@ -4756,7 +5171,7 @@ priv fn handle_portal_screencast(
                                     let vh = if v.box_rect.height > 0 { v.box_rect.height.to_u32() } else { 240u32 }
                                     finish_screencast_start(
                                         mut rt, mut state, dc,
-                                        msg.sender, msg.serial, sess_path,
+                                        req_path, msg.sender, msg.serial, sess_path,
                                         PickSource {
                                             kind: "window",
                                             label: v.title.clone(),
@@ -4798,8 +5213,8 @@ priv fn handle_portal_screencast(
             rt.dbus_state.next_pick_id += 1u32
             let pk = PendingScreencastPick {
                 id: pid,
-                req_path,
-                sess_path,
+                req_path: req_path.clone(),
+                sess_path: sess_path.clone(),
                 sender: msg.sender.clone(),
                 serial: msg.serial,
                 sources,
@@ -4813,7 +5228,7 @@ priv fn handle_portal_screencast(
         let how = if rt.dbus_state.unsafe_no_consent { "without asking" } else { "as primary output" }
         finish_screencast_start(
             mut rt, mut state, dc,
-            msg.sender, msg.serial, sess_path,
+            req_path, msg.sender, msg.serial, sess_path,
             sources[0].clone(), false, "", how,
         )
         return
@@ -5027,6 +5442,11 @@ priv fn handle_portal_remote_desktop(
         // Fail closed when locked (even with unsafe_no_consent) or headless without debug override.
         if is_locked_any(rt, state) || (!rt.dbus_state.unsafe_no_consent && rt.shell_surface_id == 0u64) {
             artery.sys.log_err("no desktop page is drawing, so refusing")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            return
+        }
+        if has_pending_start_for_session(rt.dbus_state, sess_path) {
+            artery.sys.log_err("remote desktop: Start refused (session start pending sess=$sess_path)")
             reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             return
         }
@@ -6735,7 +7155,7 @@ pub fn handle_service_ipc(
                         let chosen = pk.sources[sel_idx].clone()
                         finish_screencast_start(
                             mut rt, mut state, dc,
-                            pk.sender, pk.serial, pk.sess_path,
+                            pk.req_path.clone(), pk.sender, pk.serial, pk.sess_path,
                             chosen, false, "", "by user choice",
                         )
                     }
@@ -7888,7 +8308,8 @@ pub fn push_screencast_frames(
     }
 }
 
-pub fn cleanup_streams(mut rt: artery.runtime.ArteryRuntime) needs { artery.services.ArteryPwSys } {
+pub fn cleanup_streams(mut rt: artery.runtime.ArteryRuntime) needs { artery.services.ArteryPwSys, artery.sys.ArterySys } {
+    let _ = cancel_all_pending_starts(mut rt.dbus_state, "teardown", 0u64)
     for i in 0..rt.dbus_state.pw_streams.len() {
         let st = rt.dbus_state.pw_streams[i]
         st.destroy()
@@ -10519,11 +10940,466 @@ test "screencast.pick.select rejects out-of-range u64 indices and malformed non-
     }
 }
 
-test "open_pw_stream_for_source readiness polling bound stays short" {
-    // Direct PipeWire stream creation traps in the headless unit-test environment,
-    // so assert the configured bound documented by the constants stays well below
-    // the old 500ms blocking spin.
-    assert ((PW_NODE_ID_MAX_CHECKS - 1u32) * PW_NODE_ID_POLL_MS) <= 20u32
+priv fn pending_start_src() -> PickSource {
+    PickSource {
+        kind: "output",
+        label: "DP-1",
+        detail: "1920x1080",
+        source_type: artery.services.SOURCE_MONITOR,
+        target_name: "DP-1",
+        view_id: 0u32,
+        src_x: 0i32,
+        src_y: 0i32,
+        width: 1920u32,
+        height: 1080u32,
+    }
+}
+
+priv fn pending_start_stream(node_id: u32) -> artery.services.ScreencastStream {
+    artery.services.ScreencastStream {
+        handle: artery.services.PwVideoHandle.null(),
+        node_id,
+        width: 1920u32,
+        height: 1080u32,
+    }
+}
+
+priv fn pending_start_seed(
+    mut rt: artery.runtime.ArteryRuntime,
+    sess_path: str,
+    req_path: str,
+    sender: str,
+    serial: u32,
+    node_id: u32,
+    now_ms: u64,
+) {
+    let src = pending_start_src()
+    let st = pending_start_stream(node_id)
+    let _ = enqueue_pending_screencast_start(
+        mut rt,
+        req_path,
+        sess_path,
+        sender,
+        serial,
+        src,
+        st,
+        artery.services.CURSOR_MODE_EMBEDDED,
+        "org.test.Share",
+        0u32,
+        "",
+        "by test",
+        now_ms,
+    )
+}
+
+test "screencast pending start immediate readiness succeeds once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-pending-immediate-test", "Pending Immediate Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let sender = ":1.45"
+        rt.dbus_state.cast_sessions.insert("/sess/pending_fast", CastSession {
+            path: "/sess/pending_fast", app_id: "org.test.Share", owner: sender.clone(),
+        })
+        // Immediate node readiness (node_id already 77 at the first probe).
+        pending_start_seed(mut rt, "/sess/pending_fast", "/req/pending_fast", sender, 601u32, 77u32, 2000u64)
+        assert rt.dbus_state.pending_screencast_starts[0].deadline_ms == 2500u64
+        poll_screencast_pending_starts(mut rt, mut state, 2000u64)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert rt.dbus_state.pw_streams[0].node_id == 77u32
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_fast") is .Some(cs) {
+            assert cs.started
+        } else {
+            assert false
+        }
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+        let tx_after_first = state.ipc.clients[0].tx_buf.len()
+
+        // Trailing polls / late readiness must not succeed twice or add a handle.
+        poll_screencast_pending_starts(mut rt, mut state, 2100u64)
+        poll_screencast_pending_starts(mut rt, mut state, 2600u64)
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert state.ipc.clients[0].tx_buf.len() == tx_after_first
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start fake clock node ready at 100ms progresses IPC and input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-pending-delay-test", "Pending Delay Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let sender = ":1.50"
+        rt.dbus_state.cast_sessions.insert("/sess/pending_slow", CastSession {
+            path: "/sess/pending_slow", app_id: "org.test.Share", owner: sender.clone(),
+        })
+        pending_start_seed(mut rt, "/sess/pending_slow", "/req/pending_slow", sender, 701u32, 0u32, 1000u64)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_screencast_starts[0].deadline_ms == 1500u64
+
+        // Deterministic fake clock trace: t=0 / 50 / 99ms see node 0 and stay pending.
+        poll_screencast_pending_starts(mut rt, mut state, 1000u64)
+        poll_screencast_pending_starts(mut rt, mut state, 1050u64)
+        poll_screencast_pending_starts(mut rt, mut state, 1099u64)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+
+        // Unrelated IPC and input progress while the start is pending.
+        handle_service_ipc(mut rt, mut state, 1u64, "{\"type\":\"config.dark_mode\",\"enabled\":false}")
+        assert rt.appearance.color_scheme == artery.services.PREFER_LIGHT
+        let picks: Vec<PickSource> = [
+            pending_start_src(),
+            PickSource {
+                kind: "window",
+                label: "Editor",
+                detail: "code",
+                source_type: artery.services.SOURCE_WINDOW,
+                target_name: "code",
+                view_id: 3u32,
+                src_x: 1i32,
+                src_y: 2i32,
+                width: 640u32,
+                height: 480u32,
+            },
+        ]
+        rt.dbus_state.pending_pick = .Some(PendingScreencastPick {
+            id: 9u32,
+            req_path: "/req/pending_pick",
+            sess_path: "/sess/pending_pick",
+            sender: ":1.51",
+            serial: 702u32,
+            sources: picks,
+            selected: 0u32,
+        })
+        assert handle_screencast_pick_key(mut rt, mut state, 108u32, true)
+        if rt.dbus_state.pending_pick is .Some(pk_now) {
+            assert pk_now.selected == 1u32
+        } else {
+            assert false
+        }
+        rt.dbus_state.pending_pick = .None
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+
+        // Fake node becomes ready 100ms after start (before the 500ms deadline).
+        rt.dbus_state.pending_screencast_starts[0].stream.node_id = 42u32
+        poll_screencast_pending_starts(mut rt, mut state, 1100u64)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert rt.dbus_state.pw_streams[0].node_id == 42u32
+        assert rt.dbus_state.pw_streams[0].session_path == "/sess/pending_slow"
+        assert (rt.dbus_state.stream_cursor_modes.get_cloned(42u32) ?? 0u32) == artery.services.CURSOR_MODE_EMBEDDED
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_slow") is .Some(cs_done) {
+            assert cs_done.started
+        } else {
+            assert false
+        }
+        let tx_after_first = state.ipc.clients[0].tx_buf.len()
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+
+        // Trailing ticks after completion leave one live stream and one success.
+        poll_screencast_pending_starts(mut rt, mut state, 1200u64)
+        poll_screencast_pending_starts(mut rt, mut state, 1600u64)
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert state.ipc.clients[0].tx_buf.len() == tx_after_first
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start duplicate Start and SelectSources are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-pending-dup-test", "Pending Dup Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let sender = ":1.52"
+        rt.dbus_state.frontend_owner = sender.clone()
+        rt.shell_surface_id = 77u64
+        rt.dbus_state.cast_sessions.insert("/sess/pending_dup", CastSession {
+            path: "/sess/pending_dup",
+            app_id: "org.test.Share",
+            owner: sender.clone(),
+            source_types: artery.services.SOURCE_MONITOR,
+            cursor_mode: artery.services.CURSOR_MODE_EMBEDDED,
+        })
+        pending_start_seed(mut rt, "/sess/pending_dup", "/req/pending_dup", sender, 801u32, 0u32, 3000u64)
+        let dc = artery_dbus.DbusConn.open_session()?
+
+        // SelectSources must not mutate a session whose start is in flight.
+        let sb_body = test_sc_select_body("/sess/pending_dup", artery.services.CURSOR_MODE_METADATA, artery.services.SOURCE_WINDOW)
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("SelectSources", 802u32, sender, sb_body))
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_dup") is .Some(cs) {
+            assert cs.source_types == artery.services.SOURCE_MONITOR
+            assert cs.cursor_mode == artery.services.CURSOR_MODE_EMBEDDED
+        } else {
+            assert false
+        }
+
+        // Duplicate Start while the first Start is pending is refused before opening a picker/stream.
+        let start_body = artery_dbus.TlvEncoder.new()
+        start_body.push_str("/req/pending_dup_start")
+        start_body.push_str("/sess/pending_dup")
+        start_body.push_str("org.test.Share")
+        handle_portal_screencast(mut rt, mut state, dc, mut test_sc_portal_msg("Start", 803u32, sender, start_body))
+        assert rt.dbus_state.pending_pick is .None
+        assert rt.dbus_state.pending_consent_picks.is_empty()
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start remote desktop consent waits for node readiness" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-pending-rd-test", "Pending RD Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        rt.dbus_state.rd_portal.shell_live = true
+        assert rt.dbus_state.rd_portal.create_session("/sess/rd_pending", "org.test.RD", ":1.70", true) is .Ok(())
+        assert rt.dbus_state.rd_portal.select_sources_with_options(
+            "/sess/rd_pending",
+            artery.services.SOURCE_MONITOR,
+            artery.services.CURSOR_MODE_EMBEDDED,
+            0u32,
+            "",
+        ) is .Ok(())
+        let consent = match rt.dbus_state.rd_portal.request_start("/req/rd_pending", "/sess/rd_pending", "org.test.RD") {
+            .Ok(c) => c
+            .Err(_) => { assert false; return }
+        }
+        let pk = PendingConsentPick {
+            id: 31u32,
+            kind: .RemoteDesktop,
+            req_path: "/req/rd_pending",
+            sess_path: "/sess/rd_pending",
+            app_id: "org.test.RD",
+            sender: ":1.70",
+            serial: 1001u32,
+            devices: consent.devices,
+            clipboard_requested: consent.clipboard_requested,
+            sources: [pending_start_src()],
+            selected: 0u32,
+            shortcuts: [],
+        }
+        let _ = enqueue_pending_remote_consent_start(
+            mut rt,
+            pk,
+            0u32,
+            false,
+            pending_start_src(),
+            pending_start_stream(0u32),
+            artery.services.CURSOR_MODE_EMBEDDED,
+            6000u64,
+        )
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.rd_portal.pending_consents.len() == 1u64
+        poll_screencast_pending_starts(mut rt, mut state, 6050u64)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.rd_portal.pending_consents.len() == 1u64
+
+        rt.dbus_state.pending_screencast_starts[0].stream.node_id = 88u32
+        poll_screencast_pending_starts(mut rt, mut state, 6100u64)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert rt.dbus_state.pw_streams[0].node_id == 88u32
+        assert rt.dbus_state.rd_portal.pending_consents.is_empty()
+        if rt.dbus_state.rd_portal.sessions.get_view("/sess/rd_pending") is .Some(rs) {
+            assert rs.started
+            assert rs.pw_node_id == 88u32
+        } else {
+            assert false
+        }
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start timeout deadline beats late node callback" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-pending-timeout-test", "Pending Timeout Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let sender = ":1.53"
+        rt.dbus_state.cast_sessions.insert("/sess/pending_timeout", CastSession {
+            path: "/sess/pending_timeout", app_id: "org.test.Share", owner: sender.clone(),
+        })
+        pending_start_seed(mut rt, "/sess/pending_timeout", "/req/pending_timeout", sender, 851u32, 0u32, 3000u64)
+        assert rt.dbus_state.pending_screencast_starts[0].deadline_ms == 3500u64
+
+        poll_screencast_pending_starts(mut rt, mut state, 3499u64)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+
+        // A node becoming ready exactly at/after the monotonic deadline is a late callback: timeout wins.
+        rt.dbus_state.pending_screencast_starts[0].stream.node_id = 55u32
+        poll_screencast_pending_starts(mut rt, mut state, 3500u64)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_timeout") is .Some(cs) {
+            assert !cs.started
+        } else {
+            assert false
+        }
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert !delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+
+        // Trailing polls cannot resurrect the timed-out start or create a handle/success.
+        poll_screencast_pending_starts(mut rt, mut state, 3600u64)
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start cancels on close request close sender loss lock and teardown" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena } {
+        let rt = test_new_artery_runtime("wayland-pending-cancel-test", "Pending Cancel Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let dc = artery_dbus.DbusConn.open_session()?
+        let frontend = ":1.60"
+        rt.dbus_state.frontend_owner = frontend.clone()
+
+        // 1. Session Close cancels the pending start, drops the handle, fails the pending Start.
+        rt.dbus_state.cast_sessions.insert("/sess/pending_close", CastSession {
+            path: "/sess/pending_close", app_id: "org.test.Share", owner: frontend.clone(),
+        })
+        pending_start_seed(mut rt, "/sess/pending_close", "/req/pending_close", frontend, 901u32, 0u32, 5000u64)
+        let close_msg = artery_dbus.DbusMessage {
+            kind: 1u32,
+            serial: 902u32,
+            reply_serial: 0u32,
+            sender: frontend.clone(),
+            path: "/sess/pending_close",
+            iface: "org.freedesktop.impl.portal.Session",
+            member: "Close",
+            error_name: "",
+            body: [],
+            fds: [],
+        }
+        handle_portal_session_close(mut rt, mut state, dc, close_msg, 5050u64)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+        assert !rt.dbus_state.cast_sessions.contains_str("/sess/pending_close")
+
+        // 2. Request Close cancels the matching pending start but leaves the session unstarted/live.
+        rt.dbus_state.cast_sessions.insert("/sess/pending_reqclose", CastSession {
+            path: "/sess/pending_reqclose", app_id: "org.test.Share", owner: frontend.clone(),
+        })
+        pending_start_seed(mut rt, "/sess/pending_reqclose", "/req/pending_reqclose", frontend, 903u32, 0u32, 5100u64)
+        let req_close = artery_dbus.DbusMessage {
+            kind: 1u32,
+            serial: 904u32,
+            reply_serial: 0u32,
+            sender: frontend.clone(),
+            path: "/req/pending_reqclose",
+            iface: "org.freedesktop.impl.portal.Request",
+            member: "Close",
+            error_name: "",
+            body: [],
+            fds: [],
+        }
+        handle_portal_request_close(mut rt, mut state, dc, req_close, 5150u64)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 2u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_reqclose") is .Some(cs) {
+            assert !cs.started
+        } else {
+            assert false
+        }
+
+        // 3. Sender loss cancels the pending start and reports the failed Start reply pair.
+        rt.dbus_state.cast_sessions.insert("/sess/pending_depart", CastSession {
+            path: "/sess/pending_depart", app_id: "org.test.Share", owner: ":1.62",
+        })
+        pending_start_seed(mut rt, "/sess/pending_depart", "/req/pending_depart", ":1.62", 905u32, 0u32, 5200u64)
+        let departed_replies = cleanup_departed_portal_sessions(mut rt.dbus_state, mut state, ":1.62")
+        assert departed_replies.len() == 1u64
+        assert departed_replies[0].0 == ":1.62"
+        assert departed_replies[0].1 == 905u32
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 3u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert !rt.dbus_state.cast_sessions.contains_str("/sess/pending_depart")
+
+        // 4. Lock cancels the pending start with no live handle or success.
+        rt.dbus_state.cast_sessions.insert("/sess/pending_lock", CastSession {
+            path: "/sess/pending_lock", app_id: "org.test.Share", owner: ":1.63",
+        })
+        pending_start_seed(mut rt, "/sess/pending_lock", "/req/pending_lock", ":1.63", 906u32, 0u32, 5300u64)
+        state.lock_power.locked = true
+        poll_screencast_pending_starts(mut rt, mut state, 5350u64)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 4u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_lock") is .Some(cs) {
+            assert !cs.started
+        } else {
+            assert false
+        }
+        state.lock_power.locked = false
+
+        // 5. Teardown drops any remaining pending start handle.
+        rt.dbus_state.cast_sessions.insert("/sess/pending_teardown", CastSession {
+            path: "/sess/pending_teardown", app_id: "org.test.Share", owner: ":1.64",
+        })
+        pending_start_seed(mut rt, "/sess/pending_teardown", "/req/pending_teardown", ":1.64", 907u32, 0u32, 5400u64)
+        cleanup_streams(mut rt)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 5u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert !delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+
+        cleanup_dbus_resources(mut rt.dbus_state)
+        dc.close()
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
 }
 
 test "expiring_notification_owners skips owner map work when nothing is due" {
