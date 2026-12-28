@@ -15,6 +15,148 @@ struct TestClipHistReply {
     pub entries: Vec<TestClipHistEntry>
 }
 
+priv fn lch_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.of_str(s)
+    b.view_of().to_vec()
+}
+
+priv fn lch_write_pipe(fd: i32, s: str) needs { artery.sys.ArterySys } {
+    let b = std.bytes.of_str(s)
+    let _ = artery.sys.ArterySys.fd_write_all(fd, b.view_of(), b.len())
+}
+
+priv fn lch_drain_pipe(fd: i32) -> str needs { artery.sys.ArterySys } {
+    let out = std.bytes.Bytes.new()
+    let scratch: [u8; 256] = [0; 256]
+    while true {
+        let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 256u64)
+        if n <= 0i64 { break }
+        for i in 0..n.to_u64() {
+            out.push_byte(scratch[i])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn lch_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv struct LchWirePacket {
+    pub bytes: Vec<u8>
+    pub fds: Vec<i32>
+}
+
+priv fn lch_recv_wire(client_fd: i32, d: vein.wl.Display) -> LchWirePacket needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let raw: Vec<u8> = []
+    let fds: Vec<i32> = []
+    let scratch: [u8; 4096] = [0; 4096]
+    let recv_fds: [i32; 16] = [-1i32; 16]
+    let recv_n: [u32; 1] = [0u32]
+    let _ = artery.sys.ArterySys.fd_set_nonblock(client_fd, 1i32)
+    let _ = artery.sys.ArterySys.fd_poll(client_fd, 1i32, 50i32)
+    loop {
+        recv_n[0] = 0u32
+        let n = artery.sys.ArterySys.fd_recv_with_fds(
+            client_fd,
+            mut scratch,
+            4096u64,
+            mut recv_fds,
+            16u32,
+            mut recv_n,
+        )
+        if n <= 0i64 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+        for fi in 0..recv_n[0].to_u64() {
+            let f = recv_fds[fi]
+            if f >= 0i32 {
+                fds.push(f)
+            }
+        }
+    }
+    LchWirePacket { bytes: raw, fds }
+}
+
+priv fn lch_wire_opcode_count(bytes: [u8], opcode: u32) -> u64 {
+    let count = 0u64
+    let pos = 0u64
+    while pos + 8u64 <= bytes.len() {
+        let word1 = lch_read_u32_le(bytes, pos + 4u64)
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > bytes.len() {
+            break
+        }
+        if (word1 & 0xffffu32) == opcode {
+            count += 1u64
+        }
+        pos += size
+    }
+    count
+}
+
+priv fn lch_assert_native_offer_not_captured(
+    mut lc: artery.runtime_lock_clip.LockClipState,
+    mut sel: vein.handlers.SelectionState,
+    client_fd: i32,
+    d: vein.wl.Display,
+    sample: str,
+) needs { vein.VeinSys, artery.sys.ArterySys } {
+    artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1000u64)
+    let pkt = lch_recv_wire(client_fd, d)
+    let send_count = lch_wire_opcode_count(pkt.bytes.view_of(), vein.proto.EV_WL_DATA_SOURCE_SEND)
+    // If a regression starts a history read, answer it with harmless sample
+    // text so the leaked entry/picker record is observable before asserting.
+    if !pkt.fds.is_empty() {
+        lch_write_pipe(pkt.fds[0], sample)
+    }
+    for fi in 0..pkt.fds.len() {
+        let _ = artery.sys.ArterySys.fd_close(pkt.fds[fi])
+    }
+    if !lc.active_clip_pipes.is_empty() {
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 1500u64)
+    }
+    let picker = artery.runtime_lock_clip.format_clipboard_history(lc)
+    assert send_count == 0u64
+    assert pkt.fds.is_empty()
+    assert lc.active_clip_pipes.is_empty()
+    assert lc.clip_history.is_empty()
+    assert picker == "{\"type\":\"clipboard.history\",\"entries\":[]}"
+}
+
+priv fn lch_xw_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Clip Hint Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-clip-hint",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv fn lch_xw_destroy(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
 test "clipboard history JSON escapes all control bytes and round-trips" {
     let raw = std.bytes.Bytes.new()
     for b in 0..32u64 {
@@ -273,5 +415,148 @@ test "external lock command spawn failure logs and falls back to built-in lock s
         assert state.lock_power.locked
         assert state.lock_power.lock_owned_by_shell
         assert sl.builtin_locked
+    }
+}
+
+test "clipboard sensitive offer suppresses native history read entry and picker record" {
+    provide { vein.VeinSys, artery.sys.ArterySys } {
+        let lc = artery.runtime_lock_clip.LockClipState.new(0u64)
+        let sel = vein.handlers.SelectionState.new()
+        let d = vein.wl.Display.create() catch { _ => { assert false; return } }
+        let fds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+        let cid = d.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+        assert cid != 0u64
+        let client_fd = fds[1]
+        let sample = "harmless-sample-text"
+
+        let src = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_SOURCE, 1u32)
+        assert src != 0u64
+        sel.sources.push(vein.handlers.DataSourceRecord {
+            obj_id: src,
+            client_id: cid,
+            iface_idx: vein.proto.IFACE_WL_DATA_SOURCE,
+            mimes: ["text/plain;charset=utf-8"],
+            dnd_actions: 0u32,
+            used: false,
+        })
+        sel.clipboard_internal = false
+
+        // Hint first.
+        let mimes_first: Vec<str> = ["x-kde-passwordManagerHint", "text/plain;charset=utf-8"]
+        sel.sources[0].mimes = mimes_first.clone()
+        sel.clipboard_source = src
+        sel.clipboard_changed = true
+        lch_assert_native_offer_not_captured(mut lc, mut sel, client_fd, d, sample)
+
+        // Hint last.
+        let mimes_last: Vec<str> = ["text/plain;charset=utf-8", "x-kde-passwordManagerHint"]
+        sel.sources[0].mimes = mimes_last.clone()
+        sel.clipboard_source = src
+        sel.clipboard_changed = true
+        lch_assert_native_offer_not_captured(mut lc, mut sel, client_fd, d, sample)
+
+        // Mixed-case hint.
+        let mimes_mixed: Vec<str> = ["text/plain;charset=utf-8", "X-KDE-PaSsWoRdMaNaGeRhInT"]
+        sel.sources[0].mimes = mimes_mixed.clone()
+        sel.clipboard_source = src
+        sel.clipboard_changed = true
+        lch_assert_native_offer_not_captured(mut lc, mut sel, client_fd, d, sample)
+
+        // Plain text offer still records normally.
+        let src_plain = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_SOURCE, 1u32)
+        assert src_plain != 0u64
+        let plain_mimes: Vec<str> = ["text/plain;charset=utf-8"]
+        sel.sources.push(vein.handlers.DataSourceRecord {
+            obj_id: src_plain,
+            client_id: cid,
+            iface_idx: vein.proto.IFACE_WL_DATA_SOURCE,
+            mimes: plain_mimes.clone(),
+            dnd_actions: 0u32,
+            used: false,
+        })
+        sel.clipboard_source = src_plain
+        sel.clipboard_changed = true
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 2000u64)
+        let pkt_plain = lch_recv_wire(client_fd, d)
+        assert lch_wire_opcode_count(pkt_plain.bytes.view_of(), vein.proto.EV_WL_DATA_SOURCE_SEND) == 1u64
+        assert pkt_plain.fds.len() == 1u64
+        lch_write_pipe(pkt_plain.fds[0], sample)
+        let _ = artery.sys.ArterySys.fd_close(pkt_plain.fds[0])
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 2200u64)
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == 1u64
+        assert lc.clip_history[0].text == sample
+        assert lc.clip_history[0].mimes.len() == 1u64
+        assert lc.clip_history[0].mimes[0] == "text/plain;charset=utf-8"
+        let picker_plain = artery.runtime_lock_clip.format_clipboard_history(lc)
+        assert picker_plain.contains(sample)
+        assert picker_plain.contains("\"entries\":[{\"id\":1")
+        let history_before_paste = lc.clip_history.len()
+
+        // Intentional direct paste of a password-manager-hinted source still forwards data.
+        let src_direct = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_DATA_SOURCE, 1u32)
+        assert src_direct != 0u64
+        let direct_mimes: Vec<str> = ["x-kde-passwordManagerHint", "text/plain"]
+        sel.sources.push(vein.handlers.DataSourceRecord {
+            obj_id: src_direct,
+            client_id: cid,
+            iface_idx: vein.proto.IFACE_WL_DATA_SOURCE,
+            mimes: direct_mimes.clone(),
+            dnd_actions: 0u32,
+            used: false,
+        })
+        let p_paste = artery.sys.create_pipe()
+        assert p_paste is .Ok(_)
+        let .Ok(pfds) = p_paste else { return }
+        sel.pending_receives.push(vein.handlers.PendingReceive {
+            client_id: cid,
+            source_id: src_direct,
+            is_internal: false,
+            is_primary: false,
+            mime: "text/plain",
+            fd: pfds.b,
+        })
+        sel.clipboard_changed = false
+        artery.runtime_lock_clip.service_clipboard_pipes(mut lc, mut sel, 10u64, 3000u64)
+        let pkt_paste = lch_recv_wire(client_fd, d)
+        assert lch_wire_opcode_count(pkt_paste.bytes.view_of(), vein.proto.EV_WL_DATA_SOURCE_SEND) == 1u64
+        assert pkt_paste.fds.len() == 1u64
+        lch_write_pipe(pkt_paste.fds[0], sample)
+        let _ = artery.sys.ArterySys.fd_close(pkt_paste.fds[0])
+        assert lch_drain_pipe(pfds.a) == sample
+        assert lc.active_clip_pipes.is_empty()
+        assert lc.clip_history.len() == history_before_paste
+        let _ = artery.sys.ArterySys.fd_close(pfds.a)
+
+        let _ = artery.sys.ArterySys.fd_close(client_fd)
+        d.destroy()
+    }
+}
+
+test "clipboard sensitive offer still leaves XWayland history filtered and records plain text" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = lch_xw_runtime()?
+        let sample = "harmless-sample-text"
+
+        let mimes_first: Vec<str> = ["x-kde-passwordManagerHint", "text/plain;charset=utf-8"]
+        rt.publish_clipboard_bytes(false, mimes_first, lch_bytes(sample), false, false)
+        assert rt.xw.clip_history.is_empty()
+
+        let mimes_last: Vec<str> = ["text/plain;charset=utf-8", "x-kde-passwordManagerHint"]
+        rt.publish_clipboard_bytes(false, mimes_last, lch_bytes(sample), false, false)
+        assert rt.xw.clip_history.is_empty()
+
+        let mimes_mixed: Vec<str> = ["text/plain;charset=utf-8", "X-KDE-PaSsWoRdMaNaGeRhInT"]
+        rt.publish_clipboard_bytes(false, mimes_mixed, lch_bytes(sample), false, false)
+        assert rt.xw.clip_history.is_empty()
+
+        let plain_mimes: Vec<str> = ["text/plain;charset=utf-8"]
+        rt.publish_clipboard_bytes(false, plain_mimes, lch_bytes(sample), false, false)
+        assert rt.xw.clip_history.len() == 1u64
+        assert rt.xw.clip_history[0].mime == "text/plain;charset=utf-8"
+        assert rt.xw.clip_history[0].text == sample
+
+        lch_xw_destroy(move rt)
     }
 }
