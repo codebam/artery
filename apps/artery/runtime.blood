@@ -238,6 +238,11 @@ pub struct ArteryRuntime {
     pub cursor_surface_id: u64 = 0
     pub cursor_hot_x: i32 = 0
     pub cursor_hot_y: i32 = 0
+    /// Last accepted `wl_pointer.set_cursor` request per client (`Hidden` for NULL,
+    /// `Surface` for a custom cursor). Restored on keyboard/workspace focus switches
+    /// so the destination cursor is visible without pointer motion and returning to a
+    /// game restores that game's current request instead of guessing from app_id.
+    pub cursor_requests: Map<u64, artery.input.cursor.CursorStatus> = Map.new()
     pub libinput_devices: Vec<u32> = []
     pub interactive_grab_kind: u32 = 0
     pub interactive_grab_view_id: u32 = 0
@@ -1719,6 +1724,180 @@ pub fn ArteryRuntime.focus_wl_surface(mut rt: ArteryRuntime, surf_id: u64) needs
         }
     }
     rt.display.flush()
+}
+
+/// Clamp a surface-local coordinate for `wl_pointer.enter` fixed-point arguments
+/// (non-finite falls back to 0; extremes saturate i32 range).
+priv fn pointer_local_fixed(v: f64) -> i32 {
+    if v.is_nan() || v.is_infinite() {
+        return 0i32
+    }
+    let raw = v * 256.0
+    if raw <= -2147483648.0 {
+        -2147483648i32
+    } else if raw >= 2147483647.0 {
+        2147483647i32
+    } else {
+        raw.to_i32()
+    }
+}
+
+/// Move pointer focus to the keyboard-focus destination without pointer motion so
+/// pointer enter/leave and cursor authority match the window/workspace being switched
+/// to. Locked-pointer motion is never synthesized.
+priv fn ArteryRuntime.sync_pointer_focus_for_keyboard_switch(
+    mut rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    target_surf: u64
+) needs { vein.VeinSys } {
+    if rt.xw.locked_pointer_active {
+        return
+    }
+    let old_surf = rt.pointer_wl_surface
+    if old_surf == target_surf {
+        rt.xw.last_pointer_surface = target_surf
+        return
+    }
+    let lx = state.input.pointer_x
+    let ly = state.input.pointer_y
+    if target_surf != 0u64 {
+        if rt.surface_layout_placement(state, target_surf) is .Some((ox, oy, scale)) {
+            let sc = if !scale.is_nan() && !scale.is_infinite() && scale > 0.0 { scale } else { 1.0 }
+            lx = (state.input.pointer_x - ox) / sc
+            ly = (state.input.pointer_y - oy) / sc
+        }
+    }
+    if old_surf != 0u64 {
+        let ser_l = rt.next_wl_serial
+        rt.next_wl_serial += 1u32
+        for pi in 0..rt.wl_pointers.len() {
+            let p = rt.wl_pointers[pi]
+            if rt.entered_pointers.get_cloned(p) == .Some(old_surf) {
+                let old_pcid = rt.ptr_clients.get_cloned(p) ?? 0u64
+                vein.wl.post_event(p, vein.proto.EV_WL_POINTER_LEAVE, [vein.wl.RawArg.uint(ser_l), vein.wl.RawArg.obj(old_surf)], [])
+                post_pointer_frame(p)
+                let _ = rt.entered_pointers.remove(p)
+                rt.clear_pointer_enter_serial(p, old_pcid)
+            }
+        }
+    }
+    rt.pointer_wl_surface = target_surf
+    rt.xw.last_pointer_surface = target_surf
+    rt.xw.last_pointer_x = lx
+    rt.xw.last_pointer_y = ly
+    if target_surf != 0u64 {
+        let target_cid = rt.surface_client_id(target_surf)
+        let fx = pointer_local_fixed(lx)
+        let fy = pointer_local_fixed(ly)
+        for pi in 0..rt.wl_pointers.len() {
+            let p = rt.wl_pointers[pi]
+            if target_cid != 0u64 && rt.ptr_clients.get_cloned(p) == .Some(target_cid) {
+                if rt.entered_pointers.get_cloned(p) != .Some(target_surf) {
+                    let ser_e = rt.next_wl_serial
+                    rt.next_wl_serial += 1u32
+                    vein.wl.post_event(
+                        p,
+                        vein.proto.EV_WL_POINTER_ENTER,
+                        [vein.wl.RawArg.uint(ser_e), vein.wl.RawArg.obj(target_surf), vein.wl.RawArg.fixed_raw(fx), vein.wl.RawArg.fixed_raw(fy)],
+                        []
+                    )
+                    post_pointer_frame(p)
+                    rt.entered_pointers.insert(p, target_surf)
+                    rt.note_pointer_enter_serial(p, target_cid, ser_e)
+                }
+            }
+        }
+    }
+    rt.display.flush()
+}
+
+/// Restore the destination client's current cursor request (custom surface, hidden, or
+/// default visible) and invalidate software/hardware cursor output immediately.
+priv fn ArteryRuntime.restore_cursor_for_focused_surface(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    target_surf: u64
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let target_client = if target_surf != 0u64 { rt.surface_client_id(target_surf) } else { 0u64 }
+    let saved: Option<artery.input.cursor.CursorStatus> = if target_client != 0u64 {
+        rt.cursor_requests.get_cloned(target_client)
+    } else {
+        .None
+    }
+    let resolved: artery.input.cursor.CursorStatus = match saved {
+        .Some(.Hidden) => .Hidden,
+        .Some(.Surface { surface_id, hotspot_x, hotspot_y }) => {
+            if surface_id != 0u64 && rt.surface_client_id(surface_id) == target_client {
+                .Surface { surface_id, hotspot_x, hotspot_y }
+            } else {
+                .Default
+            }
+        },
+        _ => .Default
+    }
+    rt.cursor_surface_id = 0u64
+    rt.cursor_hot_x = 0i32
+    rt.cursor_hot_y = 0i32
+    if resolved is .Surface { surface_id, hotspot_x, hotspot_y } {
+        rt.cursor_surface_id = surface_id
+        rt.cursor_hot_x = hotspot_x
+        rt.cursor_hot_y = hotspot_y
+    }
+    state.input.cursor.status = resolved.clone()
+    if state.input.cursor.status is .Hidden {
+        if rt.drm is .Some(d) {
+            for oi in 0..rt.drm_outputs.len() {
+                let _ = d.move_cursor(rt.drm_outputs[oi].crtc_id, 0i32, 0i32, false)
+            }
+        }
+    } else if rt.cursor_surface_id != 0u64 {
+        if rt.drm is .Some(d) {
+            if rt.find_surface_pixels(rt.cursor_surface_id) is .Some(cpi) {
+                let csp = rt.surface_pixels[cpi]
+                for oi in 0..rt.drm_outputs.len() {
+                    let _ = d.set_cursor_image(rt.drm_outputs[oi].crtc_id, csp.pixels.view_of(), csp.width, csp.height, rt.cursor_hot_x, rt.cursor_hot_y)
+                }
+                rt.sync_hw_cursor_pos(state)
+            } else {
+                rt.xw.cursor_pos_dirty = true
+            }
+        }
+    } else {
+        // Default/named cursor: re-upload and reveal the shape image (do not keep a
+        // stale custom cursor image left behind by the client we switched away from).
+        rt.handlers.input_ext.cursor_shape_dirty = true
+        let shape_name = vein.handlers.cursor_shape_name(rt.handlers.input_ext.cursor_shape_id)
+        let (dpx, dcw, dch, dhx, dhy) = render_cursor_shape_pixels(shape_name)
+        rt.cursor_hot_x = dhx
+        rt.cursor_hot_y = dhy
+        if rt.drm is .Some(d) {
+            for oi in 0..rt.drm_outputs.len() {
+                let _ = d.set_cursor_image(rt.drm_outputs[oi].crtc_id, dpx.view_of(), dcw, dch, dhx, dhy)
+            }
+            rt.sync_hw_cursor_pos(state)
+        }
+    }
+    state.needs_render = true
+    rt.mark_all_outputs_dirty()
+}
+
+/// Apply runtime side effects for a shell keyboard focus / workspace switch to
+/// `target_surf` (the destination of `view.focus` or `shell.focus`). Restores a
+/// visible destination cursor immediately without waiting for pointer motion and
+/// detaches stale game hide/lock authority while locked sessions stay unchanged.
+pub fn ArteryRuntime.focus_ipc_surface(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    target_surf: u64
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    rt.focus_wl_surface(target_surf)
+    rt.refresh_pointer_constraints(mut state)
+    if state.lock_power.locked || rt.handlers.session_lock.locked {
+        return
+    }
+    rt.sync_pointer_focus_for_keyboard_switch(state, target_surf)
+    rt.refresh_pointer_constraints(mut state)
+    rt.restore_cursor_for_focused_surface(mut state, target_surf)
 }
 
 pub fn ArteryRuntime.configure_toplevel_for_view(
@@ -9600,8 +9779,10 @@ pub fn ArteryRuntime.apply_pointer_set_cursor(
     rt.cursor_hot_x = hx
     rt.cursor_hot_y = hy
     if csurf == 0u64 {
+        rt.cursor_requests.insert(client_id, .Hidden)
         artery.handlers.on_seat_cursor_image(mut state, .Hidden)
     } else {
+        rt.cursor_requests.insert(client_id, .Surface { surface_id: csurf, hotspot_x: hx, hotspot_y: hy })
         artery.handlers.on_seat_cursor_image(mut state, .Surface { surface_id: csurf, hotspot_x: hx, hotspot_y: hy })
     }
     if rt.drm is .Some(d) {
@@ -9747,6 +9928,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             let _ = rt.handlers.layer.on_client_disconnect(r.client_id, mut rt.space)
             let _ = rt.handlers.xdg.on_client_disconnect(r.client_id, mut rt.space)
+            let _ = rt.cursor_requests.remove(r.client_id)
             for pi in 0..rt.wl_pointers.len() {
                 let pid = rt.wl_pointers[pi]
                 if rt.ptr_clients.get_cloned(pid) == .Some(r.client_id) {
