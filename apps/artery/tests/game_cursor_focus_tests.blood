@@ -1,0 +1,432 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Real focus-path regressions for a game that hid the pointer with
+/// `wl_pointer.set_cursor(NULL)`: keyboard window/workspace switches must restore a
+/// visible destination cursor immediately without pointer motion, stale game hide/lock
+/// requests must not reassert while away, and returning to the game must restore its
+/// current cursor request (hidden or explicit show).
+namespace artery.tests
+
+priv fn gc_read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn gc_drain_opcodes(fd: i32, d: vein.wl.Display) -> Vec<u32> needs { vein.VeinSys, artery.sys.ArterySys } {
+    d.flush()
+    let _ = artery.sys.ArterySys.fd_set_nonblock(fd, 1i32)
+    let _ = artery.sys.ArterySys.fd_poll(fd, 1i32, 5i32)
+    let raw: Vec<u8> = []
+    let scratch: [u8; 4096] = [0u8; 4096]
+    loop {
+        let n = artery.sys.ArterySys.fd_read(fd, mut scratch, 4096u64)
+        if n <= 0i64 { break }
+        for j in 0..n.to_u64() {
+            raw.push(scratch[j])
+        }
+    }
+    let ops: Vec<u32> = []
+    let pos: u64 = 0u64
+    while pos + 8u64 <= raw.len() {
+        let word1 = gc_read_u32_le(raw.view_of(), pos + 4u64)
+        let opcode = word1 & 0xffffu32
+        let size = (word1 >> 16u32).to_u64()
+        if size < 8u64 || pos + size > raw.len() { break }
+        ops.push(opcode)
+        pos += size
+    }
+    ops
+}
+
+priv fn gc_count_op(ops: [u32], op: u32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ops.len() {
+        if ops[i] == op { n += 1u64 }
+    }
+    n
+}
+
+priv fn gc_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Game Cursor Test Output", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    space.add_output(move out)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-game-cursor-focus-test",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1920u32,
+        fb_height: 1080u32,
+    }
+}
+
+priv struct GcPeer {
+    client_id: u64
+    fd: i32
+    surf: u64
+    ptr: u64
+}
+
+priv fn gc_add_peer(mut rt: artery.runtime.ArteryRuntime, with_pointer: bool) -> GcPeer needs { vein.VeinSys, artery.sys.ArterySys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    assert artery.sys.ArterySys.socketpair(mut fds) == 0i32
+    let cid = rt.display.create_client_fd(fds[0], vein.wl.CAP_DEFAULT)
+    assert cid != 0u64
+    let surf = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_SURFACE, 8u32)
+    assert surf != 0u64
+    rt.compositor.surfaces.insert(surf, vein.compositor.SurfaceState.new(surf, cid))
+    rt.lc.surface_has_committed_buf.insert(surf, true)
+    let ptr: u64 = 0u64
+    if with_pointer {
+        ptr = vein.wl.create_server_resource(cid, vein.proto.IFACE_WL_POINTER, 8u32)
+        assert ptr != 0u64
+        rt.wl_pointers.push(ptr)
+        rt.ptr_clients.insert(ptr, cid)
+    }
+    GcPeer { client_id: cid, fd: fds[1], surf: surf, ptr: ptr }
+}
+
+priv fn gc_add_cursor_surface(mut rt: artery.runtime.ArteryRuntime, p: GcPeer) -> u64 needs { vein.VeinSys } {
+    let cur = vein.wl.create_server_resource(p.client_id, vein.proto.IFACE_WL_SURFACE, 8u32)
+    assert cur != 0u64
+    rt.compositor.surfaces.insert(cur, vein.compositor.SurfaceState.new(cur, p.client_id))
+    cur
+}
+
+priv fn gc_cursor_is_surface(state: artery.state.ArteryState, surf_id: u64, hx: i32, hy: i32) -> bool {
+    match state.input.cursor.status {
+        .Surface { surface_id, hotspot_x, hotspot_y } =>
+            surface_id == surf_id && hotspot_x == hx && hotspot_y == hy,
+        _ => false
+    }
+}
+
+priv fn gc_cleanup(move rt: artery.runtime.ArteryRuntime, pa: GcPeer, pb: GcPeer, ps: GcPeer) needs { vein.VeinSys, vein.loop.VeinLoopSys, artery.sys.ArterySys } {
+    let _ = artery.sys.ArterySys.fd_close(pa.fd)
+    let _ = artery.sys.ArterySys.fd_close(pb.fd)
+    let _ = artery.sys.ArterySys.fd_close(ps.fd)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+test "game_cursor same-workspace focus switch restores cursor and stale hide cannot reassert" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = gc_rt()?
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let pa = gc_add_peer(mut rt, true)
+        let pb = gc_add_peer(mut rt, true)
+        let ps = gc_add_peer(mut rt, false)
+
+        let vid_a = add_placed_view(mut state, pa.surf, "game", "Game", artery.state.views.Rect { x: 0, y: 0, width: 960, height: 1080 }, false)
+        let vid_b = add_placed_view(mut state, pb.surf, "editor", "Editor", artery.state.views.Rect { x: 960, y: 0, width: 960, height: 1080 }, false)
+        state.focused_view_id = vid_a
+        state.input.keyboard_focus = .Wayland { surface_id: pa.surf, view_id: vid_a }
+        rt.focused_wl_surface = pa.surf
+        rt.pointer_wl_surface = pa.surf
+        rt.entered_pointers.insert(pa.ptr, pa.surf)
+        rt.xw.last_pointer_surface = pa.surf
+        state.input.move_pointer(200.0, 300.0, 100u64)
+
+        // The game hides the pointer while focused and also holds an active lock constraint.
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert state.input.cursor.status is .Hidden
+        assert state.input.cursor.is_client_hidden()
+        assert !state.input.cursor.is_visible()
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 910u64,
+            client_id: pa.client_id,
+            surface_id: pa.surf,
+            locked: true,
+            lifetime: vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT,
+            active: true,
+            pending_region_obj_id: 0u64,
+            has_pending_region: false,
+            region_rects: [],
+            hint_x: 0.0,
+            hint_y: 0.0,
+            has_hint: false,
+        })
+        rt.xw.locked_pointer_obj = 910u64
+        rt.xw.locked_pointer_surface = pa.surf
+        rt.xw.locked_pointer_active = true
+        let hidden_frames = state.compose_outputs(150u64)
+        assert hidden_frames.len() == 1u64
+        assert !frame_has_band(hidden_frames[0], .Cursor)
+
+        // No-op focus to the same game window keeps the client-hidden cursor hidden and lock active.
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid_a}")
+        rt.focus_ipc_surface(mut state, pa.surf)
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+        assert rt.handlers.input_ext.pointer_constraints[0].active
+        assert rt.xw.locked_pointer_active
+
+        let _ = gc_drain_opcodes(pa.fd, rt.display)
+        let _ = gc_drain_opcodes(pb.fd, rt.display)
+
+        // Keyboard switch to another window on the same workspace, with no pointer motion.
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid_b}")
+        assert state.focused_view_id == vid_b
+        state.needs_render = false
+        rt.all_outputs_dirty = false
+        rt.focus_ipc_surface(mut state, pb.surf)
+        assert state.focused_view_id == vid_b
+        assert rt.focused_wl_surface == pb.surf
+        assert state.input.cursor.is_visible()
+        assert !state.input.cursor.is_client_hidden()
+        assert state.input.cursor.status is .Default
+        assert rt.cursor_surface_id == 0u64
+        assert rt.pointer_wl_surface == pb.surf
+        assert rt.xw.last_pointer_surface == pb.surf
+        assert state.input.pointer_x == 200.0 && state.input.pointer_y == 300.0
+        assert state.needs_render
+        assert rt.all_outputs_dirty
+        let shown_frames = state.compose_outputs(200u64)
+        assert shown_frames.len() == 1u64
+        assert frame_has_band(shown_frames[0], .Cursor)
+        let a_ops = gc_drain_opcodes(pa.fd, rt.display)
+        assert gc_count_op(a_ops.view_of(), vein.proto.EV_WL_POINTER_LEAVE) == 1u64
+        let b_ops = gc_drain_opcodes(pb.fd, rt.display)
+        assert gc_count_op(b_ops.view_of(), vein.proto.EV_WL_POINTER_ENTER) == 1u64
+
+        // The game's lock was released by the switch and stale lock/hide requests cannot reassert.
+        assert !rt.xw.locked_pointer_active
+        assert !rt.handlers.input_ext.pointer_constraints[0].active
+        assert !rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert state.input.cursor.is_visible()
+        assert state.input.cursor.status is .Default
+        assert rt.cursor_surface_id == 0u64
+        rt.handlers.input_ext.pointer_constraints.push(vein.handlers.PointerConstraintRecord {
+            obj_id: 911u64,
+            client_id: pa.client_id,
+            surface_id: pa.surf,
+            locked: true,
+            lifetime: vein.proto.ENUM_ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT,
+            active: false,
+            pending_region_obj_id: 0u64,
+            has_pending_region: false,
+            region_rects: [],
+            hint_x: 0.0,
+            hint_y: 0.0,
+            has_hint: false,
+        })
+        rt.refresh_pointer_constraints(mut state)
+        assert !rt.handlers.input_ext.pointer_constraints[1].active
+        assert !rt.xw.locked_pointer_active
+
+        // The focused destination can still install its own custom cursor, and the game's
+        // stale hide request cannot clobber it while away.
+        let cur_b = gc_add_cursor_surface(mut rt, pb)
+        assert rt.apply_pointer_set_cursor(mut state, pb.client_id, cur_b, 4i32, 4i32)
+        assert gc_cursor_is_surface(state, cur_b, 4i32, 4i32)
+        assert state.input.cursor.is_visible()
+        assert !rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert gc_cursor_is_surface(state, cur_b, 4i32, 4i32)
+        assert rt.cursor_surface_id == cur_b
+
+        // Returning to the game via keyboard restores its stored hidden request.
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid_a}")
+        rt.focus_ipc_surface(mut state, pa.surf)
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+        assert rt.pointer_wl_surface == pa.surf
+        let hidden_again = state.compose_outputs(300u64)
+        assert hidden_again.len() == 1u64
+        assert !frame_has_band(hidden_again[0], .Cursor)
+
+        gc_cleanup(move rt, pa, pb, ps)
+    }
+}
+
+test "game_cursor workspace switch restores custom destination and empty workspace then return hides" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = gc_rt()?
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let pa = gc_add_peer(mut rt, true)
+        let pb = gc_add_peer(mut rt, true)
+        let ps = gc_add_peer(mut rt, false)
+        rt.shell_surface_id = ps.surf
+        rt.shell_client_id = ps.client_id
+
+        let vid_a = add_placed_view(mut state, pa.surf, "game", "Game", artery.state.views.Rect { x: 0, y: 0, width: 960, height: 1080 }, false)
+        let vid_b = add_placed_view(mut state, pb.surf, "editor", "Editor", artery.state.views.Rect { x: 960, y: 0, width: 960, height: 1080 }, false)
+        state.input.move_pointer(1200.0, 300.0, 100u64)
+
+        // Destination B starts focused and records a custom cursor surface.
+        state.focused_view_id = vid_b
+        state.input.keyboard_focus = .Wayland { surface_id: pb.surf, view_id: vid_b }
+        rt.focused_wl_surface = pb.surf
+        rt.pointer_wl_surface = pb.surf
+        rt.entered_pointers.insert(pb.ptr, pb.surf)
+        rt.xw.last_pointer_surface = pb.surf
+        let cur_b = gc_add_cursor_surface(mut rt, pb)
+        assert rt.apply_pointer_set_cursor(mut state, pb.client_id, cur_b, 5i32, 6i32)
+        assert gc_cursor_is_surface(state, cur_b, 5i32, 6i32)
+        assert state.input.cursor.is_visible()
+
+        // Switch keyboard focus to the game, then let the game hide the pointer.
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid_a}")
+        rt.focus_ipc_surface(mut state, pa.surf)
+        assert state.input.cursor.is_visible()
+        assert state.input.cursor.status is .Default
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+
+        // Workspace switch to B: A becomes hidden, B becomes visible/focused.
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.visible\",\"id\":$vid_a,\"visible\":false}")
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.visible\",\"id\":$vid_b,\"visible\":true}")
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid_b}")
+        assert state.focused_view_id == vid_b
+        state.needs_render = false
+        rt.all_outputs_dirty = false
+        rt.focus_ipc_surface(mut state, pb.surf)
+        assert state.input.cursor.is_visible()
+        assert !state.input.cursor.is_client_hidden()
+        assert gc_cursor_is_surface(state, cur_b, 5i32, 6i32)
+        assert rt.cursor_surface_id == cur_b
+        assert rt.cursor_hot_x == 5i32 && rt.cursor_hot_y == 6i32
+        assert rt.pointer_wl_surface == pb.surf
+        assert state.needs_render
+        assert rt.all_outputs_dirty
+        let custom_frames = state.compose_outputs(200u64)
+        assert custom_frames.len() == 1u64
+        assert frame_has_band(custom_frames[0], .Cursor)
+        // Stale hidden game cannot hide B's cursor or alter its stored request while away.
+        assert !rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert state.input.cursor.is_visible()
+        assert gc_cursor_is_surface(state, cur_b, 5i32, 6i32)
+        assert rt.cursor_surface_id == cur_b
+
+        // Workspace switch to an empty workspace focuses the shell surface (default visible cursor).
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.visible\",\"id\":$vid_b,\"visible\":false}")
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"shell.focus\"}")
+        assert state.focused_view_id == 0u32
+        state.needs_render = false
+        rt.all_outputs_dirty = false
+        rt.focus_ipc_surface(mut state, rt.shell_surface_id)
+        assert state.input.cursor.is_visible()
+        assert !state.input.cursor.is_client_hidden()
+        assert state.input.cursor.status is .Default
+        assert rt.cursor_surface_id == 0u64
+        assert rt.pointer_wl_surface == ps.surf
+        assert state.needs_render
+        assert rt.all_outputs_dirty
+        let empty_frames = state.compose_outputs(250u64)
+        assert empty_frames.len() == 1u64
+        assert frame_has_band(empty_frames[0], .Cursor)
+        assert !rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert state.input.cursor.is_visible()
+
+        // Return to the game: its stored hidden request is restored.
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.visible\",\"id\":$vid_a,\"visible\":true}")
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid_a}")
+        rt.focus_ipc_surface(mut state, pa.surf)
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+        assert rt.pointer_wl_surface == pa.surf
+        let returned_hidden = state.compose_outputs(300u64)
+        assert returned_hidden.len() == 1u64
+        assert !frame_has_band(returned_hidden[0], .Cursor)
+
+        // Explicit client show is preserved: returning to a visible game cursor must not auto-hide it.
+        let cur_a = gc_add_cursor_surface(mut rt, pa)
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, cur_a, 2i32, 3i32)
+        assert state.input.cursor.is_visible()
+        assert gc_cursor_is_surface(state, cur_a, 2i32, 3i32)
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"shell.focus\"}")
+        rt.focus_ipc_surface(mut state, rt.shell_surface_id)
+        assert state.input.cursor.is_visible()
+        assert state.input.cursor.status is .Default
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"view.focus\",\"id\":$vid_a}")
+        rt.focus_ipc_surface(mut state, pa.surf)
+        assert state.input.cursor.is_visible()
+        assert gc_cursor_is_surface(state, cur_a, 2i32, 3i32)
+        assert rt.cursor_surface_id == cur_a
+        let menu_frames = state.compose_outputs(350u64)
+        assert menu_frames.len() == 1u64
+        assert frame_has_band(menu_frames[0], .Cursor)
+
+        gc_cleanup(move rt, pa, pb, ps)
+    }
+}
+
+test "game_cursor focus switches preserve idle hiding and session lock" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = gc_rt()?
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let pa = gc_add_peer(mut rt, true)
+        let pb = gc_add_peer(mut rt, true)
+        let ps = gc_add_peer(mut rt, false)
+        rt.shell_surface_id = ps.surf
+        rt.shell_client_id = ps.client_id
+
+        let vid_a = add_placed_view(mut state, pa.surf, "game", "Game", artery.state.views.Rect { x: 0, y: 0, width: 960, height: 1080 }, false)
+        let _ = add_placed_view(mut state, pb.surf, "editor", "Editor", artery.state.views.Rect { x: 960, y: 0, width: 960, height: 1080 }, false)
+        state.focused_view_id = vid_a
+        state.input.keyboard_focus = .Wayland { surface_id: pa.surf, view_id: vid_a }
+        rt.focused_wl_surface = pa.surf
+        rt.pointer_wl_surface = pa.surf
+        rt.entered_pointers.insert(pa.ptr, pa.surf)
+        rt.xw.last_pointer_surface = pa.surf
+        state.input.move_pointer(200.0, 300.0, 100u64)
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert state.input.cursor.status is .Hidden
+
+        // Built-in session lock: a focus transition to the lock/shell surface must not unhide.
+        state.lock_power.locked = true
+        rt.focus_ipc_surface(mut state, ps.surf)
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+        state.lock_power.locked = false
+
+        // External session lock: same preservation while locked.
+        rt.handlers.session_lock.locked = true
+        rt.focus_ipc_surface(mut state, pb.surf)
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+        rt.handlers.session_lock.locked = false
+
+        // Once unlocked, switching focus restores the visible destination cursor.
+        rt.focus_ipc_surface(mut state, pb.surf)
+        assert state.input.cursor.is_visible()
+        assert state.input.cursor.status is .Default
+
+        // Normal idle timeout still hides a visible destination cursor, and a further focus
+        // switch does not clear idle_hidden; pointer activity wakes it normally.
+        state.input.cursor.hide_after_ms = 1000u64
+        state.input.cursor.has_pointer_activity = true
+        state.input.cursor.last_pointer_ms = 5000u64
+        assert !state.input.cursor.tick_idle_hide(5999u64)
+        assert state.input.cursor.tick_idle_hide(6000u64)
+        assert state.input.cursor.idle_hidden
+        assert !state.input.cursor.is_visible()
+        artery.ipc.server.dispatch_line(mut state, shell, "{\"type\":\"shell.focus\"}")
+        rt.focus_ipc_surface(mut state, rt.shell_surface_id)
+        assert state.input.cursor.idle_hidden
+        assert !state.input.cursor.is_visible()
+        let idle_frames = state.compose_outputs(6500u64)
+        assert idle_frames.len() == 1u64
+        assert !frame_has_band(idle_frames[0], .Cursor)
+        assert state.input.cursor.note_pointer_activity(7000u64)
+        assert !state.input.cursor.idle_hidden
+        assert state.input.cursor.is_visible()
+        let wake_frames = state.compose_outputs(7001u64)
+        assert wake_frames.len() == 1u64
+        assert frame_has_band(wake_frames[0], .Cursor)
+
+        gc_cleanup(move rt, pa, pb, ps)
+    }
+}
