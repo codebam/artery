@@ -701,6 +701,74 @@ for (let id = 1; id <= 4; id++) {
     age(0) === '');
 }
 
+/* A visible entry in the bar opens and closes the centre, and popup clicks
+ * through the real shell harness send exactly one action or dismissal with
+ * the right id, never both and never past the popup to the document. */
+{
+  const sh = globalThis.__shell;
+  const centre = () => sh.notificationCentreEl;
+  const entry = () => sh.outputs.get('DP-1').barEl.querySelector('.notifications-entry');
+  const strip = () => sh.outputs.get('DP-1').notificationsEl;
+  const clickStopped = (el, type) => {
+    const tracked = { stopped: false };
+    el.dispatch(type, { stopPropagation() { tracked.stopped = true; } });
+    return tracked.stopped;
+  };
+
+  emit({ type: 'notification.history', entries: [] });
+  check('the bar carries a visible notification centre entry',
+    !!entry() && entry().textContent === '󰂚');
+  let before = sent.length;
+  check('clicking the entry opens the centre and stops the click escaping',
+    clickStopped(entry(), 'click') && centre().hidden === false);
+  check('and it asks for the history on open',
+    sent.slice(before).some((m) => m.type === 'notification.list'));
+  check('clicking the entry again closes it',
+    clickStopped(entry(), 'click') && centre().hidden === true);
+
+  /* Named action on a popup: one action message, no dismiss/expire, and the
+     press and click are kept off the document. */
+  before = sent.length;
+  emit({ type: 'notification.add', id: 700, app_name: 'mail',
+    summary: 'with actions', body: 'body', urgency: 1, timeout: 0,
+    actions: [{ key: 'default', label: 'Open' }, { key: 'reply', label: 'Reply' }] });
+  let card = strip().children[0];
+  const reply = card.querySelector('.notification-actions').children[0];
+  check('popup named action press stops propagation',
+    clickStopped(reply, 'mousedown'));
+  let popupSent = sent.slice(before).filter((m) => String(m.type).startsWith('notification.'));
+  check('named action sends exactly one action with the right id and key',
+    popupSent.length === 1 && popupSent[0].type === 'notification.action'
+    && popupSent[0].id === 700 && popupSent[0].action === 'reply');
+  check('the popup leaves after its action', strip().children.length === 0);
+  reply.dispatch('click', { stopPropagation() {} });
+  popupSent = sent.slice(before).filter((m) => String(m.type).startsWith('notification.'));
+  check('the following click does not send a second action', popupSent.length === 1);
+
+  before = sent.length;
+  emit({ type: 'notification.add', id: 701, app_name: 'mail',
+    summary: 'default action', body: 'body', urgency: 1, timeout: 0,
+    actions: [{ key: 'default', label: 'Open' }] });
+  card = strip().children[0];
+  check('clicking a popup card stops propagation', clickStopped(card, 'mousedown'));
+  popupSent = sent.slice(before).filter((m) => String(m.type).startsWith('notification.'));
+  check('clicking a card with a default invokes it exactly once',
+    popupSent.length === 1 && popupSent[0].type === 'notification.action'
+    && popupSent[0].id === 701 && popupSent[0].action === 'default');
+
+  before = sent.length;
+  emit({ type: 'notification.add', id: 702, app_name: 'mail',
+    summary: 'no action', body: 'body', urgency: 1, timeout: 0, actions: [] });
+  card = strip().children[0];
+  check('clicking a popup card with no action stops propagation',
+    clickStopped(card, 'mousedown'));
+  popupSent = sent.slice(before).filter((m) => String(m.type).startsWith('notification.'));
+  check('a popup with no action falls back to one dismissal',
+    popupSent.length === 1 && popupSent[0].type === 'notification.dismiss'
+    && popupSent[0].id === 702);
+  check('and it leaves the screen', strip().children.length === 0);
+}
+
 /* The three competing overlay pickers exclude each other. Clipboard, launcher
  * and notification centre dock to the same output and take the same keyboard:
  * opening one takes the other two down — hidden, emptied, with their overlay

@@ -26,6 +26,12 @@ function plain(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function trackEvent(el, type) {
+  const tracked = { stopped: false };
+  el.dispatch(type, { stopPropagation() { tracked.stopped = true; } });
+  return tracked;
+}
+
 function makeStyle() {
   return {
     setProperty(name, value) { this[name] = String(value); },
@@ -211,6 +217,44 @@ function makeEnv() {
     function workspaceOf() { return 1; }
     function hostOfWorkspace() { return null; }
     function fullscreenOn() { return null; }
+    function dockToOutput() { return true; }
+    function createPicker({ name, host, isOpen, setOpen, onOpen, onClose }) {
+      const close = () => {
+        if (!isOpen()) return;
+        setOpen(false);
+        onClose?.();
+        host.replaceChildren();
+        host.hidden = true;
+        setOverlay(name, null);
+      };
+      const open = () => {
+        setOpen(true);
+        onOpen?.();
+      };
+      const toggle = () => { if (isOpen()) close(); else open(); };
+      return { open, close, toggle };
+    }
+    function createPickerDialog(className, label) {
+      const d = document.createElement('div');
+      d.className = className;
+      d.setAttribute('role', 'dialog');
+      d.setAttribute('aria-modal', 'true');
+      if (label !== undefined) d.setAttribute('aria-label', label);
+      d.addEventListener('click', (e) => e.stopPropagation?.());
+      return d;
+    }
+    function createPickerEmpty(className, text) {
+      const e = document.createElement('div');
+      e.className = className;
+      e.textContent = text;
+      return e;
+    }
+    function keyNavRowEl(el, label) {
+      if (label) el.setAttribute('aria-label', label);
+      el.tabIndex = -1;
+      return el;
+    }
+    function bindKeyNav() {}
   `, ctx);
   vm.runInContext(SOURCE, ctx);
 
@@ -481,4 +525,161 @@ test('rehomeNotifications moves to surviving output, or dismisses all with zero 
   assert.equal(forgottenLowBattery.includes(-9), true);
   assert.equal(hdmi.notificationsEl.children.length, 0);
   assert.equal(env.overlayCalls.length, overlayWritesBefore); // no overlays left to report
+});
+
+test('popup clicks invoke default and named actions once, dismiss without invocation, and never click through', () => {
+  const env = makeEnv();
+  const { ctx, sent, notifications, groups } = env;
+  const strip = env.outputs.get('DP-1').notificationsEl;
+  const only = () => plain(sent.filter((m) => String(m.type).startsWith('notification.')));
+
+  /* A named action button sends that key for that id exactly once, stops the
+     press from reaching the card, and swallowing the synthesised click keeps
+     it from bubbling out to the document. */
+  ctx.showNotification({
+    id: 500, app_name: 'Mail', summary: 'Named action', body: 'body',
+    timeout: 0, actions: [{ key: 'default', label: 'Open' }, { key: 'reply', label: 'Reply' }],
+  });
+  assert.equal(groups.length, 1);
+  const reply = groups[0].el.querySelector('.notification-actions').children[0];
+  assert.equal(trackEvent(reply, 'click').stopped, true);
+  assert.deepEqual(only(), []);
+  assert.equal(trackEvent(reply, 'mousedown').stopped, true);
+  assert.deepEqual(only(), [{ type: 'notification.action', id: 500, action: 'reply' }]);
+  assert.equal(notifications.has(500), false);
+  assert.equal(strip.children.length, 0);
+  /* The click that follows the press must not send a second action. */
+  assert.equal(trackEvent(reply, 'click').stopped, true);
+  assert.deepEqual(only(), [{ type: 'notification.action', id: 500, action: 'reply' }]);
+
+  /* Clicking the card with a default action invokes that action, not dismiss. */
+  sent.length = 0;
+  ctx.showNotification({
+    id: 501, app_name: 'Mail', summary: 'Default action', body: 'body',
+    timeout: 0, actions: [{ key: 'default', label: 'Open' }, { key: 'open', label: 'Open' }],
+  });
+  let card = groups[0].el;
+  assert.equal(trackEvent(card, 'click').stopped, true); // no click-through
+  assert.deepEqual(only(), []);
+  assert.equal(trackEvent(card, 'mousedown').stopped, true);
+  assert.deepEqual(only(), [{ type: 'notification.action', id: 501, action: 'default' }]);
+  assert.equal(strip.children.length, 0);
+
+  /* A card with no default action falls back to dismissing the message. */
+  sent.length = 0;
+  ctx.showNotification({
+    id: 502, app_name: 'Mail', summary: 'No action', body: 'body',
+    timeout: 0, actions: [],
+  });
+  card = groups[0].el;
+  assert.equal(trackEvent(card, 'mousedown').stopped, true);
+  assert.deepEqual(only(), [{ type: 'notification.dismiss', id: 502 }]);
+  assert.equal(strip.children.length, 0);
+
+  /* The cross dismisses without invoking any action, even where the message
+     carries a default. */
+  sent.length = 0;
+  ctx.showNotification({
+    id: 503, app_name: 'Mail', summary: 'Dismiss me', body: 'body',
+    timeout: 0, actions: [{ key: 'default', label: 'Open' }],
+  });
+  card = groups[0].el;
+  const close = card.querySelector('.notification-dismiss');
+  assert.equal(trackEvent(close, 'click').stopped, true);
+  assert.deepEqual(only(), []);
+  assert.equal(trackEvent(close, 'mousedown').stopped, true);
+  assert.deepEqual(only(), [{ type: 'notification.dismiss', id: 503 }]);
+  assert.equal(strip.children.length, 0);
+});
+
+test('visible centre entry opens and closes the centre; rows act, forget, clear, and show empty state', () => {
+  const env = makeEnv();
+  const { ctx, sent, notificationCentreEl, outputs, doc } = env;
+  const barEl = new El('div', doc);
+  const entry = new El('button', doc);
+  entry.className = 'notifications-entry module';
+  barEl.append(entry);
+  outputs.get('DP-1').barEl = barEl;
+  ctx.wireNotificationEntry(entry);
+  assert.equal(entry.textContent, '󰂚');
+
+  let tracked = trackEvent(entry, 'click');
+  assert.equal(tracked.stopped, true);
+  assert.equal(notificationCentreEl.hidden, false);
+  assert.ok(sent.some((m) => m.type === 'notification.list'));
+  assert.equal(entry.getAttribute('aria-expanded'), 'true');
+  assert.equal(entry.classList.contains('open'), true);
+
+  tracked = trackEvent(entry, 'click');
+  assert.equal(tracked.stopped, true);
+  assert.equal(notificationCentreEl.hidden, true);
+  assert.equal(entry.getAttribute('aria-expanded'), 'false');
+  assert.equal(entry.classList.contains('open'), false);
+
+  const now = Math.floor(Date.now() / 1000);
+  ctx.applyNotificationHistory([
+    {
+      id: 11, app_name: 'mail', summary: 'newest', body: 'hello', urgency: 1,
+      timeout: -1, at: now - 30,
+      actions: [{ key: 'default', label: 'Open' }, { key: 'reply', label: 'Reply' }],
+    },
+    {
+      id: 12, app_name: 'chat', summary: 'older', body: '', urgency: 1,
+      timeout: -1, at: now - 120, actions: [],
+    },
+  ]);
+  assert.equal(entry.textContent, '󰂚 2');
+
+  ctx.toggleNotificationCentre();
+  let dialog = notificationCentreEl.children[0];
+  let list = dialog.children[0];
+  let rows = list.children.filter((el) => el.classList.contains('notification-centre-row'));
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].querySelector('.notification-centre-app').textContent, 'mail');
+  assert.equal(rows[0].querySelector('.notification-centre-summary').textContent, 'newest');
+  assert.equal(rows[0].querySelector('.notification-centre-body').textContent, 'hello');
+
+  const reply = rows[0].querySelector('.notification-centre-actions').children[0];
+  sent.length = 0;
+  tracked = trackEvent(reply, 'click');
+  assert.equal(tracked.stopped, true);
+  assert.deepEqual(plain(sent), [{ type: 'notification.action', id: 11, action: 'reply' }]);
+  assert.equal(notificationCentreEl.hidden, false);
+
+  sent.length = 0;
+  tracked = trackEvent(rows[0], 'click');
+  assert.equal(tracked.stopped, true);
+  assert.deepEqual(plain(sent), [{ type: 'notification.action', id: 11, action: 'default' }]);
+
+  /* A row without a default action does nothing at all and still stops the
+     click from reaching the document. */
+  sent.length = 0;
+  tracked = trackEvent(rows[1], 'click');
+  assert.equal(tracked.stopped, true);
+  assert.deepEqual(plain(sent), []);
+
+  sent.length = 0;
+  tracked = trackEvent(rows[0].querySelector('.notification-centre-forget'), 'click');
+  assert.equal(tracked.stopped, true);
+  assert.deepEqual(plain(sent), [{ type: 'notification.forget', id: 11 }]);
+  assert.equal(notificationCentreEl.hidden, false);
+
+  sent.length = 0;
+  tracked = trackEvent(dialog.children[1].children[0], 'click');
+  assert.equal(tracked.stopped, true);
+  assert.deepEqual(plain(sent), [{ type: 'notification.forget' }]);
+
+  /* Empty history empties the list and says so. */
+  ctx.applyNotificationHistory([]);
+  assert.equal(entry.textContent, '󰂚');
+  dialog = notificationCentreEl.children[0];
+  list = dialog.children[0];
+  rows = list.children.filter((el) => el.classList.contains('notification-centre-row'));
+  assert.equal(rows.length, 0);
+  const empty = list.querySelector('.notification-centre-empty');
+  assert.equal(empty.textContent, 'No notifications.');
+
+  ctx.toggleNotificationCentre();
+  assert.equal(notificationCentreEl.hidden, true);
+  assert.equal(entry.getAttribute('aria-expanded'), 'false');
 });

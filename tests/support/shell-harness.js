@@ -286,6 +286,13 @@ function createShellHarness() {
       child.className = `${c} module`;
       barRight.append(child);
     }
+    const notificationsEntry = new El('button');
+    notificationsEntry.className = 'notifications-entry module';
+    notificationsEntry.setAttribute('type', 'button');
+    notificationsEntry.setAttribute('aria-label', 'Notifications');
+    notificationsEntry.setAttribute('aria-expanded', 'false');
+    notificationsEntry.textContent = '󰂚';
+    barRight.append(notificationsEntry);
     barEnd.append(barRight);
     bar.append(barEnd);
 

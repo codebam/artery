@@ -1030,6 +1030,7 @@ function widgetTitle(w) {
 function moduleTitle(name) {
   switch (name) {
     case 'tray': return '';
+    case 'notifications': return 'notifications';
     case 'clock': return 'clock';
     case 'net': return 'network';
     case 'disk': return 'free on /';
@@ -1169,7 +1170,9 @@ function syncBarWidgets(output) {
  * stylesheet matches it as it always has. */
 function rightElementClass(item) {
   if (typeof item === 'string') {
-    return item === 'mode' ? 'mode' : `module ${item}`;
+    if (item === 'mode') return 'mode';
+    if (item === 'notifications') return 'module notifications-entry';
+    return `module ${item}`;
   }
   return 'module widget';
 }
@@ -1213,6 +1216,9 @@ function syncBarRight(output) {
       };
       output.modeEl = container.querySelector('.mode');
     }
+    if (typeof wireNotificationEntry === 'function') {
+      wireNotificationEntry(container.querySelector('.notifications-entry'));
+    }
     syncBarWidgets(output);
     return;
   }
@@ -1238,8 +1244,13 @@ function syncBarRight(output) {
   const widgetDefs = [];
   const widgetEls = [];
   syncElements(container, els, items,
-    () => {
-      const el = makeEl('span');
+    (item) => {
+      const el = makeEl(item === 'notifications' ? 'button' : 'span');
+      if (item === 'notifications') {
+        el.type = 'button';
+        el.setAttribute('type', 'button');
+        el.textContent = '󰂚';
+      }
       wireWidget(el);
       return el;
     },
@@ -1255,6 +1266,9 @@ function syncBarRight(output) {
            becoming a module. */
         if (el.dataset) delete el.dataset.widget;
         setModuleTitle(el, moduleTitle(item));
+        if (item === 'notifications' && typeof wireNotificationEntry === 'function') {
+          wireNotificationEntry(el);
+        }
       } else {
         el._widget = item;
         el._module = null;

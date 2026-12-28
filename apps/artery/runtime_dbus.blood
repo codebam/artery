@@ -378,32 +378,41 @@ priv struct TrayMenuClosedMsg {
 }
 
 @derive(std.Json)
+priv struct NotificationActionWire {
+    key: str
+    label: str
+}
+
+@derive(std.Json)
 priv struct NotificationAddMsg {
     @std.Json(rename: "type")
     kind: str = "notification.add"
     id: u32
-    app: str
+    app_name: str
+    icon: str
     summary: str
     body: str
-    icon: str
     urgency: u8
+    timeout: i32
+    actions: Vec<NotificationActionWire>
     suppress_sound: bool
     @std.Json(omit_empty)
     image_path: Option<str> = .None
     @std.Json(omit_empty)
     desktop_entry: Option<str> = .None
     at: i64
-    timeout: i32
 }
 
 @derive(std.Json)
 priv struct NotificationHistoryItemWire {
     id: u32
-    app: str
+    app_name: str
+    icon: str
     summary: str
     body: str
-    icon: str
     urgency: u8
+    timeout: i32
+    actions: Vec<NotificationActionWire>
     at: i64
     @std.Json(omit_empty)
     image_path: Option<str> = .None
@@ -415,7 +424,7 @@ priv struct NotificationHistoryItemWire {
 priv struct NotificationHistoryMsg {
     @std.Json(rename: "type")
     kind: str = "notification.history"
-    items: Vec<NotificationHistoryItemWire>
+    entries: Vec<NotificationHistoryItemWire>
 }
 
 @derive(std.Json)
@@ -1877,7 +1886,9 @@ pub fn poll_dbus(
     if !expired_notifs.is_empty() {
         let _ = provide { std.mem.Arena } {
             for nid in expired_notifs {
-                let _ = rt.dbus_state.notif_times.remove(nid)
+                if !rt.notifications.in_history(nid) {
+                    let _ = rt.dbus_state.notif_times.remove(nid)
+                }
                 if exp_owners.get_view(nid) is .Some(owner) {
                     let sig = artery.services.encode_notification_closed(nid, .Expired)
                     emit_signal_safe(dc, owner, artery.services.NOTIFY_PATH, artery.services.NOTIFY_IFACE, "NotificationClosed", sig)
@@ -2887,7 +2898,87 @@ priv fn handle_portal_settings(
 // org.freedesktop.Notifications
 // ---------------------------------------------------------------------------
 
-priv fn handle_notifications_call(
+priv fn wire_actions_from_raw(raw: [str]) -> Vec<NotificationActionWire> {
+    let out: Vec<NotificationActionWire> = []
+    let i: u64 = 0
+    while i + 1u64 < raw.len() && out.len() < artery.services.MAX_ACTIONS {
+        out.push(NotificationActionWire {
+            key: artery.services.truncate_utf8(raw[i], artery.services.MAX_ACTION_KEY),
+            label: artery.services.truncate_utf8(raw[i + 1u64], artery.services.MAX_ACTION_LABEL),
+        })
+        i += 2u64
+    }
+    out
+}
+
+priv fn wire_actions_from_record(actions: [artery.services.NotificationAction]) -> Vec<NotificationActionWire> {
+    let out: Vec<NotificationActionWire> = []
+    let i: u64 = 0
+    while i < actions.len() {
+        out.push(NotificationActionWire {
+            key: actions[i].key.clone(),
+            label: actions[i].label.clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_notification_add_json(
+    id: u32,
+    app_name: str,
+    icon: str,
+    summary: str,
+    body: str,
+    urgency: u8,
+    timeout: i32,
+    move actions: Vec<NotificationActionWire>,
+    suppress_sound: bool,
+    image_path: str,
+    desktop_entry: str,
+    at: i64,
+) -> str {
+    std.json.encode(NotificationAddMsg {
+        id,
+        app_name: app_name.clone(),
+        icon: icon.clone(),
+        summary: summary.clone(),
+        body: body.clone(),
+        urgency,
+        timeout,
+        actions,
+        suppress_sound,
+        image_path: non_empty_opt(image_path),
+        desktop_entry: non_empty_opt(desktop_entry),
+        at,
+    })
+}
+
+priv fn build_notification_history_json(rt: artery.runtime.ArteryRuntime) -> str {
+    let entries: Vec<NotificationHistoryItemWire> = []
+    let n = rt.notifications.history.len()
+    for idx in 0..n {
+        let rev = n - 1 - idx
+        let rec = rt.notifications.history[rev]
+        let at = rt.dbus_state.notif_times.get_cloned(rec.id) ?? 0
+        entries.push(NotificationHistoryItemWire {
+            id: rec.id,
+            app_name: rec.app_name.clone(),
+            icon: rec.app_icon.clone(),
+            summary: rec.summary.clone(),
+            body: rec.body.clone(),
+            urgency: rec.urgency,
+            timeout: rec.expire_timeout,
+            actions: wire_actions_from_record(rec.actions.view_of()),
+            at,
+            image_path: non_empty_opt(rec.image_path),
+            desktop_entry: non_empty_opt(rec.desktop_entry),
+        })
+    }
+    std.json.encode(NotificationHistoryMsg { entries })
+}
+
+pub fn handle_notifications_call(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
@@ -2923,6 +3014,8 @@ priv fn handle_notifications_call(
                 emit_signal_safe(dc, owner, artery.services.NOTIFY_PATH, artery.services.NOTIFY_IFACE, "NotificationClosed", sig)
             }
             state.ipc.broadcast("{\"type\":\"notification.close\",\"id\":$id}", false)
+            let history_json = build_notification_history_json(rt)
+            state.ipc.broadcast(history_json, true)
         }
         reply_empty(dc, msg)
         return
@@ -2942,6 +3035,7 @@ priv fn handle_notifications_call(
         }
         let hints = artery.services.parse_notification_hints(mut d)
         let expire_timeout = try { d.read_i32()? } catch { std.Malformed { .. } => -1i32 }
+        let wire_actions = wire_actions_from_raw(actions.view_of())
         let (id, _) = rt.notifications.notify_at(
             app_name, replaces_id, app_icon, summary, body,
             actions.view_of(), expire_timeout, hints.urgency,
@@ -2965,22 +3059,14 @@ priv fn handle_notifications_call(
         r.push_u32(id)
         let _ = send_reply_ok(dc, msg.sender, msg.serial, r)
 
-        state.ipc.broadcast(
-            std.json.encode(NotificationAddMsg {
-                id,
-                app: app_name,
-                summary,
-                body,
-                icon: app_icon,
-                urgency: hints.urgency,
-                suppress_sound: hints.suppress_sound,
-                image_path: non_empty_opt(hints.image_path),
-                desktop_entry: non_empty_opt(hints.desktop_entry),
-                at: now_sec,
-                timeout: expire_timeout,
-            }),
-            false,
+        let add_json = build_notification_add_json(
+            id, app_name, app_icon, summary, body,
+            hints.urgency, expire_timeout, move wire_actions,
+            hints.suppress_sound, hints.image_path, hints.desktop_entry, now_sec,
         )
+        state.ipc.broadcast(add_json, false)
+        let history_json = build_notification_history_json(rt)
+        state.ipc.broadcast(history_json, true)
         return
     }
     reply_err(dc, msg, "org.freedesktop.DBus.Error.UnknownMethod", "unknown Notifications method")
@@ -3004,28 +3090,6 @@ priv fn update_notif_times(
     } else {
         notif_times.insert(id, now_sec)
     }
-}
-
-priv fn build_notification_history_json(rt: artery.runtime.ArteryRuntime) -> str {
-    let items: Vec<NotificationHistoryItemWire> = []
-    let n = rt.notifications.history.len()
-    for idx in 0..n {
-        let rev = n - 1 - idx
-        let rec = rt.notifications.history[rev]
-        let at = rt.dbus_state.notif_times.get_cloned(rec.id) ?? 0
-        items.push(NotificationHistoryItemWire {
-            id: rec.id,
-            app: rec.app_name.clone(),
-            summary: rec.summary.clone(),
-            body: rec.body.clone(),
-            icon: rec.app_icon.clone(),
-            urgency: rec.urgency,
-            at,
-            image_path: non_empty_opt(rec.image_path),
-            desktop_entry: non_empty_opt(rec.desktop_entry),
-        })
-    }
-    std.json.encode(NotificationHistoryMsg { items })
 }
 
 // ---------------------------------------------------------------------------
@@ -6830,7 +6894,9 @@ pub fn handle_service_ipc(
         let id = (raw_id_u64(req.id) ?? 0).to_u32()
         if id != 0u32 {
             let owner_opt = rt.notifications.expire(id)
-            let _ = rt.dbus_state.notif_times.remove(id)
+            if !rt.notifications.in_history(id) {
+                let _ = rt.dbus_state.notif_times.remove(id)
+            }
             if rt.dbus_session is .Some(dc) && owner_opt is .Some(owner) {
                 let _ = provide { std.mem.Arena } {
                     let sig = artery.services.encode_notification_closed(id, .Expired)
@@ -6846,7 +6912,9 @@ pub fn handle_service_ipc(
         let id = (raw_id_u64(req.id) ?? 0).to_u32()
         if id != 0u32 {
             let owner_opt = rt.notifications.dismiss(id)
-            let _ = rt.dbus_state.notif_times.remove(id)
+            if !rt.notifications.in_history(id) {
+                let _ = rt.dbus_state.notif_times.remove(id)
+            }
             if rt.dbus_session is .Some(dc) && owner_opt is .Some(owner) {
                 let _ = provide { std.mem.Arena } {
                     let sig = artery.services.encode_notification_closed(id, .Dismissed)
@@ -6870,9 +6938,11 @@ pub fn handle_service_ipc(
                     }
                 }
             }
-            let _ = rt.notifications.dismiss(id)
+            let _ = rt.notifications.forget(id)
             let _ = rt.dbus_state.notif_times.remove(id)
             state.ipc.broadcast(std.json.encode(IdEventMsg { kind: "notification.close", id }), false)
+            let history_json = build_notification_history_json(rt)
+            state.ipc.broadcast(history_json, true)
         }
         return
     }
@@ -6884,6 +6954,8 @@ pub fn handle_service_ipc(
             rt.notifications.transient_ids.clear()
             rt.notifications.evicted_ids.clear()
             rt.dbus_state.notif_times.clear()
+            let history_json = build_notification_history_json(rt)
+            state.ipc.broadcast(history_json, true)
         } else {
             match raw_id_u64(req.id) {
                 .Some(id_u64) => {
@@ -6892,8 +6964,10 @@ pub fn handle_service_ipc(
                         send_ipc_error(mut state, client_id, "notification.forget", "invalid notification id")
                     } else {
                         let id = id_u64.to_u32()
-                        let _ = rt.notifications.dismiss(id)
+                        let _ = rt.notifications.forget(id)
                         let _ = rt.dbus_state.notif_times.remove(id)
+                        let history_json = build_notification_history_json(rt)
+                        state.ipc.broadcast(history_json, true)
                     }
                 }
                 .None => {
@@ -10771,6 +10845,23 @@ test "notification.action broadcasts close and malformed forget keeps history" {
         rt.event_loop.destroy()
         rt.display.destroy()
     }
+}
+
+test "notification add wire carries app_name and action pairs for shell click routing" {
+    let raw: [str; 5] = ["default", "Open", "reply", "Reply", "orphan"]
+    let actions = wire_actions_from_raw(raw)
+    let json = build_notification_add_json(
+        7u32, "Mail", "mail", "Subject", "Body", 2u8, -1i32,
+        move actions, false, "", "", 1700000000i64,
+    )
+    assert json.contains("\"type\":\"notification.add\"")
+    assert json.contains("\"id\":7")
+    assert json.contains("\"app_name\":\"Mail\"")
+    assert !json.contains("\"app\":")
+    assert json.contains("\"timeout\":-1")
+    assert json.contains("\"urgency\":2")
+    assert json.contains("\"actions\":[{\"key\":\"default\",\"label\":\"Open\"},{\"key\":\"reply\",\"label\":\"Reply\"}]")
+    assert json.contains("\"at\":1700000000")
 }
 
 test "screensaver active state and elapsed active seconds track lock/idle state" {

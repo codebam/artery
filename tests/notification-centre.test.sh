@@ -134,11 +134,15 @@ fi
 # never drawn, because nothing is drawing.
 notify() {
 	local summary=$1 body=$2 replaces=${3:-0}
+	local actions=${4:-"@as []"}
+	# Every argument carries its D-Bus type: the compositor does not expose
+	# Introspectable, so a bare `0` is parsed by gdbus as int32 and the
+	# `Notify` body would arrive with the wrong tags and lose its strings.
 	gdbus call --session --dest org.freedesktop.Notifications \
 		--object-path /org/freedesktop/Notifications \
 		--method org.freedesktop.Notifications.Notify \
-		"test-app" "$replaces" "" "$summary" "$body" \
-		"[]" "{}" 5000 2>&1
+		"@s 'test-app'" "@u $replaces" "@s ''" "@s '$summary'" "@s '$body'" \
+		"$actions" "@a{sv} {}" "@i 5000" 2>&1
 }
 
 # The id the server handed out, which is what every request below names.
@@ -157,7 +161,7 @@ history_now() {
 		grep '"notification.history"' | tail -1 || true
 }
 
-first=$(notify "the first one" "a body")
+first=$(notify "the first one" "a body" 0 "@as ['default', 'Open', 'reply', 'Reply']")
 check "the bus answered with an id" yes \
 	"$([ -n "$(id_of "$first")" ] && echo yes || echo no)"
 first_id=$(id_of "$first")
@@ -169,6 +173,13 @@ history=$(history_now)
 check "both notifications are in the history" yes \
 	"$(echo "$history" | grep -q "the first one" &&
 		echo "$history" | grep -q "the second one" && echo yes || echo no)"
+
+check "history entries name their application for the shell" yes \
+	"$(echo "$history" | grep -q '"app_name":"test-app"' && echo yes || echo no)"
+
+check "and carry their actions for the centre buttons" yes \
+	"$(echo "$history" | grep -q '"actions":\[{"key":"default","label":"Open"},{"key":"reply","label":"Reply"}\]' &&
+		echo yes || echo no)"
 
 # Newest first, which is the order a centre shows them in. Checked by which
 # summary the reply names first rather than by parsing it: the order is the
@@ -186,6 +197,8 @@ check "and each entry carries the time it arrived" yes \
 history=$(history_now)
 check "an expired notification stays in the history" yes \
 	"$(echo "$history" | grep -q "the first one" && echo yes || echo no)"
+check "and keeps its arrival time while kept" yes \
+	"$(echo "$history" | grep -q '"at":[0-9]\{10\}' && echo yes || echo no)"
 
 # One acted on does not: a mail opened is not something to go back to.
 "$viewport" msg --socket "$socket" -t notification.action --id "$second_id" \

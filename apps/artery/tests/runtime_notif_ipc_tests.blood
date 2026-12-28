@@ -24,8 +24,9 @@ priv fn notif_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSy
 }
 
 priv fn notif_seed(mut rt: artery.runtime.ArteryRuntime) -> (u32, u32) {
+    let actions: [str; 4] = ["default", "Open", "reply", "Reply"]
     let (id1, _) = rt.notifications.notify_at(
-        "app1", 0u32, "icon1", "First", "Body1", [], 5000i32, 1u8,
+        "app1", 0u32, "icon1", "First", "Body1", actions, 5000i32, 1u8,
         "", "", false, false, "/tmp/one.png", "app1.desktop", .Some(":1.10"), 1000u64,
     )
     let (id2, _) = rt.notifications.notify_at(
@@ -53,16 +54,22 @@ test "notification ipc: list emits newest-first JSON history with notif_times ti
         assert lines.len() == 1u64
         let payload = lines[0]
         assert payload.contains("\"type\":\"notification.history\"")
+        // The shell's centre reads `entries`, shaped like notification.add.
+        assert payload.contains("\"entries\":[")
+        assert !payload.contains("\"items\":")
         assert payload.contains("\"id\":$id1")
         assert payload.contains("\"id\":$id2")
-        assert payload.contains("\"app\":\"app1\"")
+        assert payload.contains("\"app_name\":\"app1\"")
         assert payload.contains("\"summary\":\"First\"")
         assert payload.contains("\"body\":\"Body1\"")
         assert payload.contains("\"icon\":\"icon1\"")
         assert payload.contains("\"urgency\":1")
+        assert payload.contains("\"timeout\":5000")
+        assert payload.contains("\"actions\":[{\"key\":\"default\",\"label\":\"Open\"},{\"key\":\"reply\",\"label\":\"Reply\"}]")
         assert payload.contains("\"at\":1700000001")
         assert payload.contains("\"image_path\":\"/tmp/one.png\"")
         assert payload.contains("\"desktop_entry\":\"app1.desktop\"")
+        assert payload.contains("\"app_name\":\"app2\"")
         assert payload.contains("\"summary\":\"Second\"")
         assert payload.contains("\"at\":1700000002")
         // Most recent notification (id2) appears before older id1.
@@ -75,7 +82,7 @@ test "notification ipc: list emits newest-first JSON history with notif_times ti
     }
 }
 
-test "notification ipc: expire and dismiss clean history, owners, notif_times, broadcast, and ignore id 0" {
+test "notification ipc: expire and dismiss keep history, owner, and timestamp while ignoring id 0" {
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
         let rt = notif_new_rt()?
         let state = new_test_state()
@@ -89,23 +96,38 @@ test "notification ipc: expire and dismiss clean history, owners, notif_times, b
         assert rt.notifications.history.len() == 2u64
         assert rt.dbus_state.notif_times.len() == 2u64
 
+        // A popup timing out tells the shell to close it, but a non-transient
+        // record stays accessible in history with its owner and timestamp.
         artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.expire\",\"id\":$id1}")
         let exp_lines = take_client_lines(mut state, client)
         assert exp_lines.len() == 1u64
         assert exp_lines[0].contains("\"type\":\"notification.close\"")
         assert exp_lines[0].contains("\"id\":$id1")
-        assert rt.notifications.history.len() == 1u64
-        assert rt.notifications.history[0].id == id2
-        assert !rt.notifications.owners.contains(id1)
-        assert rt.notifications.owners.contains(id2)
-        assert !rt.dbus_state.notif_times.contains(id1)
-        assert rt.dbus_state.notif_times.contains(id2)
+        assert rt.notifications.history.len() == 2u64
+        assert rt.notifications.in_history(id1)
+        assert rt.notifications.owners.contains(id1)
+        assert rt.dbus_state.notif_times.contains(id1)
 
+        // Dismissing with the cross is also not the same as dealing with it.
         artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.dismiss\",\"id\":$id2}")
         let dis_lines = take_client_lines(mut state, client)
         assert dis_lines.len() == 1u64
         assert dis_lines[0].contains("\"type\":\"notification.close\"")
         assert dis_lines[0].contains("\"id\":$id2")
+        assert rt.notifications.history.len() == 2u64
+        assert rt.notifications.in_history(id2)
+        assert rt.notifications.owners.contains(id2)
+        assert rt.dbus_state.notif_times.contains(id2)
+
+        // Acting on an expired/dismissed history row still knows its owner.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.action\",\"id\":$id1,\"action\":\"default\"}")
+        assert rt.notifications.history.len() == 1u64
+        assert rt.notifications.history[0].id == id2
+        assert !rt.notifications.owners.contains(id1)
+        assert !rt.dbus_state.notif_times.contains(id1)
+
+        // Forgetting ends the remaining history row and releases its metadata.
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.forget\"}")
         assert rt.notifications.history.is_empty()
         assert rt.notifications.owners.is_empty()
         assert rt.dbus_state.notif_times.is_empty()
@@ -135,9 +157,12 @@ test "notification ipc: action dismisses target and cleans notif_times while id 
         assert !rt.dbus_state.notif_times.contains(id1)
         assert rt.dbus_state.notif_times.contains(id2)
         let act1_lines = take_client_lines(mut state, client)
-        assert act1_lines.len() == 1u64
+        assert act1_lines.len() == 2u64
         assert act1_lines[0].contains("\"type\":\"notification.close\"")
         assert act1_lines[0].contains("\"id\":$id1")
+        assert act1_lines[1].contains("\"type\":\"notification.history\"")
+        assert !act1_lines[1].contains("\"id\":$id1")
+        assert act1_lines[1].contains("\"id\":$id2")
 
         // Missing action field still dismisses the targeted notification.
         artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.action\",\"id\":$id2}")
@@ -145,9 +170,11 @@ test "notification ipc: action dismisses target and cleans notif_times while id 
         assert rt.notifications.owners.is_empty()
         assert rt.dbus_state.notif_times.is_empty()
         let act2_lines = take_client_lines(mut state, client)
-        assert act2_lines.len() == 1u64
+        assert act2_lines.len() == 2u64
         assert act2_lines[0].contains("\"type\":\"notification.close\"")
         assert act2_lines[0].contains("\"id\":$id2")
+        assert act2_lines[1].contains("\"type\":\"notification.history\"")
+        assert act2_lines[1].contains("\"entries\":[]")
 
         notif_drop_rt(move rt)
     }
@@ -167,13 +194,20 @@ test "notification ipc: forget removes a single ID or clears all history when ID
         assert rt.notifications.owners.contains(id2)
         assert !rt.dbus_state.notif_times.contains(id1)
         assert rt.dbus_state.notif_times.contains(id2)
-        assert take_client_lines(mut state, client).is_empty()
+        let forget_one_lines = take_client_lines(mut state, client)
+        assert forget_one_lines.len() == 1u64
+        assert forget_one_lines[0].contains("\"type\":\"notification.history\"")
+        assert !forget_one_lines[0].contains("\"id\":$id1")
+        assert forget_one_lines[0].contains("\"id\":$id2")
 
         artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.forget\"}")
         assert rt.notifications.history.is_empty()
         assert rt.notifications.owners.is_empty()
         assert rt.dbus_state.notif_times.is_empty()
-        assert take_client_lines(mut state, client).is_empty()
+        let forget_all_lines = take_client_lines(mut state, client)
+        assert forget_all_lines.len() == 1u64
+        assert forget_all_lines[0].contains("\"type\":\"notification.history\"")
+        assert forget_all_lines[0].contains("\"entries\":[]")
 
         // Empty history still serializes as an empty notification.history list.
         artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.list\"}")
@@ -181,6 +215,43 @@ test "notification ipc: forget removes a single ID or clears all history when ID
         assert empty_lines.len() == 1u64
         assert empty_lines[0].contains("\"type\":\"notification.history\"")
         assert !empty_lines[0].contains("\"id\":")
+
+        notif_drop_rt(move rt)
+    }
+}
+
+test "notification ipc: transient expire and dismiss release owner and timestamp without history" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt = notif_new_rt()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let (tid1, _) = rt.notifications.notify_at(
+            "app", 0u32, "", "Transient one", "", [], 5000i32, 1u8,
+            "", "", false, true, "", "", .Some(":1.30"), 1000u64,
+        )
+        let (tid2, _) = rt.notifications.notify_at(
+            "app", 0u32, "", "Transient two", "", [], 5000i32, 1u8,
+            "", "", false, true, "", "", .Some(":1.31"), 1000u64,
+        )
+        assert rt.notifications.history.is_empty()
+        assert rt.notifications.owners.contains(tid1)
+        assert rt.notifications.owners.contains(tid2)
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.expire\",\"id\":$tid1}")
+        assert !rt.notifications.owners.contains(tid1)
+        assert rt.notifications.owners.contains(tid2)
+        assert rt.notifications.history.is_empty()
+        let exp_lines = take_client_lines(mut state, client)
+        assert exp_lines.len() == 1u64
+        assert exp_lines[0].contains("\"type\":\"notification.close\"")
+
+        artery.runtime_dbus.handle_service_ipc(mut rt, mut state, client, "{\"type\":\"notification.dismiss\",\"id\":$tid2}")
+        assert rt.notifications.owners.is_empty()
+        assert rt.notifications.transient_ids.is_empty()
+        assert rt.notifications.history.is_empty()
+        let dis_lines = take_client_lines(mut state, client)
+        assert dis_lines.len() == 1u64
+        assert dis_lines[0].contains("\"type\":\"notification.close\"")
 
         notif_drop_rt(move rt)
     }

@@ -35,14 +35,18 @@ const notificationCentrePicker = createPicker({
        has no use for it. */
     send({ type: 'notification.list' });
     renderNotificationCentre();
+    renderNotificationEntries();
   },
+  onClose: () => renderNotificationEntries(),
 });
 
 /* Open it, or take it down. Bound to Mod4+Shift+m by default, which arrives
  * here as a shell command — the compositor routes the chord, so opening is
- * never a key handler. Steering inside it is: the centre takes the keyboard
- * on the way up so that the arrow keys reach the rows rather than the window
- * underneath, and hands it back on the way down. See keys.js. */
+ * never a key handler. The bar's bell entry calls the same toggle, so the
+ * centre is reachable by pointer as well as by chord. Steering inside it is:
+ * the centre takes the keyboard on the way up so that the arrow keys reach the
+ * rows rather than the window underneath, and hands it back on the way down.
+ * See keys.js. */
 function toggleNotificationCentre() {
   notificationCentrePicker.toggle();
 }
@@ -51,11 +55,66 @@ function closeNotificationCentre() {
   notificationCentrePicker.close();
 }
 
+/* Install the entry's click once, wherever the default bar or a `bar_items`
+ * override built it; the element can be reused across config changes, so the
+ * marker lives on it rather than in a list. Called from bar.js when the entry
+ * is built and again from every render so an element that existed before the
+ * wiring ran still answers the pointer. */
+function installNotificationEntry(el) {
+  if (!el || el._notificationsEntryWired) return;
+  el._notificationsEntryWired = true;
+  if (!el.textContent) el.textContent = '󰂚';
+  if (el.type === undefined && el.setAttribute) el.setAttribute('type', 'button');
+  el.addEventListener('click', (event) => {
+    /* The document's click listener closes pickers that were missed. This
+       click asked for the centre, so it must not reach that listener or the
+       centre would open and close in one gesture. */
+    event?.stopPropagation?.();
+    toggleNotificationCentre();
+  });
+}
+
+function wireNotificationEntry(el) {
+  if (!el) return;
+  installNotificationEntry(el);
+  renderNotificationEntries();
+}
+
+function notificationEntryElements() {
+  const found = [];
+  for (const output of outputs.values()) {
+    const el = output?.barEl?.querySelector?.('.notifications-entry');
+    if (el && !found.includes(el)) found.push(el);
+  }
+  return found;
+}
+
+/* Draw the entry's label and count from the history the compositor gave us,
+ * and mark it while the centre is up. */
+function renderNotificationEntries() {
+  const count = notificationHistory.length;
+  const text = count > 0 ? `󰂚 ${count}` : '󰂚';
+  const label = count > 0
+    ? `Notifications, ${count} waiting`
+    : 'Notifications';
+  for (const el of notificationEntryElements()) {
+    installNotificationEntry(el);
+    if (el.textContent !== text) el.textContent = text;
+    if (el.getAttribute?.('aria-label') !== label) el.setAttribute?.('aria-label', label);
+    if (el.getAttribute?.('aria-expanded') !== (notificationCentreOpen ? 'true' : 'false')) {
+      el.setAttribute?.('aria-expanded', notificationCentreOpen ? 'true' : 'false');
+    }
+    el.classList?.toggle?.('open', notificationCentreOpen);
+  }
+}
+
 /* What the compositor last sent. Drawn only if the centre is open — the
  * message arrives on every notification, and redrawing a hidden element would
- * be a composited frame of the whole desktop per message. */
+ * be a composited frame of the whole desktop per message. The bar entry's
+ * count is cheap and always kept current. */
 function applyNotificationHistory(entries) {
   notificationHistory = Array.isArray(entries) ? entries : [];
+  renderNotificationEntries();
   if (notificationCentreOpen) renderNotificationCentre();
 }
 
@@ -217,11 +276,15 @@ function notificationRow(entry) {
   }
 
   const actions = (entry.actions ?? []).filter((a) => a.key !== 'default');
+  const fallback = (entry.actions ?? []).find((a) => a.key === 'default');
+
   if (actions.length > 0) {
     const buttons = document.createElement('div');
     buttons.className = 'notification-centre-actions';
     for (const action of actions) {
       const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('type', 'button');
       button.textContent = action.label || action.key;
       button.addEventListener('click', (e) => {
         e.stopPropagation?.();
@@ -240,14 +303,16 @@ function notificationRow(entry) {
   /* Clicking the row invokes the default action where there is one, which is
      what clicking the popup does. Where there is none the row does nothing:
      a click that silently threw the message away would be a way to lose the
-     thing the centre exists to keep. */
-  const fallback = (entry.actions ?? []).find((a) => a.key === 'default');
-  if (fallback) {
-    row.addEventListener('click', () => {
+     thing the centre exists to keep. The dialog stops the event from reaching
+     the document click handler that closes pickers, and stopping it here too
+     keeps a click on a row from looking like a click that missed the dialog. */
+  row.addEventListener('click', (e) => {
+    e.stopPropagation?.();
+    if (fallback) {
       send({ type: 'notification.action', id: entry.id, action: 'default' });
-    });
-    row.classList.add('notification-centre-clickable');
-  }
+    }
+  });
+  if (fallback) row.classList.add('notification-centre-clickable');
 
   return row;
 }
@@ -392,6 +457,16 @@ function notificationTimeoutMs(message) {
     : (timeout === 0 || critical ? 0 : NOTIFICATION_TIMEOUT_MS);
 }
 
+/* Invoke one action on a popup message, at most once. Removing the record
+ * locally is not a dismissal or expiry the sender hears about: the action
+ * message itself is what tells it, and the compositor broadcasts the close. */
+function invokeNotificationAction(record, actionKey) {
+  if (!record || record.actionInvoked || !notifications.has(record.id)) return;
+  record.actionInvoked = true;
+  send({ type: 'notification.action', id: record.id, action: actionKey });
+  dropNotification(record.id, false);
+}
+
 /* One message inside a card: its body and its own action buttons. */
 function notificationItem(record) {
   const item = document.createElement('div');
@@ -413,11 +488,18 @@ function notificationItem(record) {
     row.className = 'notification-actions';
     for (const action of actions) {
       const button = document.createElement('button');
+      button.type = 'button';
+      button.setAttribute('type', 'button');
       button.textContent = action.label || action.key;
       button.addEventListener('mousedown', (event) => {
-        event.stopPropagation();
-        send({ type: 'notification.action', id: record.id, action: action.key });
-        dropNotification(record.id, false);
+        event.stopPropagation?.();
+        invokeNotificationAction(record, action.key);
+      });
+      /* Swallow the synthesised click too: the press already acted, and the
+         click must not reach the document handler that closes open pickers or
+         fall through to whatever is behind the popup. */
+      button.addEventListener('click', (event) => {
+        event.stopPropagation?.();
       });
       row.append(button);
     }
@@ -511,33 +593,43 @@ function buildNotificationGroup(output, message) {
   };
 
   expandEl.addEventListener('mousedown', (event) => {
-    event.stopPropagation();
+    event.stopPropagation?.();
     group.expanded = !group.expanded;
     syncNotificationGroup(group);
     reportNotificationRect();
   });
+  expandEl.addEventListener('click', (event) => {
+    event.stopPropagation?.();
+  });
 
   close.addEventListener('mousedown', (event) => {
-    event.stopPropagation();
+    event.stopPropagation?.();
     dismissNotificationGroup(group);
+  });
+  close.addEventListener('click', (event) => {
+    event.stopPropagation?.();
   });
 
   /* Clicking the card does what clicking a popup always did: the newest
      message's default action, or dismiss. Dismiss here means the whole group —
      a count is a claim that these are one thing, and closing one of five from
      the card would leave the other four with no way off the screen but the
-     close button. */
-  el.addEventListener('mousedown', () => {
+     close button. The click is swallowed so a press on a popup never reaches
+     the document handler that closes open pickers underneath it. */
+  el.addEventListener('mousedown', (event) => {
+    event.stopPropagation?.();
     const latest = group.messages[group.messages.length - 1];
     if (!latest) return;
     const fallback = (latest.message.actions ?? [])
       .find((a) => a.key === 'default');
     if (fallback) {
-      send({ type: 'notification.action', id: latest.id, action: 'default' });
-      dropNotification(latest.id, false);
+      invokeNotificationAction(latest, 'default');
     } else {
       dismissNotificationGroup(group);
     }
+  });
+  el.addEventListener('click', (event) => {
+    event.stopPropagation?.();
   });
 
   return group;
