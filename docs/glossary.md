@@ -6,7 +6,7 @@ one place. Definitions are drawn from
 [`docs/configuration.md`](configuration.md) and the [README](../README.md).
 
 - **Blood** — the systems language Artery and Vein are written in (toolchain
-  `0.0.21`): no Rust and no Cargo; packages are declared by `package.blood`
+  `0.0.26`): no Rust and no Cargo; packages are declared by `package.blood`
   files and assembled by a single `workspace.blood` manifest, with thin C11 ABI
   shims where system libraries are needed.
 - **Vein** — the native Blood Wayland compositor library in `pkg/vein/`:

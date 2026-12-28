@@ -267,21 +267,21 @@
         workspaceVersion = "0.13.0";
 
         # ------------------------------------------------------------------
-        # Blood v0.0.21 toolchain & official package source (pure sandbox).
+        # Blood v0.0.26 toolchain & official package source (pure sandbox).
         # ------------------------------------------------------------------
         bloodOfficialSrc = pkgs.fetchurl {
-          url = "https://github.com/anomalyco/blood/archive/refs/tags/v0.0.21.tar.gz";
-          hash = "sha256-LKzx5iMjU1Lq6JYbFE41nig5EGx1qQXlvPa0In381O4=";
+          url = "https://github.com/anomalyco/blood/archive/refs/tags/v0.0.26.tar.gz";
+          hash = "sha256-n4w9bMINq1jBAXJEnJfDcyjbn2oIUi2i7kOrSLlthis=";
         };
 
         bloodToolchain = assert pkgs.lib.assertMsg (system == "x86_64-linux")
-          "bloodToolchain only supports x86_64-linux: the blood-0.0.21 release archive is an x86_64 ELF";
+          "bloodToolchain only supports x86_64-linux: the blood-0.0.26 release archive is an x86_64 ELF";
         pkgs.stdenv.mkDerivation {
           pname = "blood";
-          version = "0.0.21";
+          version = "0.0.26";
           src = pkgs.fetchurl {
-            url = "https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz";
-            hash = "sha256-0E2lBSYUqDXYiouPjmpJ0aA1G9uNILBCj3HTlyR6tTw=";
+            url = "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz";
+            hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
           };
           nativeBuildInputs = [
             pkgs.autoPatchelfHook
@@ -360,8 +360,8 @@
               git config user.name nix
               git config user.email nix@localhost
               git add -A
-              git commit -qm v0.0.21
-              git tag v0.0.21
+              git commit -qm v0.0.26
+              git tag v0.0.26
             )
             export BLOOD_TOOLCHAIN=local
             export BLOOD_STD_STORE="${bloodToolchain}/std-store"

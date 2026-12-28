@@ -1,6 +1,6 @@
 # Artery — Blood Coding Rules & Executor Guide
 
-Artery is a zero-Rust Wayland compositor written in **Blood** (`0.0.21`) with thin C11 FFI shims (`vein_*`, `artery_*`) and a web shell (`data/shell/`).
+Artery is a zero-Rust Wayland compositor written in **Blood** (`0.0.26`) with thin C11 FFI shims (`vein_*`, `artery_*`) and a web shell (`data/shell/`).
 Read this guide **before editing any `.blood` file**. Blood looks superficially like Rust, **but it is NOT Rust** — do not guess Rust syntax.
 
 ---
@@ -164,7 +164,7 @@ Artery uses thin C11 shims in `pkg/vein/c/*.c` (`vein_*`) and `apps/artery/c/*.c
 
 ## 5. Artery Codebase Map & Invariants
 
-- `workspace.blood`: workspace root (`toolchain: "0.0.21"`).
+- `workspace.blood`: workspace root (`toolchain: "0.0.26"`).
 - `pkg/vein/`: Wayland server core (`wl/`, `compositor/`, `desktop/`, `dmabuf/`, `handlers/`, `seat/`, `xwayland/`), DRM/GBM/Vulkan/GLES/nested backends (`backend/`, `render/`), C shims (`c/vein_*.c`).
 - `pkg/artery_ipc/`, `pkg/artery_dbus/`, `pkg/artery_web/`, `pkg/artery_shell_bridge/`: IPC schema, shared D-Bus shim/typed wrapper, web/CDP bridge, shell helpers.
 - `apps/artery/`:

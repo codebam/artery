@@ -155,7 +155,7 @@ See [docs/ipc.md](docs/ipc.md) for the full JSONL IPC schema.
 
 ```text
 .
-├── workspace.blood              # Blood workspace manifest (toolchain 0.0.21)
+├── workspace.blood              # Blood workspace manifest (toolchain 0.0.26)
 ├── flake.nix                    # Pure sandboxed Nix build, devShells, NixOS modules, VM/VDI
 ├── pkg/
 │   ├── vein/                    # Vein Wayland compositor library (Wayland, DRM/KMS, Vulkan, GLES, XWayland, input)
