@@ -2629,7 +2629,7 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
             }
             let px_i = state.input.pointer_x.to_i32()
             let py_i = state.input.pointer_y.to_i32()
-            let inside = !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
+            let inside = state.input.cursor.is_visible() && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
             if inside {
                 if !cs.entered {
                     rt.handlers.screencopy.send_cursor_enter(cs_obj)
@@ -4329,7 +4329,7 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     let oy = o.y.to_i32()
                     let ow = o.width.to_i32()
                     let oh = o.height.to_i32()
-                    let on_out = o.dpms_on && !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
+                    let on_out = o.dpms_on && state.input.cursor.is_visible() && px_i >= ox && px_i < ox + ow && py_i >= oy && py_i < oy + oh
                     if on_out {
                         any_on_out = true
                     }
@@ -6071,8 +6071,8 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
         }
     }
     rt.composite_framebuffer(state, false)
-    // Only draw software cursor if DRM hardware cursor is unavailable and not idle-hidden.
-    if !rt.hw_cursor_ok && !state.input.cursor.idle_hidden {
+    // Only draw software cursor if DRM hardware cursor is unavailable and the cursor is visible.
+    if !rt.hw_cursor_ok && state.input.cursor.is_visible() {
         let cx = state.input.pointer_x.to_i32()
         let cy = state.input.pointer_y.to_i32()
         let fw = rt.fb_width.to_i32()
@@ -7046,7 +7046,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
                 let o = rt.drm_outputs[oi]
                 let ox = o.x.to_i32()
                 let oy = o.y.to_i32()
-                let on_out = o.dpms_on && !state.input.cursor.idle_hidden && px_i >= ox && px_i < ox + o.width.to_i32() && py_i >= oy && py_i < oy + o.height.to_i32()
+                let on_out = o.dpms_on && state.input.cursor.is_visible() && px_i >= ox && px_i < ox + o.width.to_i32() && py_i >= oy && py_i < oy + o.height.to_i32()
                 let _ = d.move_cursor(o.crtc_id, px_i - ox, py_i - oy, on_out)
             }
         }
@@ -9192,7 +9192,7 @@ pub fn ArteryRuntime.capture_framebuffer(mut rt: ArteryRuntime, state: artery.st
 }
 
 priv fn ArteryRuntime.draw_cursor_onto_fb(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { artery.sys.ArterySys } {
-    if state.input.cursor.idle_hidden || rt.framebuffer.is_empty() {
+    if !state.input.cursor.is_visible() || rt.framebuffer.is_empty() {
         return
     }
     let fw = rt.fb_width.to_i32()
@@ -9580,7 +9580,16 @@ priv fn ArteryRuntime.reject_short_wire_args(rt: ArteryRuntime, r: vein.wl.RawEv
 
 /// Apply `wl_pointer.set_cursor` only for the client that owns the current pointer-focus
 /// surface. Prevents unfocused background clients from replacing or hiding CRTC cursors.
-pub fn ArteryRuntime.apply_pointer_set_cursor(mut rt: ArteryRuntime, client_id: u64, csurf: u64, hx: i32, hy: i32) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys } {
+/// Client hiding (`csurf == 0`) is tracked separately from compositor idle hiding so
+/// pointer/button activity cannot reveal a hidden cursor until the client shows it again.
+pub fn ArteryRuntime.apply_pointer_set_cursor(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    client_id: u64,
+    csurf: u64,
+    hx: i32,
+    hy: i32
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     if client_id == 0u64 || client_id != rt.surface_client_id(rt.pointer_wl_surface) {
         return false
     }
@@ -9590,6 +9599,11 @@ pub fn ArteryRuntime.apply_pointer_set_cursor(mut rt: ArteryRuntime, client_id: 
     rt.cursor_surface_id = csurf
     rt.cursor_hot_x = hx
     rt.cursor_hot_y = hy
+    if csurf == 0u64 {
+        artery.handlers.on_seat_cursor_image(mut state, .Hidden)
+    } else {
+        artery.handlers.on_seat_cursor_image(mut state, .Surface { surface_id: csurf, hotspot_x: hx, hotspot_y: hy })
+    }
     if rt.drm is .Some(d) {
         if csurf == 0u64 {
             for oi in 0..rt.drm_outputs.len() {
@@ -9600,6 +9614,9 @@ pub fn ArteryRuntime.apply_pointer_set_cursor(mut rt: ArteryRuntime, client_id: 
             for oi in 0..rt.drm_outputs.len() {
                 let _ = d.set_cursor_image(rt.drm_outputs[oi].crtc_id, csp.pixels.view_of(), csp.width, csp.height, hx, hy)
             }
+            // Explicitly showing a cursor must reveal it immediately even if the pointer
+            // has not moved since it was hidden.
+            rt.sync_hw_cursor_pos(state)
         }
     }
     true
@@ -9787,12 +9804,16 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             if rt.pointer_wl_surface != 0u64 && rt.surface_client_id(rt.pointer_wl_surface) == r.client_id {
                 rt.pointer_wl_surface = 0u64
+                if state.input.cursor.status is .Hidden {
+                    artery.handlers.on_seat_cursor_image(mut state, .Default)
+                }
             }
             if r.client_id != 0u64 && rt.cursor_surface_id != 0u64
                 && (rt.surface_client_id(rt.cursor_surface_id) == r.client_id || vein.VeinSys.wl_obj_client(rt.cursor_surface_id) == r.client_id) {
                 rt.cursor_surface_id = 0u64
                 rt.cursor_hot_x = 0i32
                 rt.cursor_hot_y = 0i32
+                artery.handlers.on_seat_cursor_image(mut state, .Default)
             }
             if rt.focused_wl_surface != 0u64 && rt.surface_client_id(rt.focused_wl_surface) == r.client_id {
                 rt.focused_wl_surface = 0u64
@@ -9908,6 +9929,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
                     rt.cursor_surface_id = 0u64
                     rt.cursor_hot_x = 0i32
                     rt.cursor_hot_y = 0i32
+                    artery.handlers.on_seat_cursor_image(mut state, .Default)
                 }
                 for pi in 0..rt.wl_pointers.len() {
                     let pid = rt.wl_pointers[pi]
@@ -10062,7 +10084,7 @@ pub fn ArteryRuntime.dispatch_wayland_events(
             }
             if r.iface_idx == vein.proto.IFACE_WL_POINTER && r.opcode == vein.proto.REQ_WL_POINTER_SET_CURSOR {
                 if rt.reject_short_wire_args(r, 4u64) { continue }
-                let _ = rt.apply_pointer_set_cursor(r.client_id, r.args[1].obj_id, r.args[2].i, r.args[3].i)
+                let _ = rt.apply_pointer_set_cursor(mut state, r.client_id, r.args[1].obj_id, r.args[2].i, r.args[3].i)
                 continue
             }
             if r.iface_idx == vein.proto.IFACE_WL_SEAT {
@@ -11972,12 +11994,13 @@ priv fn ArteryRuntime.apply_surface_commit_inner(
                 }
             }
         }
-        if surf_id == rt.cursor_surface_id && rt.cursor_surface_id != 0u64 && !state.input.cursor.idle_hidden {
+        if surf_id == rt.cursor_surface_id && rt.cursor_surface_id != 0u64 && state.input.cursor.is_visible() {
             if rt.drm is .Some(d) {
                 for oi in 0..rt.drm_outputs.len() {
                     let _ = d.set_cursor_image(rt.drm_outputs[oi].crtc_id, res.pixels.view_of(), res.meta.width, res.meta.height, rt.cursor_hot_x, rt.cursor_hot_y)
                 }
             }
+            rt.sync_hw_cursor_pos(state)
         }
         rt.upsert_surface_pixels(
             surf_id,
@@ -14356,6 +14379,7 @@ test "injected portal batch tail and remote clipboard selection are blocked when
 test "set_cursor requires focused pointer client and cursor surface ownership" {
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
         let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
         let pa = sec_test_add_peer(mut rt, false)
         let pb = sec_test_add_peer(mut rt, false)
         rt.pointer_wl_surface = pa.surf_id
@@ -14364,31 +14388,123 @@ test "set_cursor requires focused pointer client and cursor surface ownership" {
         rt.cursor_hot_y = 2i32
 
         // Unfocused background client cannot hide cursor or replace cursor image.
-        assert !rt.apply_pointer_set_cursor(pb.client_id, 0u64, 0i32, 0i32)
-        assert !rt.apply_pointer_set_cursor(pb.client_id, pb.surf_id, 5i32, 6i32)
-        assert !rt.apply_pointer_set_cursor(0u64, pb.surf_id, 5i32, 6i32)
+        assert !rt.apply_pointer_set_cursor(mut state, pb.client_id, 0u64, 0i32, 0i32)
+        assert !rt.apply_pointer_set_cursor(mut state, pb.client_id, pb.surf_id, 5i32, 6i32)
+        assert !rt.apply_pointer_set_cursor(mut state, 0u64, pb.surf_id, 5i32, 6i32)
         assert rt.cursor_surface_id == pa.surf_id
         assert rt.cursor_hot_x == 1i32 && rt.cursor_hot_y == 2i32
+        assert state.input.cursor.status is .Default
 
         // Focused client cannot set another client's surface as cursor.
-        assert !rt.apply_pointer_set_cursor(pa.client_id, pb.surf_id, 7i32, 8i32)
+        assert !rt.apply_pointer_set_cursor(mut state, pa.client_id, pb.surf_id, 7i32, 8i32)
         assert rt.cursor_surface_id == pa.surf_id
+        assert state.input.cursor.status is .Default
 
         // Focused client can set its own cursor and clear it (NULL).
-        assert rt.apply_pointer_set_cursor(pa.client_id, pa.surf_id, 7i32, 8i32)
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, pa.surf_id, 7i32, 8i32)
         assert rt.cursor_surface_id == pa.surf_id
         assert rt.cursor_hot_x == 7i32 && rt.cursor_hot_y == 8i32
-        assert rt.apply_pointer_set_cursor(pa.client_id, 0u64, 0i32, 0i32)
+        assert state.input.cursor.status is .Surface
+        assert state.input.cursor.is_visible()
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
         assert rt.cursor_surface_id == 0u64
+        assert state.input.cursor.status is .Hidden
+        assert state.input.cursor.is_client_hidden()
+        assert !state.input.cursor.is_visible()
 
         // When pointer focus moves to B, A is now rejected and B accepted.
         rt.pointer_wl_surface = pb.surf_id
-        assert !rt.apply_pointer_set_cursor(pa.client_id, pa.surf_id, 0i32, 0i32)
-        assert rt.apply_pointer_set_cursor(pb.client_id, pb.surf_id, 3i32, 4i32)
+        assert !rt.apply_pointer_set_cursor(mut state, pa.client_id, pa.surf_id, 0i32, 0i32)
+        assert rt.apply_pointer_set_cursor(mut state, pb.client_id, pb.surf_id, 3i32, 4i32)
         assert rt.cursor_surface_id == pb.surf_id
+        assert state.input.cursor.status is .Surface
+        assert state.input.cursor.is_visible()
 
         let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
         let _ = artery.sys.ArterySys.fd_close(pb.client_fd)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "client hidden cursor stays hidden across pointer buttons and explicit show" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+        let rt = new_security_test_runtime()?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        let pa = sec_test_add_peer(mut rt, false)
+        let ptr = vein.wl.create_server_resource(pa.client_id, vein.proto.IFACE_WL_POINTER, 8u32)
+        assert ptr != 0u64
+        rt.wl_pointers.push(ptr)
+        rt.ptr_clients.insert(ptr, pa.client_id)
+        rt.pointer_wl_surface = pa.surf_id
+        rt.entered_pointers.insert(ptr, pa.surf_id)
+        state.input.pointer_x = 100.0
+        state.input.pointer_y = 100.0
+        let cur_surf = vein.wl.create_server_resource(pa.client_id, vein.proto.IFACE_WL_SURFACE, 8u32)
+        assert cur_surf != 0u64
+        rt.compositor.surfaces.insert(cur_surf, vein.compositor.SurfaceState.new(cur_surf, pa.client_id))
+
+        // Client hides the pointer with wl_pointer.set_cursor(NULL).
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, 0u64, 0i32, 0i32)
+        assert rt.cursor_surface_id == 0u64
+        assert state.input.cursor.status is .Hidden
+        assert state.input.cursor.is_client_hidden()
+        assert !state.input.cursor.is_visible()
+
+        // Repeated left/right presses and releases must be delivered to the game
+        // without revealing the client-hidden cursor.
+        let buttons: [u32; 4] = [272u32, 272u32, 273u32, 273u32]
+        let bstates: [u32; 4] = [1u32, 0u32, 1u32, 0u32]
+        let tms: u32 = 10u32
+        let now: u64 = 100u64
+        for _ in 0..2 {
+            for j in 0..4 {
+                rt.dispatch_pointer_button(mut state, buttons[j], bstates[j], tms, now)
+                tms += 1u32
+                now += 1u64
+            }
+        }
+        let ops = sec_test_drain_opcodes(pa.client_fd, rt.display)
+        assert sec_test_count_op(ops.view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 8u64
+        assert rt.cursor_surface_id == 0u64
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+        assert !rt.xw.cursor_pos_dirty
+
+        // Idle hiding elapsing while client-hidden must not let a click reveal it.
+        state.input.cursor.hide_after_ms = 1000u64
+        state.input.cursor.has_pointer_activity = true
+        state.input.cursor.last_pointer_ms = 100u64
+        assert state.input.cursor.tick_idle_hide(2000u64)
+        assert state.input.cursor.idle_hidden
+        rt.dispatch_pointer_button(mut state, 272u32, 1u32, 20u32, 2100u64)
+        assert !state.input.cursor.idle_hidden
+        assert state.input.cursor.status is .Hidden
+        assert !state.input.cursor.is_visible()
+        assert !rt.xw.cursor_pos_dirty
+        let ops2 = sec_test_drain_opcodes(pa.client_fd, rt.display)
+        assert sec_test_count_op(ops2.view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 1u64
+
+        // Explicit show with a cursor surface makes the cursor visible again.
+        assert rt.apply_pointer_set_cursor(mut state, pa.client_id, cur_surf, 3i32, 4i32)
+        assert rt.cursor_surface_id == cur_surf
+        assert rt.cursor_hot_x == 3i32 && rt.cursor_hot_y == 4i32
+        assert !state.input.cursor.is_client_hidden()
+        assert state.input.cursor.is_visible()
+
+        // Normal visible cursor idle-hide and wake behavior remains intact.
+        state.input.cursor.last_pointer_ms = 3000u64
+        assert state.input.cursor.tick_idle_hide(4000u64)
+        assert state.input.cursor.idle_hidden
+        assert !state.input.cursor.is_visible()
+        rt.dispatch_pointer_button(mut state, 272u32, 1u32, 30u32, 4100u64)
+        assert !state.input.cursor.idle_hidden
+        assert state.input.cursor.is_visible()
+        assert rt.xw.cursor_pos_dirty
+        let ops3 = sec_test_drain_opcodes(pa.client_fd, rt.display)
+        assert sec_test_count_op(ops3.view_of(), vein.proto.EV_WL_POINTER_BUTTON) == 1u64
+
+        let _ = artery.sys.ArterySys.fd_close(pa.client_fd)
         rt.event_loop.destroy()
         rt.display.destroy()
     }
