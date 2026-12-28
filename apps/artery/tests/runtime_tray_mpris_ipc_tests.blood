@@ -177,6 +177,109 @@ test "tray ipc: menu.key submenu stack pushes, pops, hovers, clicks, and escape 
     assert !d.open_submenus.contains("ghost")
 }
 
+priv fn tray_pending_fixture(
+    serial: u32,
+    kind: artery.runtime_dbus.TrayPendingKind,
+    item_id: str,
+    generation: u64,
+    deadline_ms: u64,
+) -> artery.runtime_dbus.TrayPendingRequest {
+    artery.runtime_dbus.TrayPendingRequest {
+        serial,
+        kind,
+        item_id: item_id.clone(),
+        owner: ":1.50",
+        bus_name: "org.kde.StatusNotifierItem-1-1",
+        object_path: "/StatusNotifierItem",
+        menu_path: "/Menu",
+        generation,
+        deadline_ms,
+    }
+}
+
+test "tray ipc: pending refresh coalesces repeat requests and follows up once" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let key = "org.test.Item/StatusNotifierItem"
+    assert !artery.runtime_dbus.tray_should_coalesce_refresh(mut d, key)
+    d.tray_pending.push(tray_pending_fixture(
+        11u32, artery.runtime_dbus.TrayPendingKind.PropsRefresh, key, 0u64, 5000u64,
+    ))
+    assert artery.runtime_dbus.tray_should_coalesce_refresh(mut d, key)
+    assert artery.runtime_dbus.tray_should_coalesce_refresh(mut d, key)
+    assert d.tray_pending.len() == 1u64
+    assert d.tray_refresh_dirty.contains(key)
+    let taken = artery.runtime_dbus.tray_take_pending_by_serial(mut d, 11u32)
+    assert taken is .Some(_)
+    assert d.tray_pending.is_empty()
+    assert artery.runtime_dbus.tray_take_refresh_dirty(mut d, key)
+    assert !artery.runtime_dbus.tray_take_refresh_dirty(mut d, key)
+    // A late duplicate reply cannot revive an already-completed request.
+    assert artery.runtime_dbus.tray_take_pending_by_serial(mut d, 11u32) is .None
+}
+
+test "tray ipc: closing menu cancels pending requests and advances generation" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let id = "org.test.Menu/StatusNotifierItem"
+    let g0 = artery.runtime_dbus.tray_next_menu_generation(mut d, id)
+    let _ = d.tray_menu_open.insert(id.clone())
+    d.tray_pending.push(tray_pending_fixture(
+        21u32, artery.runtime_dbus.TrayPendingKind.MenuGetLayout, id, g0, 9000u64,
+    ))
+    assert artery.runtime_dbus.tray_menu_fetch_pending(d, id)
+    assert artery.runtime_dbus.tray_menu_generation_is_current(d, id, g0)
+    let g1 = artery.runtime_dbus.tray_close_menu_session(mut d, id)
+    assert g1 > g0
+    assert !d.tray_menu_open.contains(id)
+    assert !artery.runtime_dbus.tray_menu_fetch_pending(d, id)
+    assert d.tray_pending.is_empty()
+    assert !artery.runtime_dbus.tray_menu_generation_is_current(d, id, g0)
+    assert artery.runtime_dbus.tray_menu_generation_is_current(d, id, g1)
+    // A late reply for the cancelled serial is not found.
+    assert artery.runtime_dbus.tray_take_pending_by_serial(mut d, 21u32) is .None
+}
+
+test "tray ipc: expiry drops pending requests so late replies are ignored" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let key = "org.test.Expire/StatusNotifierItem"
+    d.tray_pending.push(tray_pending_fixture(
+        31u32, artery.runtime_dbus.TrayPendingKind.PropsRefresh, key, 0u64, 5000u64,
+    ))
+    d.tray_pending.push(tray_pending_fixture(
+        32u32, artery.runtime_dbus.TrayPendingKind.PropsRefresh, key, 0u64, 6000u64,
+    ))
+    let expired = artery.runtime_dbus.tray_take_expired_pending(mut d, 5000u64)
+    assert expired.len() == 1u64
+    assert expired[0].serial == 31u32
+    assert d.tray_pending.len() == 1u64
+    assert artery.runtime_dbus.tray_take_pending_by_serial(mut d, 32u32) is .Some(_)
+    assert artery.runtime_dbus.tray_take_pending_by_serial(mut d, 31u32) is .None
+}
+
+test "tray ipc: owner removal forgets pending refresh and menu state" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    let id = "org.test.Gone/StatusNotifierItem"
+    let g0 = artery.runtime_dbus.tray_next_menu_generation(mut d, id)
+    let _ = d.tray_menu_open.insert(id.clone())
+    d.open_submenus.insert(id.clone(), [5i32])
+    d.tray_pending.push(tray_pending_fixture(
+        41u32, artery.runtime_dbus.TrayPendingKind.PropsRefresh, id, 0u64, 9000u64,
+    ))
+    d.tray_pending.push(tray_pending_fixture(
+        42u32, artery.runtime_dbus.TrayPendingKind.MenuGetLayout, id, g0, 9000u64,
+    ))
+    let _ = d.tray_refresh_dirty.insert(id.clone())
+    let _ = d.tray_menu_dirty.insert(id.clone())
+    let removed = artery.runtime_dbus.tray_forget_item(mut d, id)
+    assert removed == 2u64
+    assert d.tray_pending.is_empty()
+    assert !d.tray_refresh_dirty.contains(id)
+    assert !d.tray_menu_dirty.contains(id)
+    assert !d.tray_menu_open.contains(id)
+    assert !d.open_submenus.contains(id)
+    assert !d.tray_menu_generations.contains(id)
+    assert artery.runtime_dbus.tray_take_pending_by_serial(mut d, 41u32) is .None
+}
+
 test "mpris ipc: control honors mpris_enabled flag and drops invalid or missing actions" {
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs } {
         let rt = tray_new_rt()?

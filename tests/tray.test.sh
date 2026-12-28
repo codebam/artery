@@ -153,6 +153,33 @@ wait_since_mark() {
 	return 1
 }
 
+# Scoped waits for the deliberately slow helper's separate log.
+slow_mark=
+mark_slow_log() { slow_mark=$(wc -l <"$workdir/slow.log"); }
+slow_since() {
+	[ -n "$slow_mark" ] || return 1
+	tail -n +"$((slow_mark + 1))" "$workdir/slow.log" 2>/dev/null | grep -- "$1" >/dev/null
+}
+wait_slow_since() {
+	local needle=$1 tries=${2:-100}
+	for _ in $(seq 1 "$tries"); do
+		slow_since "$needle" && return 0
+		sleep 0.05
+	done
+	return 1
+}
+
+wait_for_update_title() {
+	local file=$1 title=$2 tries=${3:-100}
+	for _ in $(seq 1 "$tries"); do
+		if grep '"tray.update"' "$file" 2>/dev/null | grep -q -- "$title"; then
+			return 0
+		fi
+		sleep 0.05
+	done
+	return 1
+}
+
 # Wait until a background `msg -t subscribe` has actually opened its control
 # socket. The CLI prints nothing on connect, so its own open fd is the signal.
 await_subscriber() {
@@ -201,8 +228,10 @@ wait_for_file "$workdir/item.log" "^registered " 100 "$item_pid"
 service=$(grep -o "^registered .*" "$workdir/item.log" | cut -d' ' -f2)
 check "the item registered itself" yes "$([ -n "$service" ] && echo yes || echo no)"
 
-# The update the shell would have drawn.
-wait_for_file "$workdir/events.json" '"tray.update"' 100
+# The update the shell would have drawn. The deferred props reply arrives as a
+# later tray.update than the registration announcement, so wait for the titled
+# one rather than whichever update happened to be first on the socket.
+wait_for_update_title "$workdir/events.json" '"Nextcloud"' 100
 kill "$subscribe_pid" 2>/dev/null
 wait "$subscribe_pid" 2>/dev/null
 subscribe_pid=
@@ -361,6 +390,142 @@ plain=$(grep -o "^registered .*" "$workdir/plain.log" | cut -d' ' -f2)/StatusNot
 wait_for_file "$workdir/plain.log" "^menu " 100
 check "an item with no menu object is asked to draw its own" "menu 40 30" \
 	"$(grep -o '^menu .*' "$workdir/plain.log" | tail -1)"
+kill "$item_pid" 2>/dev/null
+wait "$item_pid" 2>/dev/null
+item_pid=
+
+# ---------------------------------------------------------------------------
+# A tray application that stops replying must not freeze the desktop. Hold its
+# GetAll reply until an independent config.query has been answered and its
+# title has been released, then hold GetLayout after closing the menu to prove
+# a late menu reply cannot reopen the closed menu. Clicks still arrive exactly
+# once and in order.
+# ---------------------------------------------------------------------------
+slow_props_gate="$workdir/props-gate"
+slow_menu_gate="$workdir/menu-gate"
+"$item" --props-gate "$slow_props_gate" --menu-gate "$slow_menu_gate" SlowTray \
+	>"$workdir/slow.log" 2>&1 &
+item_pid=$!
+wait_for_file "$workdir/slow.log" "^registered " 100 "$item_pid"
+slow_service=$(grep -o "^registered .*" "$workdir/slow.log" | cut -d' ' -f2)
+slow_id="$slow_service/StatusNotifierItem"
+check "the slow item registered itself" yes \
+	"$([ -n "$slow_service" ] && echo yes || echo no)"
+
+# The compositor asked for the item's properties and the helper is holding the
+# reply. An unrelated config.query must still answer well before the old 4s
+# synchronous timeout could have elapsed.
+wait_for_file "$workdir/slow.log" "^deferred props" 100 "$item_pid"
+check "the slow helper is holding the tray props reply" yes \
+	"$(grep -q "^deferred props" "$workdir/slow.log" && echo yes || echo no)"
+
+"$viewport" msg --socket "$socket" --timeout 10 -t subscribe tray.update \
+	>"$workdir/slow-events.json" 2>&1 &
+subscribe_pid=$!
+if ! await_subscriber "$subscribe_pid"; then
+	echo "the slow tray.update subscriber never attached; its output:" >&2
+	tail -20 "$workdir/slow-events.json" >&2
+	exit 2
+fi
+
+start_ns=$(date +%s%N)
+"$viewport" msg --socket "$socket" --timeout 10 -t config.query \
+	>"$workdir/slow-config-props.json" 2>&1
+config_props_rc=$?
+end_ns=$(date +%s%N)
+props_config_ms=$(( (end_ns - start_ns) / 1000000 ))
+echo "timing: config.query while tray props reply held: ${props_config_ms}ms"
+check "config.query succeeds while the tray props reply is held" 0 "$config_props_rc"
+check "the held tray props reply does not block config.query" yes \
+	"$([ "$props_config_ms" -lt 2000 ] && echo yes || echo no)"
+check "the config.query answer is a config event" yes \
+	"$(grep -q '"type":"config"' "$workdir/slow-config-props.json" && echo yes || echo no)"
+
+# Only now release the props reply; its deferred completion must deliver the
+# item's title and menu to the shell.
+: >"$slow_props_gate"
+wait_for_file "$workdir/slow.log" "^released props" 100 "$item_pid"
+wait_for_update_title "$workdir/slow-events.json" '"SlowTray"' 100
+slow_update=$(grep '"tray.update"' "$workdir/slow-events.json" | tail -1)
+check "the released props reply updates the shell with the title" yes \
+	"$(case "$slow_update" in *'"SlowTray"'*) echo yes ;; *) echo no ;; esac)"
+check "the released props reply advertises the menu" yes \
+	"$(case "$slow_update" in *'"has_menu":true'*) echo yes ;; *) echo no ;; esac)"
+kill "$subscribe_pid" 2>/dev/null
+wait "$subscribe_pid" 2>/dev/null
+subscribe_pid=
+
+# Now hold the menu's GetLayout reply while the menu is opened.
+"$viewport" msg --socket "$socket" --timeout 10 -t subscribe tray.menu \
+	>"$workdir/slow-menu.json" 2>&1 &
+subscribe_pid=$!
+if ! await_subscriber "$subscribe_pid"; then
+	echo "the slow tray.menu subscriber never attached; its output:" >&2
+	tail -20 "$workdir/slow-menu.json" >&2
+	exit 2
+fi
+"$viewport" msg --socket "$socket" --timeout 10 -t tray.activate --id "$slow_id" \
+	--button menu --x 40 --y 30 >/dev/null 2>&1
+wait_for_file "$workdir/slow.log" "^deferred menu getlayout" 100 "$item_pid"
+check "the slow helper is holding the menu layout reply" yes \
+	"$(grep -q "^deferred menu getlayout" "$workdir/slow.log" && echo yes || echo no)"
+
+start_ns=$(date +%s%N)
+"$viewport" msg --socket "$socket" --timeout 10 -t config.query \
+	>"$workdir/slow-config-menu.json" 2>&1
+config_menu_rc=$?
+end_ns=$(date +%s%N)
+menu_config_ms=$(( (end_ns - start_ns) / 1000000 ))
+echo "timing: config.query while tray menu layout reply held: ${menu_config_ms}ms"
+check "config.query succeeds while the tray menu reply is held" 0 "$config_menu_rc"
+check "the held tray menu reply does not block config.query" yes \
+	"$([ "$menu_config_ms" -lt 2000 ] && echo yes || echo no)"
+check "no menu is broadcast while its layout reply is held" 0 \
+	"$(grep -c '"tray.menu"' "$workdir/slow-menu.json" 2>/dev/null || true)"
+
+# Dismiss the menu before releasing the stale GetLayout reply. Its late reply
+# carries a distinct label; if it were applied it would reopen the menu and
+# appear in the subscriber output alongside the fresh open below.
+"$viewport" msg --socket "$socket" -t tray.menu.closed --id "$slow_id" \
+	>/dev/null 2>&1
+wait_for_file "$workdir/slow.log" "^menu event 0 closed" 100 "$item_pid"
+: >"$slow_menu_gate"
+wait_for_file "$workdir/slow.log" "^released menu getlayout" 100 "$item_pid"
+
+mark_slow_log
+"$viewport" msg --socket "$socket" --timeout 10 -t tray.activate --id "$slow_id" \
+	--button menu --x 40 --y 30 >/dev/null 2>&1
+wait_for_file "$workdir/slow-menu.json" '"FreshOpen"' 100
+kill "$subscribe_pid" 2>/dev/null
+wait "$subscribe_pid" 2>/dev/null
+subscribe_pid=
+slow_menu_lines=$(grep -c '"tray.menu"' "$workdir/slow-menu.json" 2>/dev/null || true)
+check "the late menu reply did not reopen the closed menu" 1 "$slow_menu_lines"
+check "the fresh menu open carries only its own payload" no \
+	"$(grep -q '"StaleOpen"' "$workdir/slow-menu.json" && echo yes || echo no)"
+
+fresh_lines=$(tail -n +"$((slow_mark + 1))" "$workdir/slow.log" 2>/dev/null)
+check "the fresh menu asks AboutToShow before GetLayout" "menu about to show
+menu getlayout" "$(printf '%s\n' "$fresh_lines" | grep -E '^menu (about to show|getlayout)$')"
+check "the fresh menu requested exactly one layout" 1 \
+	"$(printf '%s\n' "$fresh_lines" | grep -c '^menu getlayout$' || true)"
+
+# Ordinary actions after a deferred reply still arrive once, in order.
+mark_slow_log
+"$viewport" msg --socket "$socket" -t tray.menu.click --id "$slow_id" --item 6 \
+	>/dev/null 2>&1
+"$viewport" msg --socket "$socket" -t tray.menu.key --id "$slow_id" --key down --item 4 \
+	>/dev/null 2>&1
+"$viewport" msg --socket "$socket" -t tray.menu.closed --id "$slow_id" \
+	>/dev/null 2>&1
+wait_slow_since "^menu event 0 closed" 100
+slow_actions=$(tail -n +"$((slow_mark + 1))" "$workdir/slow.log" 2>/dev/null)
+check "an ordinary click reaches the slow application exactly once" 1 \
+	"$(printf '%s\n' "$slow_actions" | grep -c '^menu event 6 clicked$' || true)"
+check "menu actions arrive in order and exactly once" \
+	"6 clicked|4 hovered|0 closed" \
+	"$(printf '%s\n' "$slow_actions" | sed -n 's/^menu event //p' | paste -sd'|' -)"
+
 kill "$item_pid" 2>/dev/null
 wait "$item_pid" 2>/dev/null
 item_pid=
