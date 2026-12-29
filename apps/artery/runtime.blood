@@ -126,6 +126,8 @@ pub struct DrmSimCall {
     pub src_x: u32 = 0u32
     pub src_y: u32 = 0u32
     pub rc: i32 = 0i32
+    /// Presentation frame sequence shared by every head submitted in one tick.
+    pub frame_id: u64 = 0u64
 }
 
 /// Connector hardware mode list exposed through the simulated DRM boundary.
@@ -158,6 +160,22 @@ pub struct DrmSlotFrameFlags {
     pub hdr_active: bool = false
     pub locked: bool = false
     pub logo_held: bool = false
+    /// Output id whose `ext_session_lock_v1` surface a mirror sink presents
+    /// (its source's id); 0 means use the frame's own output id.
+    pub lock_output_id: u64 = 0u64
+}
+
+/// Resolved scene region for one physical head. Independent heads present
+/// their own slot rectangle; compatible mirror sinks present their source's
+/// scene rectangle into their own CRTC/colour target.
+pub struct MirrorFrameTarget {
+    pub src_x: i32 = 0i32
+    pub src_y: i32 = 0i32
+    pub out_w: i32 = 0i32
+    pub out_h: i32 = 0i32
+    pub is_mirror: bool = false
+    pub source_name: str = ""
+    pub source_output_id: u64 = 0u64
 }
 
 /// Queued surface commit deferred by `wp_fifo_v1.wait_barrier` or `wp_commit_timing_v1`.
@@ -228,6 +246,10 @@ pub struct ArteryRuntime {
     pub udev_tok: u64 = 0
     pub udev: Option<vein.backend.UdevMonitor> = .None
     pub present_seq: u64 = 0
+    /// Monotonic sequence for physical DRM submissions; every head presented
+    /// in one tick records the same id in `DrmSimCall.frame_id`.
+    pub present_frame_seq: u64 = 0
+    pub last_present_frame_id: u64 = 0
     pub seat: Option<vein.backend.LibSeatSession> = .None
     pub drm_dev_handle: Option<vein.backend.SeatDeviceHandle> = .None
     pub drm: Option<vein.backend.DrmDevice> = .None
@@ -2631,6 +2653,7 @@ priv fn ArteryRuntime.dispatch_pointer_motion(
     let active_out_name = ""
     for oi in 0..state.outputs.list.len() {
         let o = state.outputs.list[oi]
+        if o.mirror_of.is_some() { continue }
         let ox = o.x.to_f64()
         let oy = o.y.to_f64()
         let ow = o.width.to_f64()
@@ -3753,6 +3776,7 @@ pub fn ArteryRuntime.drm_present_fb(
             mode_idx,
             fb_id,
             rc,
+            frame_id: rt.last_present_frame_id,
         })
         return rc
     }
@@ -3793,6 +3817,7 @@ pub fn ArteryRuntime.drm_present_dumb_region(
             src_x,
             src_y,
             rc,
+            frame_id: rt.last_present_frame_id,
         })
         return rc
     }
@@ -4436,6 +4461,25 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     }
     // Share desktop bounds/default-output computation with hotplug; both derive
     // extents from the logical output list (scale/transform/fractional aware).
+    // Configured mirror sinks are validated against the complete boot topology
+    // first so they contribute no workspace/input rectangle and no chain/cycle.
+    for i in 0..state.outputs.list.len() {
+        if i >= drm_profiles.len() {
+            break
+        }
+        if drm_profiles[i].mirror is .Some(target) {
+            let info = state.outputs.list[i].clone()
+            if artery.state.outputs.mirror_attach_error(state.outputs.list.view_of(), info, target.clone()) is .Some(reason) {
+                artery.sys.log_err("drm: ${state.outputs.list[i].name}: mirror refused: $reason")
+            } else {
+                state.outputs.list[i].mirror_of = .Some(target.clone())
+                state.outputs.list[i].active = false
+                state.outputs.list[i].primary = false
+            }
+        }
+    }
+    let _ = state.outputs.ensure_active_desktop()
+    let _ = artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
     let (fb_w, fb_h) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
     let primary_refresh = artery.state.outputs.outputs_primary_refresh(state.outputs.list.view_of())
     rt.fb_width = fb_w
@@ -6495,16 +6539,31 @@ pub fn ArteryRuntime.mark_all_outputs_dirty(mut rt: ArteryRuntime) {
     }
 }
 
-priv fn ArteryRuntime.mark_rect_dirty(mut rt: ArteryRuntime, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+priv fn ArteryRuntime.mark_rect_dirty(
+    mut rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+) -> bool {
     if rw <= 0i32 || rh <= 0i32 {
         return false
     }
     let any = false
     for oi in 0..rt.drm_outputs.len() {
-        let ox = rt.drm_outputs[oi].x.to_i32()
-        let oy = rt.drm_outputs[oi].y.to_i32()
-        let ow = rt.drm_outputs[oi].width.to_i32()
-        let oh = rt.drm_outputs[oi].height.to_i32()
+        let tgt = rt.mirror_frame_target(
+            state,
+            rt.drm_outputs[oi].name.clone(),
+            rt.drm_outputs[oi].x.to_i32(),
+            rt.drm_outputs[oi].y.to_i32(),
+            rt.drm_outputs[oi].width.to_i32(),
+            rt.drm_outputs[oi].height.to_i32(),
+        )
+        let ox = tgt.src_x
+        let oy = tgt.src_y
+        let ow = tgt.out_w
+        let oh = tgt.out_h
         if rx < ox + ow && rx + rw > ox && ry < oy + oh && ry + rh > oy {
             rt.drm_outputs[oi].dirty = true
             any = true
@@ -6542,14 +6601,14 @@ priv fn ArteryRuntime.mark_surface_dirty(mut rt: ArteryRuntime, state: artery.st
                 rt.drm_outputs[0].dirty = true
                 return true
             }
-            return rt.mark_rect_dirty(v.box_rect.x, v.box_rect.y, v.box_rect.width, v.box_rect.height)
+            return rt.mark_rect_dirty(state, v.box_rect.x, v.box_rect.y, v.box_rect.width, v.box_rect.height)
         }
     }
     for pi in 0..rt.space.popups.popups.len() {
         let pop = rt.space.popups.popups[pi]
         if pop.surface_id == root_surf {
             if rt.popup_screen_rect(state, pop) is .Some((px0, py0, _, _, pw, ph)) {
-                return rt.mark_rect_dirty(px0, py0, pw, ph)
+                return rt.mark_rect_dirty(state, px0, py0, pw, ph)
             }
             rt.mark_all_outputs_dirty()
             return true
@@ -6560,7 +6619,7 @@ priv fn ArteryRuntime.mark_surface_dirty(mut rt: ArteryRuntime, state: artery.st
             let ls = rt.space.layer_maps[lmi].layers[li]
             if ls.surface_id == root_surf {
                 if ls.configured_rect.width > 0i32 && ls.configured_rect.height > 0i32 {
-                    return rt.mark_rect_dirty(ls.configured_rect.x, ls.configured_rect.y, ls.configured_rect.width, ls.configured_rect.height)
+                    return rt.mark_rect_dirty(state, ls.configured_rect.x, ls.configured_rect.y, ls.configured_rect.width, ls.configured_rect.height)
                 }
                 rt.mark_all_outputs_dirty()
                 return true
@@ -6632,6 +6691,9 @@ pub fn ArteryRuntime.output_wants_tearing(
     let oy = o.y.to_i32()
     let ow = o.width.to_i32()
     let oh = o.height.to_i32()
+    if artery.state.outputs.output_in_mirror_group(state.outputs.list.view_of(), o.name) {
+        return false
+    }
     if rt.direct_scanout_im_dnd_blocked(state, ox, oy, ow, oh) {
         return false
     }
@@ -6758,6 +6820,8 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
             return .Done
         }
     }
+    rt.present_frame_seq += 1u64
+    rt.last_present_frame_id = rt.present_frame_seq
     let _ = rt.syncobj_wait_pending_acquires()
     let can_vk = rt.vk.is_some() && (for o in rt.drm_outputs {
         if o.vk_target_0 != 0u64 && o.gpu_fb_0 != 0u32 { break true }
@@ -6804,6 +6868,14 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
     if rt.drm is .Some(d) {
         for oi in 0..rt.drm_outputs.len() {
             let o = rt.drm_outputs[oi]
+            let tgt = rt.mirror_frame_target(
+                state,
+                o.name,
+                o.x.to_i32(),
+                o.y.to_i32(),
+                o.width.to_i32(),
+                o.height.to_i32(),
+            )
             let rc = rt.drm_present_dumb_region(
                 d,
                 o.connector_id,
@@ -6813,10 +6885,10 @@ pub fn ArteryRuntime.present_drm(mut rt: ArteryRuntime, state: artery.state.Arte
                 rt.fb_width,
                 rt.fb_height,
                 rt.fb_width * 4u32,
-                o.x,
-                o.y,
-                o.width,
-                o.height
+                std.num.max(tgt.src_x, 0i32).to_u32(),
+                std.num.max(tgt.src_y, 0i32).to_u32(),
+                std.num.max(tgt.out_w, 1i32).to_u32(),
+                std.num.max(tgt.out_h, 1i32).to_u32()
             )
             if rc == 1i32 {
                 has_busy = true
@@ -6929,6 +7001,14 @@ priv fn ArteryRuntime.try_direct_scanout_output(
     ow: i32,
     oh: i32,
 ) -> i32 needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    // Mirror pairs always compose from the source scene into each head's own
+    // target; fall back from direct scanout so both CRTCs show identical pixels.
+    if artery.state.outputs.output_in_mirror_group(
+        state.outputs.list.view_of(),
+        rt.drm_outputs[oi].name.clone(),
+    ) {
+        return -1i32
+    }
     if rt.direct_scanout_im_dnd_blocked(state, ox, oy, ow, oh) {
         return -1i32
     }
@@ -7134,6 +7214,114 @@ priv fn ArteryRuntime.push_surface_blur_rects(
     }
 }
 
+priv fn ArteryRuntime.output_id_for_name(rt: ArteryRuntime, name: str) -> u64 {
+    for si in 0..rt.space.outputs.len() {
+        if rt.space.outputs[si].name == name {
+            return rt.space.outputs[si].id
+        }
+    }
+    for di in 0..rt.drm_outputs.len() {
+        if rt.drm_outputs[di].name == name {
+            return rt.drm_outputs[di].output_id
+        }
+    }
+    0u64
+}
+
+/// Keep `vein.desktop.Space` usable rectangles consistent with mirror roles:
+/// mirror sinks own no desktop/input rectangle (zero usable area), and a head
+/// returning to independent operation gets its usable rectangle back. Returns
+/// true when any space output changed.
+pub fn sync_mirror_space_rects(
+    mut space_outputs: Vec<vein.desktop.Output>,
+    infos: [artery.state.outputs.OutputInfo],
+) -> bool {
+    let changed = false
+    for si in 0..space_outputs.len() {
+        let is_mirror = for ii in 0..infos.len() {
+            if infos[ii].name == space_outputs[si].name {
+                break infos[ii].mirror_of.is_some()
+            }
+        } else {
+            false
+        }
+        let ur = space_outputs[si].usable_rect
+        if is_mirror {
+            if ur.x != space_outputs[si].x || ur.y != space_outputs[si].y
+                || ur.width != 0i32 || ur.height != 0i32 {
+                space_outputs[si].usable_rect = vein.desktop.Rect.new(
+                    space_outputs[si].x, space_outputs[si].y, 0i32, 0i32,
+                )
+                changed = true
+            }
+        } else if ur.width <= 0i32 || ur.height <= 0i32 {
+            let (lw, lh) = space_outputs[si].logical_size()
+            if lw > 0i32 && lh > 0i32 {
+                space_outputs[si].usable_rect = vein.desktop.Rect.new(
+                    space_outputs[si].x, space_outputs[si].y, lw, lh,
+                )
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Resolve the logical scene rectangle and lock-surface identity a physical
+/// slot must present. A compatible mirror sink presents its direct source's
+/// slot rectangle into its own target; independent heads (and unresolved or
+/// incompatible mirrors, which fall back rather than copy/scale) keep theirs.
+pub fn ArteryRuntime.mirror_frame_target(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+    slot_name: str,
+    ox: i32,
+    oy: i32,
+    ow: i32,
+    oh: i32,
+) -> MirrorFrameTarget {
+    let res = MirrorFrameTarget { src_x: ox, src_y: oy, out_w: ow, out_h: oh }
+    let idx = match state.outputs.find_index(slot_name) {
+        .Some(i) => i,
+        .None => return res,
+    }
+    let sink = state.outputs.list[idx]
+    if sink.mirror_of is .None {
+        return res
+    }
+    let src = match artery.state.outputs.mirror_direct_source(sink, state.outputs.list.view_of()) {
+        .Some(s) => s,
+        .None => return res,
+    }
+    let source_oid = rt.output_id_for_name(src.name.clone())
+    for si in 0..rt.drm_outputs.len() {
+        if rt.drm_outputs[si].name == src.name {
+            let s = rt.drm_outputs[si]
+            let sw = if s.width > 0u32 { s.width.to_i32() } else { ow }
+            let sh = if s.height > 0u32 { s.height.to_i32() } else { oh }
+            return MirrorFrameTarget {
+                src_x: s.x.to_i32(),
+                src_y: s.y.to_i32(),
+                out_w: sw,
+                out_h: sh,
+                is_mirror: true,
+                source_name: src.name.clone(),
+                source_output_id: source_oid,
+            }
+        }
+    }
+    let lr = src.logical_rect()
+    MirrorFrameTarget {
+        src_x: lr.x,
+        src_y: lr.y,
+        out_w: ow,
+        out_h: oh,
+        is_mirror: true,
+        source_name: src.name.clone(),
+        source_output_id: source_oid,
+    }
+}
+
 pub fn build_drm_slot_frame(
     rt: ArteryRuntime,
     state: artery.state.ArteryState,
@@ -7162,12 +7350,13 @@ pub fn build_drm_slot_frame(
     if flags.locked {
         let ext_locked = rt.handlers.session_lock.is_external_locked()
         let builtin_locked = rt.is_builtin_locked(state)
+        let lock_oid = if flags.lock_output_id != 0u64 { flags.lock_output_id } else { out_oid }
         if !state.lock_power.outputs_blanked && builtin_locked && state.lock_power.is_drawing() && rt.shell_surface_id != 0u64 {
             rt.push_surface_tree(mut frame, rt.shell_surface_id, 0i32, 0i32, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32(), 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32, true)
         } else if !state.lock_power.outputs_blanked && ext_locked {
             for lsi in 0..rt.handlers.session_lock.surfaces.len() {
                 let ls = rt.handlers.session_lock.surfaces[lsi]
-                if ls.acked && ls.has_buffer && !ls.stale && (ls.output_id == 0u64 || ls.output_id == out_oid || slot_count == 1u64) {
+                if ls.acked && ls.has_buffer && !ls.stale && (ls.output_id == 0u64 || ls.output_id == lock_oid || slot_count == 1u64) {
                     rt.push_surface_tree(mut frame, ls.surface_id, ox, oy, 0i32, 0i32, ow, oh, 0.0f32, 1.0f32, ox, oy, ow, oh, 0i32, true)
                 }
             }
@@ -7375,8 +7564,11 @@ pub fn ArteryRuntime.build_drm_output_frame(
     logo_held: bool,
 ) -> vein.render.OutputFrame {
     let out_oid = if rt.drm_outputs[oi].output_id != 0u64 { rt.drm_outputs[oi].output_id } else { oi + 1u64 }
-    let flags = DrmSlotFrameFlags { hdr_active, locked, logo_held }
-    build_drm_slot_frame(rt, state, rt.drm_outputs.len(), out_oid, ox, oy, ow, oh, flags)
+    let slot_name = rt.drm_outputs[oi].name.clone()
+    let tgt = rt.mirror_frame_target(state, slot_name, ox, oy, ow, oh)
+    let lock_oid = if tgt.is_mirror { tgt.source_output_id } else { 0u64 }
+    let flags = DrmSlotFrameFlags { hdr_active, locked, logo_held, lock_output_id: lock_oid }
+    build_drm_slot_frame(rt, state, rt.drm_outputs.len(), out_oid, tgt.src_x, tgt.src_y, tgt.out_w, tgt.out_h, flags)
 }
 
 priv fn ArteryRuntime.present_drm_gpu(
@@ -7430,7 +7622,8 @@ priv fn ArteryRuntime.present_drm_gpu(
         let oy = rt.drm_outputs[oi].y.to_i32()
         let ow = o_w.to_i32()
         let oh = o_h.to_i32()
-        if use_vk && !locked && state.overlays.is_empty() && !logo_held && !has_vk_lut && !state.stack_order.is_empty() {
+        if use_vk && !locked && state.overlays.is_empty() && !logo_held && !has_vk_lut && !state.stack_order.is_empty()
+            && !artery.state.outputs.output_in_mirror_group(state.outputs.list.view_of(), rt.drm_outputs[oi].name.clone()) {
             let direct_rc = rt.try_direct_scanout_output(state, d, oi, o_crtc, o_w, o_h, ox, oy, ow, oh)
             if direct_rc == 0i32 {
                 rt.drm_recovery_ladder.on_success()
@@ -13916,8 +14109,14 @@ pub fn ArteryRuntime.sync_outputs_scale(mut rt: ArteryRuntime, state: artery.sta
             }
         }
     }
-    if any_changed {
+    let mirror_rects_changed = artery.runtime.sync_mirror_space_rects(
+        mut rt.space.outputs, state.outputs.list.view_of(),
+    )
+    if any_changed || mirror_rects_changed {
         rt.space.arrange_layers()
+        let _ = artery.runtime.sync_mirror_space_rects(
+            mut rt.space.outputs, state.outputs.list.view_of(),
+        )
         for oi in 0..rt.space.outputs.len() {
             let so = rt.space.outputs[oi]
             let (lw, lh) = so.logical_size()

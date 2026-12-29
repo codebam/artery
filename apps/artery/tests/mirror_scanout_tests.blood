@@ -1,0 +1,833 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Mirror presentation coverage: accepted same-GPU matching sinks publish their
+/// role/source, own no logical desktop rectangle, present the source scene to
+/// two physical synthetic heads with matching changing frame ids/pixels, and
+/// fall back cleanly for incompatible pairs, lock, source removal and revert.
+namespace artery.tests
+
+priv fn ms_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-mirror-scanout-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 160u32,
+        fb_height: 90u32,
+    }
+}
+
+priv fn ms_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn ms_add_head(
+    mut rt: artery.runtime.ArteryRuntime,
+    d: vein.backend.DrmDevice,
+    id: u64,
+    name: str,
+    connector: u32,
+    crtc: u32,
+    x: i32,
+    w: u32,
+    h: u32,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    let slot0 = artery.runtime.DrmOutputSlot {
+        connector_id: connector,
+        crtc_id: crtc,
+        mode_idx: 0u32,
+        x: std.num.max(x, 0i32).to_u32(),
+        y: 0u32,
+        width: w,
+        height: h,
+        refresh_mhz: 60000i32,
+        name: name.clone(),
+        dirty: true,
+        dpms_on: true,
+        output_id: id,
+        vrr_capable: true,
+    }
+    let prepared = artery.runtime_drm_ext.prepare_drm_output_slot_scanout(mut rt, d, slot0)
+    let slot = match prepared {
+        .Some(s) => s,
+        .None => {
+            assert false
+            slot0
+        }
+    }
+    rt.drm_outputs.push(move slot)
+    let out = vein.desktop.Output.new(id, name, "Artery", name, "", 508i32, 286i32, w.to_i32(), h.to_i32(), 60000i32)
+    out.x = x
+    out.y = 0i32
+    out.usable_rect = vein.desktop.Rect.new(x, 0i32, w.to_i32(), h.to_i32())
+    rt.space.add_output(move out)
+    let gid = vein.VeinSys.wl_add_output_global(
+        rt.display.handle, id, x, 0i32, w.to_i32(), h.to_i32(),
+        60000i32, 508i32, 286i32, c"DP", c"Artery DP",
+    )
+    if gid != 0u64 {
+        rt.wl_output_globals.push((id, gid.to_u32()))
+    }
+}
+
+priv fn ms_add_view(
+    mut state: artery.state.ArteryState,
+    surf: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    out_name: str,
+) -> u32 {
+    let vid = state.views.insert(surf, false, .None)
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].mapped = true
+        state.views.items[idx].placed = true
+        state.views.items[idx].visible = true
+        state.views.items[idx].square = true
+        state.views.items[idx].output_name = out_name.clone()
+        state.views.items[idx].box_rect = artery.state.views.Rect { x, y, width: w, height: h }
+    }
+    state.stack_order.push(vid)
+    vid
+}
+
+priv fn ms_two_head_state(w: u32, h: u32) -> artery.state.ArteryState {
+    let state = artery.state.ArteryState.new(w, h)
+    state.corner_radius = 0i32
+    state.outputs.list = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: w, height: h, refresh_mhz: 60000u32,
+            x: 0, y: 0, active: true, primary: true,
+            gpu_index: 0u64,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: w, height: h, refresh_mhz: 60000u32,
+            x: w.to_i32(), y: 0,
+            gpu_index: 0u64,
+        },
+    ]
+    state
+}
+
+priv fn ms_apply_mirror(mut state: artery.state.ArteryState, shell: u64, sink: str, source: str) -> Vec<str> needs { artery.sys.ArterySys } {
+    dispatch_json(
+        mut state,
+        shell,
+        "{\"type\":\"output.configure\",\"name\":\"${sink}\",\"mirror\":\"${source}\",\"enabled\":true}",
+    )
+    let lines = take_client_lines(mut state, shell)
+    let _ = state.outputs.confirm("")
+    lines
+}
+
+priv fn ms_frame_id_present(calls: [artery.runtime.DrmSimCall], crtc: u32, frame_id: u64) -> Option<artery.runtime.DrmSimCall> {
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if c.kind == 2u32 && c.fb_id != 0u32 && c.crtc_id == crtc && c.frame_id == frame_id {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn ms_dumb_call(calls: [artery.runtime.DrmSimCall], crtc: u32, frame_id: u64) -> Option<artery.runtime.DrmSimCall> {
+    for i in 0..calls.len() {
+        let c = calls[i]
+        if c.kind == 3u32 && c.crtc_id == crtc && c.frame_id == frame_id {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn ms_rgba_pixel(buf: [u8], w: i32, x: i32, y: i32) -> (u8, u8, u8, u8) {
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    if off + 3u64 >= buf.len() {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    (buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64])
+}
+
+priv fn ms_near(a: u8, b: u8, tol: i32) -> bool {
+    let d = a.to_i32() - b.to_i32()
+    (if d < 0i32 { 0i32 - d } else { d }) <= tol
+}
+
+priv fn ms_mode(w: u32, h: u32, r: u32, preferred: bool) -> vein.backend.DrmMode {
+    vein.backend.DrmMode {
+        width: w, height: h, refresh_mhz: r, flags: 0u32,
+        preferred, clock_khz: 0u32, name: "mirror-test-mode",
+    }
+}
+
+priv fn ms_probe(connector_id: u32, type_id: u32, modes: Vec<vein.backend.DrmMode>) -> artery.runtime_drm_ext.DrmHotplugConnector {
+    artery.runtime_drm_ext.DrmHotplugConnector {
+        connector_id,
+        connector_type: 10u32,
+        connector_type_id: type_id,
+        connected: true,
+        non_desktop: false,
+        crtc_id: 0u32,
+        physical_w_mm: 508u32,
+        physical_h_mm: 286u32,
+        has_hdr_metadata: false,
+        vrr_capable: true,
+        modes: modes.clone(),
+    }
+}
+
+priv fn ms_space_output(id: u64, name: str, x: i32, w: u32, h: u32) -> vein.desktop.Output {
+    let o = vein.desktop.Output.new(id, name, "Artery", name, "", 508i32, 286i32, w.to_i32(), h.to_i32(), 60000i32)
+    o.x = x
+    o.y = 0i32
+    o.usable_rect = vein.desktop.Rect.new(x, 0i32, w.to_i32(), h.to_i32())
+    o
+}
+
+test "mirror scanout hotplug source removal promotes sink and config mirror validates" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    } {
+        let crtcs: Vec<vein.backend.RawDrmCrtcInfo> = [
+            vein.backend.RawDrmCrtcInfo { crtc_id: 20u32, active: 1u32, mode_valid: 1u32, width: 1280u32, height: 720u32, refresh_mhz: 60000u32 },
+            vein.backend.RawDrmCrtcInfo { crtc_id: 21u32, active: 1u32, mode_valid: 1u32, width: 1280u32, height: 720u32, refresh_mhz: 60000u32 },
+            vein.backend.RawDrmCrtcInfo { crtc_id: 22u32, active: 1u32, mode_valid: 1u32, width: 1280u32, height: 720u32, refresh_mhz: 60000u32 },
+        ]
+        let planes: Vec<vein.backend.RawDrmPlaneInfo> = [
+            vein.backend.RawDrmPlaneInfo { plane_id: 1u32, possible_crtcs: 0x7u32, plane_type: 1u32, crtc_id: 0u32 },
+        ]
+        let modes: Vec<vein.backend.DrmMode> = [ms_mode(1280u32, 720u32, 60000u32, true)]
+
+        // Existing mirrored pair: hotplug drops the source, promoting DP-2.
+        let rt = ms_rt()?
+        let state = artery.state.ArteryState.new(1280u32, 720u32)
+        state.outputs.list = [
+            artery.state.outputs.OutputInfo {
+                name: "DP-1", width: 1280u32, height: 720u32, refresh_mhz: 60000u32,
+                x: 0i32, y: 0i32, active: true, primary: true,
+            },
+            artery.state.outputs.OutputInfo {
+                name: "DP-2", width: 1280u32, height: 720u32, refresh_mhz: 60000u32,
+                x: 1280i32, y: 0i32, mirror_of: .Some("DP-1"),
+            },
+        ]
+        rt.space.add_output(ms_space_output(1u64, "DP-1", 0i32, 1280u32, 720u32))
+        rt.space.add_output(ms_space_output(2u64, "DP-2", 1280i32, 1280u32, 720u32))
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32, x: 0u32, y: 0u32,
+            width: 1280u32, height: 720u32, refresh_mhz: 60000i32, name: "DP-1",
+            dpms_on: true, output_id: 1u64,
+        })
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 11u32, crtc_id: 21u32, mode_idx: 0u32, x: 1280u32, y: 0u32,
+            width: 1280u32, height: 720u32, refresh_mhz: 60000i32, name: "DP-2",
+            dpms_on: true, output_id: 2u64,
+        })
+        let probes_one: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [ms_probe(11u32, 2u32, modes)]
+        let plan = artery.runtime_drm_ext.plan_drm_hotplug(rt, state, probes_one.view_of(), crtcs.view_of(), planes.view_of(), [])
+        assert plan.removed_names.len() == 1 && plan.removed_names[0] == "DP-1"
+        assert plan.next_infos.len() == 1
+        assert plan.next_infos[0].name == "DP-2"
+        assert plan.next_infos[0].mirror_of is .None
+        assert plan.next_infos[0].active && plan.next_infos[0].primary
+        assert plan.fb_width == 2560u32 && plan.fb_height == 720u32
+        assert plan.changed
+        ms_drop_rt(move rt)
+
+        // Configured mirror is resolved and attached when two matching heads appear.
+        let rt2 = ms_rt()?
+        let state2 = artery.state.ArteryState.new(1280u32, 720u32)
+        state2.outputs.list = []
+        state2.config.outputs.insert("DP-2", artery.config.OutputConfig { mirror: .Some("DP-1"), enabled: .Some(true) })
+        let prof = artery.state.outputs.resolve_output_profile(
+            state2.config.outputs, "DP-2", modes.view_of(), .None,
+        )
+        assert prof.mirror == .Some("DP-1")
+        let probes_two: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [
+            ms_probe(10u32, 1u32, modes),
+            ms_probe(11u32, 2u32, modes),
+        ]
+        let probes_three: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [
+            ms_probe(10u32, 1u32, modes),
+            ms_probe(11u32, 2u32, modes),
+            ms_probe(12u32, 3u32, modes),
+        ]
+        let plan2 = artery.runtime_drm_ext.plan_drm_hotplug(rt2, state2, probes_three.view_of(), crtcs.view_of(), planes.view_of(), [])
+        assert plan2.next_infos.len() == 3
+        assert plan2.next_infos[0].name == "DP-1"
+        assert plan2.next_infos[0].active && plan2.next_infos[0].primary
+        assert plan2.next_infos[1].name == "DP-2"
+        assert plan2.next_infos[1].mirror_of == .Some("DP-1")
+        assert !plan2.next_infos[1].active && !plan2.next_infos[1].primary
+        assert plan2.next_infos[2].name == "DP-3"
+        // A mirror sink consumes no desktop width; DP-3 starts right after DP-1.
+        assert plan2.next_infos[2].x == 1280i32
+        assert plan2.fb_width == 2560u32 && plan2.fb_height == 720u32
+        ms_drop_rt(move rt2)
+
+        // Incompatible configured pair is declined without creating a relation.
+        let rt3 = ms_rt()?
+        let state3 = artery.state.ArteryState.new(1280u32, 720u32)
+        state3.outputs.list = []
+        state3.config.outputs.insert("DP-2", artery.config.OutputConfig { mirror: .Some("DP-1"), enabled: .Some(true) })
+        state3.config.outputs.insert("DP-1", artery.config.OutputConfig { transform: .Some("90"), enabled: .Some(true) })
+        let plan3 = artery.runtime_drm_ext.plan_drm_hotplug(rt3, state3, probes_two.view_of(), crtcs.view_of(), planes.view_of(), [])
+        assert plan3.next_infos.len() == 2
+        assert plan3.next_infos[1].name == "DP-2"
+        assert plan3.next_infos[1].mirror_of is .None
+        let saw_refusal = for i in 0..plan3.diagnostics.len() {
+            if plan3.diagnostics[i].contains("mirror refused") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_refusal
+        ms_drop_rt(move rt3)
+
+        // Rebinding the source to an incompatible mode detaches an existing sink.
+        let rt4 = ms_rt()?
+        let state4 = artery.state.ArteryState.new(1280u32, 720u32)
+        state4.outputs.list = [
+            artery.state.outputs.OutputInfo {
+                name: "DP-1", width: 1280u32, height: 720u32, refresh_mhz: 60000u32,
+                x: 0i32, y: 0i32, active: true, primary: true,
+            },
+            artery.state.outputs.OutputInfo {
+                name: "DP-2", width: 1280u32, height: 720u32, refresh_mhz: 60000u32,
+                x: 1280i32, y: 0i32, mirror_of: .Some("DP-1"),
+            },
+        ]
+        rt4.space.add_output(ms_space_output(1u64, "DP-1", 0i32, 1280u32, 720u32))
+        rt4.space.add_output(ms_space_output(2u64, "DP-2", 1280i32, 1280u32, 720u32))
+        rt4.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32, x: 0u32, y: 0u32,
+            width: 1280u32, height: 720u32, refresh_mhz: 60000i32, name: "DP-1",
+            dpms_on: true, output_id: 1u64,
+        })
+        rt4.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 11u32, crtc_id: 21u32, mode_idx: 0u32, x: 1280u32, y: 0u32,
+            width: 1280u32, height: 720u32, refresh_mhz: 60000i32, name: "DP-2",
+            dpms_on: true, output_id: 2u64,
+        })
+        state4.config.outputs.insert("DP-1", artery.config.OutputConfig { mode: .Some("1600x900@60"), enabled: .Some(true) })
+        state4.config.outputs.insert("DP-2", artery.config.OutputConfig { mirror: .Some("DP-1"), enabled: .Some(true) })
+        let modes_big: Vec<vein.backend.DrmMode> = [
+            ms_mode(1600u32, 900u32, 60000u32, true),
+            ms_mode(1280u32, 720u32, 60000u32, false),
+        ]
+        let probes_rebind: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [
+            ms_probe(19u32, 1u32, modes_big),
+            ms_probe(11u32, 2u32, modes),
+        ]
+        let plan4 = artery.runtime_drm_ext.plan_drm_hotplug(rt4, state4, probes_rebind.view_of(), crtcs.view_of(), planes.view_of(), [])
+        assert plan4.replaced_names.len() == 1 && plan4.replaced_names[0] == "DP-1"
+        assert plan4.next_infos.len() == 2
+        assert plan4.next_infos[0].width == 1600u32 && plan4.next_infos[0].height == 900u32
+        assert plan4.next_infos[1].name == "DP-2"
+        assert plan4.next_infos[1].mirror_of is .None
+        let saw_detach = for i in 0..plan4.diagnostics.len() {
+            if plan4.diagnostics[i].contains("mirror detached") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_detach
+        ms_drop_rt(move rt4)
+    }
+}
+
+test "mirror scanout publishes sink role and keeps one logical desktop" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+        let _ = take_client_lines(mut state, shell)
+        state.auto_hdr_pending = false
+
+        // DP-2 has its own desktop rectangle until it becomes a mirror sink.
+        let (w0, h0) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert w0 == 3840u32 && h0 == 1080u32
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\"}")
+        let lines = take_client_lines(mut state, shell)
+        assert lines.len() == 1
+        assert !lines[0].contains("\"error\"")
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        assert state.outputs.enabled_count() == 1
+        assert state.outputs.list[1].active == false && state.outputs.list[1].primary == false
+        assert state.outputs.active_name() == .Some("HEADLESS-1")
+
+        // The sink owns no workspace/input rectangle; the desktop stays one screen.
+        let sink_rect = state.outputs.list[1].logical_rect()
+        assert sink_rect.width == 0i32 && sink_rect.height == 0i32
+        let (w1, h1) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert w1 == 1920u32 && h1 == 1080u32
+        assert artery.state.outputs.outputs_next_x(state.outputs.list.view_of()) == 1920i32
+        assert artery.state.outputs.outputs_primary_refresh(state.outputs.list.view_of()) == 60000i32
+
+        // Live topology publishes the source/sink roles the shell filters on.
+        let layout = artery.apply.output.format_output_layout(state)
+        assert layout.contains("\"name\":\"HEADLESS-1\"")
+        assert layout.contains("\"role\":\"mirror-source\"")
+        assert layout.contains("\"name\":\"DP-2\"")
+        assert layout.contains("\"role\":\"mirror-sink\"")
+        assert layout.contains("\"mirror_source\":\"HEADLESS-1\"")
+        assert !layout.contains("\"role\":\"desktop\"")
+
+        // A mirror sink can never be made active/primary through output.active.
+        dispatch_json(mut state, shell, "{\"type\":\"output.active\",\"name\":\"DP-2\"}")
+        let active_err = take_client_lines(mut state, shell)
+        assert active_err.len() == 1 && active_err[0].contains("mirror sink")
+        assert state.outputs.active_name() == .Some("HEADLESS-1")
+        assert !state.outputs.list[1].active && !state.outputs.list[1].primary
+
+        // Logical frame composition still has exactly one desktop frame.
+        let rect = artery.state.views.Rect { x: 100, y: 100, width: 300, height: 200 }
+        let vid = add_placed_view(mut state, 900, "test.app", "Work", rect, false)
+        let _ = vid
+        let frames = state.compose_outputs(1000u64)
+        assert frames.len() == 1
+        assert frames[0].output_name == "HEADLESS-1"
+
+        // The mirror presentation frame carries the source scene with sink identity.
+        let views = state.views.items.view_of()
+        let order = state.stack_order.view_of()
+        let layers = state.layers.view_of()
+        let overlays = state.overlays.view_of()
+        let ghosts = state.fade.ghosts.view_of()
+        let src = state.outputs.list[0].clone()
+        let sink = state.outputs.list[1].clone()
+        let src_frame = artery.state.render_frame.frame_for(
+            src, views, order, layers, overlays, ghosts, state.focused_view_id,
+            state.config.opacity, state.corner_radius, false, false, 0u64, true, .None,
+            false, .None, 1.0, 1000u64,
+        )
+        let mirror_frame = artery.state.render_frame.frame_for_mirror(
+            sink, src, views, order, layers, overlays, ghosts, state.focused_view_id,
+            state.config.opacity, state.corner_radius, false, false, 0u64, true, .None,
+            false, .None, 1.0, 1000u64,
+        )
+        assert mirror_frame.output_name == "DP-2"
+        assert mirror_frame.source_output_name == .Some("HEADLESS-1")
+        assert src_frame.source_output_name is .None
+        assert mirror_frame.elements.len() == src_frame.elements.len()
+        assert frame_has_band(mirror_frame, .ShellBackdrop)
+        assert frame_has_band(mirror_frame, .WindowSurface)
+        let mi = frame_band_index(mirror_frame, .ShellBackdrop) ?? 0u64
+        let si = frame_band_index(src_frame, .ShellBackdrop) ?? 0u64
+        assert mirror_frame.elements[mi].rect.x == src_frame.elements[si].rect.x
+        assert mirror_frame.elements[mi].rect.width == src_frame.elements[si].rect.width
+        assert mirror_frame.elements[mi].rect.height == src_frame.elements[si].rect.height
+
+        // Lock overrides the sink frame with the same fail-closed lock geometry.
+        let locked_frame = artery.state.render_frame.frame_for_mirror(
+            sink, src, views, order, layers, overlays, ghosts, state.focused_view_id,
+            state.config.opacity, state.corner_radius, true, false, 0u64, true, .None,
+            false, .None, 1.0, 1000u64,
+        )
+        assert locked_frame.lock_override && locked_frame.fail_closed_black
+        assert frame_has_band(locked_frame, .LockBlack)
+    }
+}
+
+test "mirror scanout refuses incompatible sizes scales transforms gpus and chains without partial state" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-3\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+        let _ = take_client_lines(mut state, shell)
+
+        // Different scale refuses the whole request (x stays untouched, no timer).
+        state.outputs.list[1].scale = 2.0
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\",\"x\":777}")
+        let e_scale = take_client_lines(mut state, shell)
+        assert e_scale.len() == 1 && e_scale[0].contains("same scale")
+        assert state.outputs.list[1].mirror_of is .None
+        assert state.outputs.list[1].x == 1920i32
+        assert state.outputs.provisional.is_empty()
+        state.outputs.list[1].scale = 1.0
+
+        // Different transform refuses without partial state.
+        state.outputs.list[1].transform = "90"
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\",\"x\":555}")
+        let e_tr = take_client_lines(mut state, shell)
+        assert e_tr.len() == 1 && e_tr[0].contains("same transform")
+        assert state.outputs.list[1].mirror_of is .None
+        assert state.outputs.list[1].x == 1920i32
+        assert state.outputs.provisional.is_empty()
+        state.outputs.list[1].transform = "normal"
+
+        // Different physical mode refuses without partial state.
+        state.outputs.list[1].width = 2560u32
+        state.outputs.list[1].height = 1440u32
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\",\"x\":444}")
+        let e_mode = take_client_lines(mut state, shell)
+        assert e_mode.len() == 1 && e_mode[0].contains("same mode")
+        assert state.outputs.list[1].mirror_of is .None
+        assert state.outputs.list[1].x == 1920i32
+        assert state.outputs.provisional.is_empty()
+        state.outputs.list[1].width = 1920u32
+        state.outputs.list[1].height = 1080u32
+
+        // Cross-GPU pairing refuses without partial state.
+        state.outputs.list[1].gpu_index = 1u64
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\",\"x\":333}")
+        let e_gpu = take_client_lines(mut state, shell)
+        assert e_gpu.len() == 1 && e_gpu[0].contains("different GPUs")
+        assert state.outputs.list[1].mirror_of is .None
+        assert state.outputs.list[1].x == 1920i32
+        assert state.outputs.provisional.is_empty()
+        state.outputs.list[1].gpu_index = 0u64
+
+        // Accepted same-GPU pair mirrors; then chains and cycles are refused.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\"}")
+        let ok = take_client_lines(mut state, shell)
+        assert ok.len() == 1 && !ok[0].contains("\"error\"")
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        assert state.outputs.confirm("")
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-3\",\"mirror\":\"DP-2\"}")
+        let e_chain = take_client_lines(mut state, shell)
+        assert e_chain.len() == 1 && e_chain[0].contains("already a mirror sink")
+        assert state.outputs.list[2].mirror_of is .None
+        assert state.outputs.provisional.is_empty()
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mirror\":\"DP-2\"}")
+        let e_cycle = take_client_lines(mut state, shell)
+        assert e_cycle.len() == 1
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.list[0].active && state.outputs.list[0].primary
+        assert state.outputs.provisional.is_empty()
+    }
+}
+
+test "mirror scanout timeout revert detach and source removal return to independent operation" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+        let _ = take_client_lines(mut state, shell)
+
+        // Provisional mirror change times out back to independent layouts.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\"}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        assert state.outputs.provisional.len() == 1
+        let (mw, mh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert mw == 1920u32 && mh == 1080u32
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+        state.tick_housekeeping(now_ms + artery.state.outputs.PROVISIONAL_REVERT_MS + 5u64)
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.list[1].mirror_of is .None
+        assert state.outputs.list[1].active == false
+        let (rw, rh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert rw == 3840u32 && rh == 1080u32
+        let layout_rv = artery.apply.output.format_output_layout(state)
+        assert !layout_rv.contains("mirror-sink")
+        assert !layout_rv.contains("mirror-source")
+
+        // Explicit revert also restores the independent pair.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\"}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"DP-2\"}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.outputs.list[1].mirror_of is .None
+        assert state.outputs.list[1].x == 1920i32
+        let (ew, eh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert ew == 3840u32 && eh == 1080u32
+
+        // Detaching an explicit mirror returns the sink to its own rectangle.
+        let _ = ms_apply_mirror(mut state, shell, "DP-2", "HEADLESS-1")
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"\"}")
+        let detach_lines = take_client_lines(mut state, shell)
+        assert detach_lines.len() == 1 && !detach_lines[0].contains("\"error\"")
+        assert state.outputs.list[1].mirror_of is .None
+        let (dw, _dh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert dw == 3840u32
+
+        // Removing a source promotes the first surviving sink and reparents others.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-3\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+        let _ = take_client_lines(mut state, shell)
+        let _ = ms_apply_mirror(mut state, shell, "DP-2", "HEADLESS-1")
+        let _ = ms_apply_mirror(mut state, shell, "DP-3", "HEADLESS-1")
+        assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+        assert state.outputs.list[2].mirror_of == .Some("HEADLESS-1")
+        let (smw, smh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert smw == 1920u32 && smh == 1080u32
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"HEADLESS-1\"}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.outputs.list.len() == 2
+        assert state.outputs.list[0].name == "DP-2"
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.list[0].active && state.outputs.list[0].primary
+        assert state.outputs.list[1].name == "DP-3"
+        assert state.outputs.list[1].mirror_of == .Some("DP-2")
+        let layout_promoted = artery.apply.output.format_output_layout(state)
+        assert layout_promoted.contains("\"name\":\"DP-2\"")
+        assert layout_promoted.contains("\"role\":\"mirror-source\"")
+        assert layout_promoted.contains("\"mirror_source\":\"DP-2\"")
+
+        // Removing the promoted head leaves the remaining sink independent.
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"DP-2\"}")
+        let _ = take_client_lines(mut state, shell)
+        assert state.outputs.list.len() == 1
+        assert state.outputs.list[0].name == "DP-3"
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.list[0].active && state.outputs.list[0].primary
+        let layout_ind = artery.apply.output.format_output_layout(state)
+        assert layout_ind.contains("\"role\":\"desktop\"")
+        assert !layout_ind.contains("mirror-sink")
+    }
+}
+
+test "mirror scanout two synthetic heads present matching changing source frames" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    } {
+        let rt = ms_rt()?
+        let gles = vein.render.GlesRenderer.create_surfaceless()?
+        rt.gles = .Some(gles)
+        let d = vein.backend.DrmDevice { handle: 0u64, fd: -1i32 }
+        rt.drm = .Some(d)
+        rt.drm_sim.enabled = true
+        rt.drm_sim.use_plain_gles_fbo = true
+        rt.drm_sim.next_fb_id = 5000u32
+
+        let w: u32 = 160u32
+        let h: u32 = 90u32
+        let state = ms_two_head_state(w, h)
+        ms_add_head(mut rt, d, 1u64, "DP-1", 10u32, 20u32, 0i32, w, h)
+        ms_add_head(mut rt, d, 2u64, "DP-2", 11u32, 21u32, 160i32, w, h)
+        rt.fb_width = w
+        rt.fb_height = h
+
+        // Accepted same-GPU matching pair, armed through the real IPC path.
+        let shell = add_mock_ipc_client(mut state, true, true)
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"DP-1\"}")
+        let lines = take_client_lines(mut state, shell)
+        assert lines.len() == 1 && !lines[0].contains("\"error\"")
+        let _ = state.outputs.confirm("")
+        assert state.outputs.list[1].mirror_of == .Some("DP-1")
+        let (bw, bh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert bw == w && bh == h
+        assert artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        assert rt.space.outputs[1].usable_rect.width == 0i32 && rt.space.outputs[1].usable_rect.height == 0i32
+        assert !artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+
+        // A single visible colored view on the source desktop.
+        rt.single_pixel_surfaces.insert(10u64, (200u8, 50u8, 10u8, 255u8))
+        let _ = ms_add_view(mut state, 10u64, 20i32, 10i32, 40i32, 30i32, "DP-1")
+
+        let fbo0a = rt.drm_outputs[0].gpu_fbo_1
+        let fbo1a = rt.drm_outputs[1].gpu_fbo_1
+        let fb0a = rt.drm_outputs[0].gpu_fb_1
+        let fb1a = rt.drm_outputs[1].gpu_fb_1
+        assert fbo0a != 0u64 && fbo1a != 0u64 && fbo0a != fbo1a
+        assert fb0a != 0u32 && fb1a != 0u32 && fb0a != fb1a
+
+        rt.mark_all_outputs_dirty()
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        // Two physical submissions in one frame id: distinct CRTC targets, matching frame id.
+        let fid1 = rt.last_present_frame_id
+        assert fid1 == 1u64
+        let p0 = match ms_frame_id_present(rt.drm_sim.calls.view_of(), 20u32, fid1) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let p1 = match ms_frame_id_present(rt.drm_sim.calls.view_of(), 21u32, fid1) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        assert p0.connector_id == 10u32 && p1.connector_id == 11u32
+        assert p0.fb_id == fb0a && p1.fb_id == fb1a
+        assert p0.fb_id != p1.fb_id
+        assert rt.drm_outputs[0].gpu_front == 1u32 && rt.drm_outputs[1].gpu_front == 1u32
+        assert rt.drm_outputs[0].pending_direct_fb == 0u32 && rt.drm_outputs[1].pending_direct_fb == 0u32
+
+        let px0 = gles.read_pixels(fbo0a, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let px1 = gles.read_pixels(fbo1a, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let (r0, g0, b0, _) = ms_rgba_pixel(px0.view_of(), w.to_i32(), 30i32, 20i32)
+        let (r1, g1, b1, _) = ms_rgba_pixel(px1.view_of(), w.to_i32(), 30i32, 20i32)
+        assert ms_near(r0, 200u8, 8i32) && ms_near(g0, 50u8, 8i32) && ms_near(b0, 10u8, 8i32)
+        assert ms_near(r1, r0, 3i32) && ms_near(g1, g0, 3i32) && ms_near(b1, b0, 3i32)
+        let (br0, bg0, bb0, _) = ms_rgba_pixel(px0.view_of(), w.to_i32(), 4i32, 4i32)
+        let (br1, bg1, bb1, _) = ms_rgba_pixel(px1.view_of(), w.to_i32(), 4i32, 4i32)
+        assert ms_near(br0, br1, 2i32) && ms_near(bg0, bg1, 2i32) && ms_near(bb0, bb1, 2i32)
+
+        // Change the source content; both physical submissions must change together.
+        rt.single_pixel_surfaces.insert(10u64, (30u8, 180u8, 220u8, 255u8))
+        rt.mark_all_outputs_dirty()
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid2 = rt.last_present_frame_id
+        assert fid2 > fid1
+        let fbo0b = rt.drm_outputs[0].gpu_fbo_0
+        let fbo1b = rt.drm_outputs[1].gpu_fbo_0
+        let fb0b = rt.drm_outputs[0].gpu_fb_0
+        let fb1b = rt.drm_outputs[1].gpu_fb_0
+        let q0 = match ms_frame_id_present(rt.drm_sim.calls.view_of(), 20u32, fid2) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let q1 = match ms_frame_id_present(rt.drm_sim.calls.view_of(), 21u32, fid2) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        assert q0.fb_id == fb0b && q1.fb_id == fb1b
+        let nx0 = gles.read_pixels(fbo0b, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let nx1 = gles.read_pixels(fbo1b, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let (nr0, ng0, nb0, _) = ms_rgba_pixel(nx0.view_of(), w.to_i32(), 30i32, 20i32)
+        let (nr1, ng1, nb1, _) = ms_rgba_pixel(nx1.view_of(), w.to_i32(), 30i32, 20i32)
+        assert ms_near(nr0, 30u8, 8i32) && ms_near(ng0, 180u8, 8i32) && ms_near(nb0, 220u8, 8i32)
+        assert ms_near(nr1, nr0, 3i32) && ms_near(ng1, ng0, 3i32) && ms_near(nb1, nb0, 3i32)
+        assert !ms_near(nr0, r0, 20i32)
+
+        // Lock transition: an external lock surface bound to the source output id
+        // is presented on the sink too (and falls back to fail-closed without it).
+        rt.handlers.session_lock.locked = true
+        rt.handlers.session_lock.builtin_locked = false
+        rt.handlers.session_lock.surfaces.push(vein.handlers.LockSurfaceState {
+            obj_id: 7001u64,
+            lock_obj_id: 7000u64,
+            client_id: 1u64,
+            surface_id: 71u64,
+            output_id: 1u64,
+            last_serial: 1u32,
+            acked: true,
+            has_buffer: true,
+            width: w,
+            height: h,
+            acked_width: w,
+            acked_height: h,
+            stale: false,
+        })
+        rt.single_pixel_surfaces.insert(71u64, (240u8, 20u8, 10u8, 255u8))
+        rt.mark_all_outputs_dirty()
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid_lock = rt.last_present_frame_id
+        assert ms_frame_id_present(rt.drm_sim.calls.view_of(), 20u32, fid_lock) is .Some(_)
+        assert ms_frame_id_present(rt.drm_sim.calls.view_of(), 21u32, fid_lock) is .Some(_)
+        let lfbo0 = if rt.drm_outputs[0].gpu_front == 0u32 { rt.drm_outputs[0].gpu_fbo_0 } else { rt.drm_outputs[0].gpu_fbo_1 }
+        let lfbo1 = if rt.drm_outputs[1].gpu_front == 0u32 { rt.drm_outputs[1].gpu_fbo_0 } else { rt.drm_outputs[1].gpu_fbo_1 }
+        let lk0 = gles.read_pixels(lfbo0, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let lk1 = gles.read_pixels(lfbo1, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let (lr0, lg0, lb0, _) = ms_rgba_pixel(lk0.view_of(), w.to_i32(), 30i32, 20i32)
+        let (lr1, lg1, lb1, _) = ms_rgba_pixel(lk1.view_of(), w.to_i32(), 30i32, 20i32)
+        assert ms_near(lr0, 240u8, 8i32) && ms_near(lg0, 20u8, 8i32) && ms_near(lb0, 10u8, 8i32)
+        assert ms_near(lr1, lr0, 3i32) && ms_near(lg1, lg0, 3i32) && ms_near(lb1, lb0, 3i32)
+
+        // Unlock restores the mirrored desktop on both heads.
+        rt.handlers.session_lock.locked = false
+        rt.handlers.session_lock.surfaces = []
+        rt.mark_all_outputs_dirty()
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid_unlock = rt.last_present_frame_id
+        assert ms_frame_id_present(rt.drm_sim.calls.view_of(), 20u32, fid_unlock) is .Some(_)
+        assert ms_frame_id_present(rt.drm_sim.calls.view_of(), 21u32, fid_unlock) is .Some(_)
+        let ufbo0 = if rt.drm_outputs[0].gpu_front == 0u32 { rt.drm_outputs[0].gpu_fbo_0 } else { rt.drm_outputs[0].gpu_fbo_1 }
+        let ufbo1 = if rt.drm_outputs[1].gpu_front == 0u32 { rt.drm_outputs[1].gpu_fbo_0 } else { rt.drm_outputs[1].gpu_fbo_1 }
+        let uk0 = gles.read_pixels(ufbo0, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let uk1 = gles.read_pixels(ufbo1, 0i32, 0i32, w.to_i32(), h.to_i32())?
+        let (ur0, ug0, ub0, _) = ms_rgba_pixel(uk0.view_of(), w.to_i32(), 30i32, 20i32)
+        let (ur1, ug1, ub1, _) = ms_rgba_pixel(uk1.view_of(), w.to_i32(), 30i32, 20i32)
+        assert ms_near(ur0, 30u8, 8i32) && ms_near(ug0, 180u8, 8i32) && ms_near(ub0, 220u8, 8i32)
+        assert ms_near(ur1, ur0, 3i32) && ms_near(ug1, ug0, 3i32) && ms_near(ub1, ub0, 3i32)
+
+        // Direct scanout is disabled for the mirror group; detach returns the sink
+        // to independent geometry/target resolution.
+        assert artery.state.outputs.output_in_mirror_group(state.outputs.list.view_of(), "DP-1")
+        assert artery.state.outputs.output_in_mirror_group(state.outputs.list.view_of(), "DP-2")
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"\"}")
+        let _ = take_client_lines(mut state, shell)
+        let _ = state.outputs.confirm("")
+        assert state.outputs.list[1].mirror_of is .None
+        let ind_tgt = rt.mirror_frame_target(state, "DP-2", 160i32, 0i32, w.to_i32(), h.to_i32())
+        assert !ind_tgt.is_mirror
+        assert ind_tgt.src_x == 160i32 && ind_tgt.out_w == w.to_i32()
+        assert artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        assert rt.space.outputs[1].usable_rect.width == w.to_i32()
+        assert rt.space.outputs[1].usable_rect.height == h.to_i32()
+
+        gles.destroy()
+        ms_drop_rt(move rt)
+    }
+}
+
+test "mirror scanout software region follows the source for both heads" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    } {
+        let rt = ms_rt()?
+        let d = vein.backend.DrmDevice { handle: 0u64, fd: -1i32 }
+        rt.drm = .Some(d)
+        rt.drm_sim.enabled = true
+
+        let w: u32 = 160u32
+        let h: u32 = 90u32
+        let state = ms_two_head_state(w, h)
+        ms_add_head(mut rt, d, 1u64, "DP-1", 10u32, 20u32, 0i32, w, h)
+        ms_add_head(mut rt, d, 2u64, "DP-2", 11u32, 21u32, 160i32, w, h)
+        rt.fb_width = w
+        rt.fb_height = h
+        rt.framebuffer = std.Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let lines = ms_apply_mirror(mut state, shell, "DP-2", "DP-1")
+        assert lines.len() == 1 && !lines[0].contains("\"error\"")
+        assert state.outputs.list[1].mirror_of == .Some("DP-1")
+        let (bw, bh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+        assert bw == w && bh == h
+
+        rt.all_outputs_dirty = true
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid1 = rt.last_present_frame_id
+        let c0 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 20u32, fid1) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let c1 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 21u32, fid1) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        // Both physical heads scan out the source's (0,0) region, not sink x=160.
+        assert c0.src_x == 0u32 && c0.src_y == 0u32 && c0.width == w && c0.height == h
+        assert c1.src_x == 0u32 && c1.src_y == 0u32 && c1.width == w && c1.height == h
+        assert c0.frame_id == c1.frame_id && c0.frame_id != 0u64
+        assert c0.connector_id == 10u32 && c1.connector_id == 11u32
+
+        // Detaching makes the sink scan out its own region on the next frame.
+        let detach_lines = ms_apply_mirror(mut state, shell, "DP-2", "")
+        assert detach_lines.len() == 1 && !detach_lines[0].contains("\"error\"")
+        assert state.outputs.list[1].mirror_of is .None
+        rt.all_outputs_dirty = true
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid2 = rt.last_present_frame_id
+        let d1 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 21u32, fid2) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        assert d1.src_x == 160u32 && d1.src_y == 0u32 && d1.width == w && d1.height == h
+
+        ms_drop_rt(move rt)
+    }
+}
