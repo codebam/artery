@@ -594,45 +594,33 @@ as `input added` when a device appears:
 }
 ```
 
-Available fields are `tap`, `tap_drag`, `natural_scroll`, `left_handed`,
-`middle_emulation`, `disable_while_typing`, `accel_speed` (from -1 to 1),
-`accel_profile` (`adaptive` or `flat`), `click_method` (`button_areas` or
-`clickfinger`), `scroll_method` (`none`, `two_finger`, `edge`, or
-`on_button_down`), `scroll_factor`, `emulate_discrete_scroll`, `scroll_button`,
-`scroll_button_lock` and `drag_3fg`. Unsupported
-settings are logged and ignored. Settings apply when a device appears and again
-on config reload.
+Available profile fields are `tap`, `tap_drag`, `drag_3fg`, `natural_scroll`,
+`left_handed`, `middle_emulation`, `disable_while_typing`, `accel_speed` (from
+-1 to 1; finite values clamp to that range), `accel_profile` (`adaptive` or
+`flat`), `click_method` (`button_areas` or `clickfinger`) and `scroll_method`
+(`none`, `two_finger`, `edge`, or `on_button_down`). `tap_drag` and `drag_3fg`
+share libinput's three-finger drag setting; if both are present `tap_drag`
+wins. Unknown fields, invalid profile keys, and wrong-typed or unknown values
+are logged and ignored without dropping the rest of the profile. An explicit
+`false` or `0` overrides a true/non-zero wildcard or default value.
 
-**At runtime.** `config.input` on the control socket sets one device's entry
-without touching the file, naming it the way the file does. The connected
-devices are reconfigured at once, and a device that arrives later reads the
-same map:
+The `vendor:product:name` identifier is logged as `input added` when a device
+appears. Numeric libinput device IDs are reused after an unplug/replug and are
+never used to match profiles. Settings apply when a device appears, after each
+config reload, and after DPMS wake or VT switch. Every reload replaces the
+whole `input` map, so deleting an entry restores that device to the wildcard
+profile (or libinput defaults). A libinput setter that returns unsupported for
+a device is logged and ignored while the remaining supported settings are
+still applied.
 
-```console
-viewport msg -t config.input --device '*' --tap true --scroll_factor 0.5
-```
-
-Only the fields given change on that device's entry, and an entry that does
-not exist yet is created. An unnamed device, an acceleration outside -1 to 1,
-an unknown profile or method, or a zero scroll factor is refused whole.
-
-`scroll_factor` multiplies both the continuous amount and the discrete steps a
-device sends — Hyprland's `input:scroll_factor`, which is the number a touchpad
-usually wants below 1. Zero is refused and a negative value reverses the
-direction. `emulate_discrete_scroll` sends wheel-like steps for a touchpad that
-only reports a continuous amount, for a client that reads nothing else.
-
-`scroll_button` — Hyprland's `input:scroll_button` — pins the button scrolling
-waits for while `scroll_method` is `on_button_down`. Absent lets libinput
-choose, which is usually the middle button. The number is an evdev button code,
-not an X11 one: the middle button is 274 here and 2 on the X11 side, so a value
-read off an X11 mapping needs translating. Zero disables button scrolling.
-`scroll_button_lock` — Hyprland's `input:scroll_button_lock` — makes that
-button toggle scroll mode on and off instead of having to be held; absent is
-held. `drag_3fg` — Hyprland's `input:drag_3fg` — drags with three fingers down
-instead of a tap followed by a drag. libinput makes the two the same device
-setting, so `drag_3fg` and `tap_drag` share one state: either set on its own
-wins over the default, and both set differently leaves `tap_drag`'s value.
+**At runtime.** `input.config` on the control socket remains a seat-level
+override with no device selector: each field it names applies to every
+connected device and to devices that arrive later, taking precedence over the
+matching fields from file profiles while leaving unnamed profile fields
+intact. Absent fields are no-ops and an invalid payload is refused with an
+error; non-finite floats are refused and acceleration is clamped to -1..1.
+`scroll_factor` is retained in live state for compatibility but has no
+libinput setter and is not applied to devices.
 
 Asking for the workspace you are already on takes you back to the one before
 it, so `Mod4+2` pressed twice from workspace 1 goes to 2 and then back to 1 —

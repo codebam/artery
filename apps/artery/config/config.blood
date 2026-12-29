@@ -5,6 +5,8 @@ pub const MAX_CONFIG_VALUE_BYTES: u64 = 1_048_576
 pub const MAX_CONFIG_VALUE_DEPTH: u64 = 32
 /// Maximum number of per-output entries accepted from the `outputs` object.
 pub const MAX_OUTPUT_CONFIGS: u64 = 64
+/// Maximum number of per-device input profile entries accepted from `input`.
+pub const MAX_INPUT_PROFILES: u64 = 64
 pub const MAX_BINDS_OVERRIDE: u64 = 512
 pub const MAX_WALLPAPER_EXTENSIONS: u64 = 256
 
@@ -60,6 +62,43 @@ priv fn is_finite_f64(v: f64) -> bool {
 /// XWayland scale must be finite and strictly positive.
 priv fn is_valid_xwayland_scale(v: f64) -> bool {
     is_finite_f64(v) && v > 0.0
+}
+
+priv fn is_lower_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// Valid `input` map key: `*` for the wildcard profile, or
+/// `vendor:product:name` with four-digit lowercase hexadecimal IDs and a
+/// non-empty printable device name.
+pub fn valid_input_device_key(key: str) -> bool {
+    if key == "*" {
+        return true
+    }
+    if key.len() < 11u64 {
+        return false
+    }
+    if !is_lower_hex_digit(key.byte(0u64)) || !is_lower_hex_digit(key.byte(1u64))
+        || !is_lower_hex_digit(key.byte(2u64)) || !is_lower_hex_digit(key.byte(3u64)) {
+        return false
+    }
+    if key.byte(4u64) != 58u8 {
+        return false
+    }
+    if !is_lower_hex_digit(key.byte(5u64)) || !is_lower_hex_digit(key.byte(6u64))
+        || !is_lower_hex_digit(key.byte(7u64)) || !is_lower_hex_digit(key.byte(8u64)) {
+        return false
+    }
+    if key.byte(9u64) != 58u8 {
+        return false
+    }
+    for i in 10u64..key.len() {
+        let b = key.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+    }
+    true
 }
 
 /// Clamp an opacity multiplier to finite [0.0, 1.0]; NaN means fully opaque.
@@ -172,6 +211,186 @@ pub struct OpacityConfig {
     pub fullscreen: f64 = 1.0
 }
 
+/// Typed per-device libinput profile entry. Every field is optional so a
+/// profile only overrides the fields it names; explicit false/zero are kept.
+@derive(Copy)
+pub struct InputDeviceProfile {
+    pub tap: Option<bool> = .None
+    pub tap_drag: Option<bool> = .None
+    pub drag_3fg: Option<bool> = .None
+    pub natural_scroll: Option<bool> = .None
+    pub left_handed: Option<bool> = .None
+    pub middle_emulation: Option<bool> = .None
+    pub disable_while_typing: Option<bool> = .None
+    pub accel_speed: Option<f64> = .None
+    pub accel_profile: Option<i32> = .None
+    pub click_method: Option<i32> = .None
+    pub scroll_method: Option<i32> = .None
+}
+
+/// Convert a parsed profile entry to backend libinput patch fields. `tap_drag`
+/// and `drag_3fg` share libinput's three-finger drag setting; `tap_drag` wins
+/// when both are present, matching the documented filename semantics.
+pub fn InputDeviceProfile.to_patch(p: InputDeviceProfile) -> vein.backend.InputConfigPatch {
+    let three_fg: Option<i32> = if p.tap_drag is .Some(v) {
+        .Some(if v { 1i32 } else { 0i32 })
+    } else if p.drag_3fg is .Some(v) {
+        .Some(if v { 1i32 } else { 0i32 })
+    } else {
+        .None
+    }
+    vein.backend.InputConfigPatch {
+        tap_enabled: p.tap,
+        tap_button_map_lmr: .None,
+        natural_scroll: p.natural_scroll,
+        accel_speed: p.accel_speed,
+        accel_profile: p.accel_profile,
+        left_handed: p.left_handed,
+        middle_emulation: p.middle_emulation,
+        click_method: p.click_method,
+        scroll_method: p.scroll_method,
+        dwt_enabled: p.disable_while_typing,
+        three_fg_drag: three_fg,
+    }
+}
+
+priv fn profile_bool_field(v: std.json.Cursor, device_key: str, field: str) -> Result<bool, str> {
+    match (try { Option<bool>.Some(v.as_bool()?) } catch { std.json.Bad { .. } => .None }) {
+        .Some(b) => .Ok(b),
+        .None => .Err("input.${device_key}.${field}: expected boolean (ignored)"),
+    }
+}
+
+priv fn profile_str_field(v: std.json.Cursor, device_key: str, field: str) -> Result<str, str> {
+    match (try { Option<str>.Some(v.as_str()?) } catch { std.json.Bad { .. } => .None }) {
+        .Some(s) => .Ok(s.clone()),
+        .None => .Err("input.${device_key}.${field}: expected string (ignored)"),
+    }
+}
+
+priv fn profile_accel_speed_field(v: std.json.Cursor, device_key: str, field: str) -> Result<f64, str> {
+    match (try { Option<f64>.Some(v.as_f64()?) } catch { std.json.Bad { .. } => .None }) {
+        .Some(x) => {
+            if !is_finite_f64(x) {
+                .Err("input.${device_key}.${field}: expected finite number (ignored)")
+            } else if x < -1.0 {
+                .Ok(-1.0)
+            } else if x > 1.0 {
+                .Ok(1.0)
+            } else {
+                .Ok(x)
+            }
+        }
+        .None => .Err("input.${device_key}.${field}: expected number (ignored)"),
+    }
+}
+
+priv fn parse_input_profile_entry(cur: std.json.Cursor, device_key: str) -> (InputDeviceProfile, Vec<str>) {
+    let p = InputDeviceProfile {}
+    let warns: Vec<str> = []
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        warns.push("input.${device_key}: profile must be an object (ignored)")
+        return (p, warns)
+    }
+    let obj = cur
+    loop {
+        match (obj.next_field() catch { std.json.Bad { .. } => .None }) {
+            .Some(f) => {
+                if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(field) {
+                    match field {
+                        "tap" => {
+                            match profile_bool_field(f.value, device_key, field) {
+                                .Ok(b) => { p.tap = .Some(b) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "tap_drag" => {
+                            match profile_bool_field(f.value, device_key, field) {
+                                .Ok(b) => { p.tap_drag = .Some(b) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "drag_3fg" => {
+                            match profile_bool_field(f.value, device_key, field) {
+                                .Ok(b) => { p.drag_3fg = .Some(b) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "natural_scroll" => {
+                            match profile_bool_field(f.value, device_key, field) {
+                                .Ok(b) => { p.natural_scroll = .Some(b) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "left_handed" => {
+                            match profile_bool_field(f.value, device_key, field) {
+                                .Ok(b) => { p.left_handed = .Some(b) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "middle_emulation" => {
+                            match profile_bool_field(f.value, device_key, field) {
+                                .Ok(b) => { p.middle_emulation = .Some(b) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "disable_while_typing" => {
+                            match profile_bool_field(f.value, device_key, field) {
+                                .Ok(b) => { p.disable_while_typing = .Some(b) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "accel_speed" => {
+                            match profile_accel_speed_field(f.value, device_key, field) {
+                                .Ok(x) => { p.accel_speed = .Some(x) }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "accel_profile" => {
+                            match profile_str_field(f.value, device_key, field) {
+                                .Ok(s) => {
+                                    match vein.backend.parse_accel_profile(s) {
+                                        .Some(v) => { p.accel_profile = .Some(v) }
+                                        .None => { warns.push("input.${device_key}.${field}: unknown value '$s' (ignored)") }
+                                    }
+                                }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "click_method" => {
+                            match profile_str_field(f.value, device_key, field) {
+                                .Ok(s) => {
+                                    match vein.backend.parse_click_method(s) {
+                                        .Some(v) => { p.click_method = .Some(v) }
+                                        .None => { warns.push("input.${device_key}.${field}: unknown value '$s' (ignored)") }
+                                    }
+                                }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        "scroll_method" => {
+                            match profile_str_field(f.value, device_key, field) {
+                                .Ok(s) => {
+                                    match vein.backend.parse_scroll_method(s) {
+                                        .Some(v) => { p.scroll_method = .Some(v) }
+                                        .None => { warns.push("input.${device_key}.${field}: unknown value '$s' (ignored)") }
+                                    }
+                                }
+                                .Err(w) => { warns.push(move w) }
+                            }
+                        }
+                        _ => {
+                            warns.push("input.${device_key}.${field}: unsupported setting (ignored)")
+                        }
+                    }
+                }
+            }
+            .None => break,
+        }
+    }
+    (p, warns)
+}
+
 /// Complete bootstrap config file. Absent fields never override CLI flags.
 pub struct ConfigFile {
     pub layout: Option<str> = .None
@@ -212,6 +431,8 @@ pub struct ConfigFile {
     pub motion: MotionConfig = MotionConfig {}
     pub opacity: OpacityConfig = OpacityConfig {}
     pub outputs: Map<str, OutputConfig> = Map.new()
+    pub input_profiles: Map<str, InputDeviceProfile> = Map.new()
+    pub input_unsupported: Vec<str> = []
     pub env: Map<str, str> = Map.new()
     pub rules: Vec<artery.config.rules.WindowRule> = []
     pub layer_rules: Vec<artery.config.rules.LayerRule> = []
@@ -514,6 +735,40 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
             }
             if cfg.keyboard.repeat_delay is .Some(v) {
                 if v <= 0i32 { cfg.keyboard.repeat_delay = .None }
+            }
+        }
+    }
+    // Parse per-device libinput profiles ("input": { "*": {...}, "vendor:product:name": {...} }).
+    // The map is authoritative per parse; wildcard and exact lookups are merged
+    // at apply time, independent of key order here. Unknown or invalid options
+    // are recorded for logging and ignored without dropping the valid fields.
+    if (root.opt_field("input") catch { std.json.Bad { .. } => .None }) is .Some(input_cur) {
+        if (input_cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+            cfg.input_unsupported.push("input: expected an object of device profiles (ignored)")
+        } else {
+            let obj = input_cur
+            let seen_profiles: Set<str> = Set.new()
+            loop {
+                if seen_profiles.len() >= MAX_INPUT_PROFILES { break }
+                match (obj.next_field() catch { std.json.Bad { .. } => .None }) {
+                    .Some(f) => {
+                        if (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }) is .Some(device_key) {
+                            if !valid_input_device_key(device_key) {
+                                cfg.input_unsupported.push("input.${device_key}: profile key must be '*' or vendor:product:name with four-digit lowercase hex IDs (ignored)")
+                            } else {
+                                if !seen_profiles.contains(device_key) {
+                                    seen_profiles.insert(device_key.clone())
+                                }
+                                let (prof, warns) = parse_input_profile_entry(f.value, device_key)
+                                for wi in 0..warns.len() {
+                                    cfg.input_unsupported.push(warns[wi].clone())
+                                }
+                                cfg.input_profiles.insert(device_key.clone(), prof)
+                            }
+                        }
+                    }
+                    .None => break,
+                }
             }
         }
     }

@@ -1,0 +1,332 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Per-device libinput profile parsing/merging, stable identification, reload
+/// fallback, and seat-level input.config precedence tests.
+namespace artery.tests
+
+priv fn dip_state_from_config(json: str) -> artery.state.ArteryState {
+    let state = new_test_state()
+    match artery.config.parse_config_json(json) {
+        .Ok(cfg) => {
+            artery.apply.config.apply_config(mut state, cfg)
+        }
+        .Err(_) => {
+            assert false
+        }
+    }
+    state
+}
+
+priv fn dip_has_unsupported(cfg: artery.config.ConfigFile, needle: str) -> bool {
+    for i in 0..cfg.input_unsupported.len() {
+        if cfg.input_unsupported[i].contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "device input profile parses sample wildcard and exact fields" {
+    let sample = "{\"input\":{\"*\":{\"tap\":true,\"disable_while_typing\":true},\"046d:c52b:USB Receiver\":{\"accel_speed\":-0.2,\"accel_profile\":\"flat\"}}}"
+    match artery.config.parse_config_json(sample) {
+        .Ok(cfg) => {
+            assert cfg.input_profiles.len() == 2u64
+            assert cfg.input_unsupported.is_empty()
+            match cfg.input_profiles.get_cloned("*") {
+                .Some(w) => {
+                    assert w.tap == .Some(true)
+                    assert w.disable_while_typing == .Some(true)
+                    assert w.accel_speed == .None
+                    assert w.accel_profile == .None
+                }
+                .None => assert false,
+            }
+            match cfg.input_profiles.get_cloned("046d:c52b:USB Receiver") {
+                .Some(e) => {
+                    assert e.tap == .None
+                    assert e.disable_while_typing == .None
+                    assert e.accel_speed == .Some(-0.2)
+                    assert e.accel_profile == .Some(vein.backend.ACCEL_PROFILE_FLAT)
+                }
+                .None => assert false,
+            }
+        }
+        .Err(_) => assert false,
+    }
+
+    assert artery.config.valid_input_device_key("*")
+    assert artery.config.valid_input_device_key("046d:c52b:USB Receiver")
+    assert !artery.config.valid_input_device_key("046D:c52b:USB Receiver")
+    assert !artery.config.valid_input_device_key("46d:c52b:USB Receiver")
+    assert !artery.config.valid_input_device_key("046d-c52b:USB Receiver")
+    assert !artery.config.valid_input_device_key("046d:c52b:")
+    assert !artery.config.valid_input_device_key("")
+    assert vein.backend.format_input_device_key(0x046du32, 0xc52bu32, "USB Receiver") == "046d:c52b:USB Receiver"
+    assert vein.backend.format_input_device_key(0x0au32, 0x000fu32, "Pad") == "000a:000f:Pad"
+}
+
+test "device input profile merges wildcard then exact independent of object order" {
+    let wildcard_first = "{\"input\":{\"*\":{\"tap\":true,\"disable_while_typing\":true,\"natural_scroll\":true,\"accel_speed\":0.4,\"accel_profile\":\"adaptive\"},\"046d:c52b:USB Receiver\":{\"tap\":false,\"accel_speed\":0.0,\"accel_profile\":\"flat\"}}}"
+    let exact_first = "{\"input\":{\"046d:c52b:USB Receiver\":{\"tap\":false,\"accel_speed\":0.0,\"accel_profile\":\"flat\"},\"*\":{\"tap\":true,\"disable_while_typing\":true,\"natural_scroll\":true,\"accel_speed\":0.4,\"accel_profile\":\"adaptive\"}}}"
+
+    let state_a = dip_state_from_config(wildcard_first)
+    let state_b = dip_state_from_config(exact_first)
+    let key = "046d:c52b:USB Receiver"
+
+    let pa = state_a.device_input_patch(key)
+    let pb = state_b.device_input_patch(key)
+    assert pa.tap_enabled == .Some(false)
+    assert pa.dwt_enabled == .Some(true)
+    assert pa.natural_scroll == .Some(true)
+    assert pa.accel_speed == .Some(0.0)
+    assert pa.accel_profile == .Some(vein.backend.ACCEL_PROFILE_FLAT)
+    assert pb.tap_enabled == pa.tap_enabled
+    assert pb.dwt_enabled == pa.dwt_enabled
+    assert pb.natural_scroll == pa.natural_scroll
+    assert pb.accel_speed == pa.accel_speed
+    assert pb.accel_profile == pa.accel_profile
+
+    // A device with no exact entry gets only the wildcard profile fields.
+    let other = state_a.device_input_patch("04f3:31b9:ELAN Touchpad")
+    assert other.tap_enabled == .Some(true)
+    assert other.dwt_enabled == .Some(true)
+    assert other.natural_scroll == .Some(true)
+    assert other.accel_speed == .Some(0.4)
+    assert other.accel_profile == .Some(vein.backend.ACCEL_PROFILE_ADAPTIVE)
+
+    // tap_drag and drag_3fg share the three-finger drag field; tap_drag wins
+    // within one profile regardless of JSON field order, and finite out-of-range
+    // acceleration clamps to -1..1.
+    let state_c = dip_state_from_config("{\"input\":{\"*\":{\"drag_3fg\":true,\"tap_drag\":false,\"accel_speed\":-5.0}}}")
+    let pc = state_c.device_input_patch("046d:c52b:USB Receiver")
+    assert pc.three_fg_drag == .Some(0i32)
+    assert pc.accel_speed == .Some(-1.0)
+}
+
+test "device input profile reports unsupported option and keeps supported fields" {
+    match artery.config.parse_config_json("{\"input\":{\"*\":{\"tap\":true,\"bogus\":false,\"accel_profile\":\"turbo\",\"disable_while_typing\":false}}}") {
+        .Ok(cfg) => {
+            match cfg.input_profiles.get_cloned("*") {
+                .Some(p) => {
+                    assert p.tap == .Some(true)
+                    assert p.disable_while_typing == .Some(false)
+                    assert p.accel_profile == .None
+                }
+                .None => assert false,
+            }
+            assert cfg.input_unsupported.len() == 2u64
+            assert dip_has_unsupported(cfg, "bogus")
+            assert dip_has_unsupported(cfg, "unsupported setting")
+            assert dip_has_unsupported(cfg, "accel_profile")
+        }
+        .Err(_) => assert false,
+    }
+
+    match artery.config.parse_config_json("{\"input\":{\"not-a-device-key\":{\"tap\":true},\"*\":{\"tap\":true}}}") {
+        .Ok(cfg) => {
+            assert cfg.input_profiles.len() == 1u64
+            assert cfg.input_profiles.get_cloned("*") is .Some(_)
+            assert cfg.input_profiles.get_cloned("not-a-device-key") is .None
+            assert cfg.input_unsupported.len() == 1u64
+            assert dip_has_unsupported(cfg, "profile key")
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "device input profile applies on reload and removing a profile restores defaults" {
+    let initial = "{\"input\":{\"*\":{\"tap\":true,\"disable_while_typing\":true},\"046d:c52b:USB Receiver\":{\"accel_speed\":-0.2,\"accel_profile\":\"flat\",\"left_handed\":true}}}"
+    let state = dip_state_from_config(initial)
+    let key = "046d:c52b:USB Receiver"
+
+    assert state.pending_input_config_dirty
+    let before_patch = state.device_input_patch(key)
+    assert before_patch.accel_speed == .Some(-0.2)
+    assert before_patch.accel_profile == .Some(vein.backend.ACCEL_PROFILE_FLAT)
+    assert before_patch.left_handed == .Some(true)
+    let before_full = state.device_input_config(key)
+    assert before_full.accel_speed == -0.2
+    assert before_full.accel_profile == vein.backend.ACCEL_PROFILE_FLAT
+    assert before_full.left_handed
+    let before_trace = vein.backend.format_input_setter_plan(before_full.setter_plan())
+    assert before_trace.contains("tap=1")
+    assert before_trace.contains("accel_speed=-0.2")
+    assert before_trace.contains("accel_profile=1")
+    assert before_trace.contains("left_handed=1")
+    assert before_trace.contains("disable_while_typing=1")
+
+    // Reload removes the exact profile entry: wildcard still applies, and the
+    // exact-only speed/profile/handedness fields fall back to wildcard/default.
+    let reloaded = "{\"input\":{\"*\":{\"tap\":true,\"disable_while_typing\":true}}}"
+    state.pending_input_config_dirty = false
+    match artery.config.parse_config_json(reloaded) {
+        .Ok(cfg) => {
+            artery.apply.config.apply_config(mut state, cfg)
+        }
+        .Err(_) => assert false,
+    }
+    assert state.pending_input_config_dirty
+    let after_patch = state.device_input_patch(key)
+    assert after_patch.tap_enabled == .Some(true)
+    assert after_patch.dwt_enabled == .Some(true)
+    assert after_patch.accel_speed == .None
+    assert after_patch.accel_profile == .None
+    assert after_patch.left_handed == .None
+    let after_full = state.device_input_config(key)
+    assert after_full.accel_speed == 0.0
+    assert after_full.accel_profile == vein.backend.ACCEL_PROFILE_ADAPTIVE
+    assert !after_full.left_handed
+    let after_trace = vein.backend.format_input_setter_plan(after_full.setter_plan())
+    assert after_trace.contains("tap=1")
+    assert after_trace.contains("accel_speed=0")
+    assert after_trace.contains("accel_profile=2")
+    assert after_trace.contains("left_handed=0")
+    assert after_trace.contains("disable_while_typing=1")
+
+    // Reload with an empty input map removes even the wildcard profile.
+    state.pending_input_config_dirty = false
+    match artery.config.parse_config_json("{\"input\":{}}") {
+        .Ok(cfg) => {
+            artery.apply.config.apply_config(mut state, cfg)
+        }
+        .Err(_) => assert false,
+    }
+    assert state.pending_input_config_dirty
+    let cleared = state.device_input_patch(key)
+    assert cleared.tap_enabled == .None
+    assert cleared.dwt_enabled == .None
+}
+
+test "device input profile seat-level input.config overrides every device" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let cfg_json = "{\"input\":{\"*\":{\"tap\":true,\"disable_while_typing\":true},\"046d:c52b:USB Receiver\":{\"accel_speed\":-0.2,\"accel_profile\":\"flat\"}}}"
+        let state = dip_state_from_config(cfg_json)
+        let client = add_mock_ipc_client(mut state, true, true)
+        artery.ipc.server.dispatch_line(
+            mut state,
+            client,
+            "{\"type\":\"input.config\",\"natural_scroll\":true,\"tap_to_click\":false,\"accel_speed\":0.5,\"click_method\":\"button_areas\"}"
+        )
+        assert state.pending_input_config_dirty
+        assert state.input_config.tap_to_click == .Some(false)
+        assert state.input_config.natural_scroll == .Some(true)
+        assert state.input_config.accel_speed == .Some(0.5)
+
+        let mouse_key = "046d:c52b:USB Receiver"
+        let touchpad_key = "04f3:31b9:ELAN Touchpad"
+        let mouse = state.device_input_patch(mouse_key)
+        assert mouse.tap_enabled == .Some(false)
+        assert mouse.natural_scroll == .Some(true)
+        assert mouse.accel_speed == .Some(0.5)
+        assert mouse.accel_profile == .Some(vein.backend.ACCEL_PROFILE_FLAT)
+        assert mouse.dwt_enabled == .Some(true)
+        assert mouse.click_method == .Some(vein.backend.CLICK_METHOD_BUTTON_AREAS)
+
+        let touchpad = state.device_input_patch(touchpad_key)
+        assert touchpad.tap_enabled == .Some(false)
+        assert touchpad.natural_scroll == .Some(true)
+        assert touchpad.accel_speed == .Some(0.5)
+        assert touchpad.accel_profile == .None
+        assert touchpad.dwt_enabled == .Some(true)
+
+        // Reloading the file changes profile fields, but live input.config
+        // values still win on every device.
+        match artery.config.parse_config_json("{\"input\":{\"*\":{\"accel_speed\":0.1,\"left_handed\":true}}}") {
+            .Ok(cfg) => {
+                artery.apply.config.apply_config(mut state, cfg)
+            }
+            .Err(_) => assert false,
+        }
+        let after = state.device_input_patch(mouse_key)
+        assert after.accel_speed == .Some(0.5)
+        assert after.left_handed == .Some(true)
+        assert after.tap_enabled == .Some(false)
+    }
+}
+
+test "device input profile traces setter calls per fake device and handles reused id" {
+    let cfg_json = "{\"input\":{\"*\":{\"tap\":true,\"disable_while_typing\":true},\"046d:c52b:USB Receiver\":{\"accel_speed\":-0.2,\"accel_profile\":\"flat\"},\"04f3:31b9:ELAN Touchpad\":{\"natural_scroll\":true,\"left_handed\":true}}}"
+    let state = dip_state_from_config(cfg_json)
+    let mouse_key = "046d:c52b:USB Receiver"
+    let touchpad_key = "04f3:31b9:ELAN Touchpad"
+
+    let devices = artery.state.InputDeviceMap.new()
+    devices.record_added(3u32, mouse_key)
+    devices.record_added(7u32, touchpad_key)
+    assert devices.key_for(3u32) == .Some(mouse_key.clone())
+    assert devices.key_for(7u32) == .Some(touchpad_key.clone())
+
+    // Fake device 3 (mouse): wildcard tap/DWT + exact speed/profile.
+    let key3 = devices.key_for(3u32) ?? ""
+    let p3 = state.device_input_patch(key3)
+    let full3 = state.device_input_config(key3)
+    let trace3 = vein.backend.format_input_setter_plan(full3.setter_plan())
+    assert trace3.contains("tap=1")
+    assert trace3.contains("accel_speed=-0.2")
+    assert trace3.contains("accel_profile=1")
+    assert trace3.contains("disable_while_typing=1")
+    assert trace3.contains("natural_scroll=0")
+    assert p3.has_setting(vein.backend.CFG_ACCEL_SPEED)
+    assert !p3.has_setting(vein.backend.CFG_CLICK_METHOD)
+
+    // Fake device 7 (touchpad): wildcard tap/DWT + exact natural scroll/left handed.
+    let key7 = devices.key_for(7u32) ?? ""
+    let p7 = state.device_input_patch(key7)
+    let full7 = state.device_input_config(key7)
+    let trace7 = vein.backend.format_input_setter_plan(full7.setter_plan())
+    assert trace7.contains("tap=1")
+    assert trace7.contains("natural_scroll=1")
+    assert trace7.contains("left_handed=1")
+    assert trace7.contains("disable_while_typing=1")
+    assert trace7.contains("accel_speed=0")
+    assert trace7.contains("accel_profile=2")
+    assert p7.has_setting(vein.backend.CFG_NATURAL_SCROLL)
+    assert !p7.has_setting(vein.backend.CFG_ACCEL_SPEED)
+    assert full3.setter_plan().len() == 11u64
+    assert full7.setter_plan().len() == 11u64
+
+    // Unplug and replug reusing libinput id 3 for the touchpad: lookup now
+    // resolves the touchpad profile instead of the stale mouse mapping.
+    devices.record_removed(3u32)
+    assert devices.key_for(3u32) is .None
+    assert !devices.device_ids().contains(3u32)
+    devices.record_added(3u32, touchpad_key)
+    assert devices.key_for(3u32) == .Some(touchpad_key.clone())
+    let replug_key = devices.key_for(3u32) ?? ""
+    let replug_patch = state.device_input_patch(replug_key)
+    let replug_full = state.device_input_config(replug_key)
+    assert replug_patch.natural_scroll == .Some(true)
+    assert replug_patch.left_handed == .Some(true)
+    assert replug_patch.accel_speed == .None
+    assert replug_patch.accel_profile == .None
+    assert replug_full.accel_speed == 0.0
+    assert replug_full.accel_profile == vein.backend.ACCEL_PROFILE_ADAPTIVE
+
+    // Unsupported setter results are reported per setting while supported ones
+    // remain in the plan/results.
+    let unsupported = vein.backend.input_setter_status_message(mouse_key, vein.backend.CFG_TAP, vein.backend.INPUT_STATUS_UNSUPPORTED)
+    assert unsupported.contains("046d:c52b:USB Receiver")
+    assert unsupported.contains("tap")
+    assert unsupported.contains("unsupported")
+    let failed = vein.backend.input_setter_status_message(mouse_key, vein.backend.CFG_ACCEL_SPEED, -22i32)
+    assert failed.contains("failed")
+    assert failed.contains("rc=-22")
+}
+
+test "device input profile apply results continue past failed setters" {
+    provide { vein.backend.VeinBackendSys } {
+        let state = dip_state_from_config("{\"input\":{\"*\":{\"tap\":true,\"disable_while_typing\":true},\"046d:c52b:USB Receiver\":{\"accel_speed\":-0.2,\"accel_profile\":\"flat\"}}}")
+        let full = state.device_input_config("046d:c52b:USB Receiver")
+        let ctx = vein.backend.LibInputContext { handle: 0u64 }
+        let results = ctx.apply_config_results(7u32, full)
+        assert results.len() == 11u64
+        assert results[0].cfg_id == vein.backend.CFG_TAP
+        assert results[3].cfg_id == vein.backend.CFG_ACCEL_SPEED
+        assert results[4].cfg_id == vein.backend.CFG_ACCEL_PROFILE
+        assert results[10].cfg_id == vein.backend.CFG_3FG_DRAG
+        for i in 0..results.len() {
+            assert results[i].rc < 0i32
+        }
+        let failed = ctx.apply_config(7u32, full)
+        assert failed.len() == 11u64
+    }
+}
