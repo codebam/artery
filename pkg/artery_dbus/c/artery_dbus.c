@@ -1317,6 +1317,38 @@ int32_t artery_dbus_call(
     return 0;
 }
 
+int32_t artery_dbus_send_call(
+    ArteryDbus *bus,
+    const char *dest,
+    const char *path,
+    const char *iface,
+    const char *method,
+    const uint8_t *body_tlv,
+    size_t body_len,
+    uint32_t arg_count,
+    const int32_t *fds,
+    uint32_t fd_count,
+    uint32_t *out_serial
+) {
+    if (!bus || !bus->conn || !path || !iface || !method) return -1;
+    DBusMessage *msg = g_lib.message_new_method_call(dest, path, iface, method);
+    if (!msg) return -1;
+    if (encode_body_tlv(msg, body_tlv, body_len, arg_count, fds, fd_count) < 0) {
+        g_lib.message_unref(msg);
+        return -1;
+    }
+    uint32_t serial = 0;
+    dbus_bool_t ok = g_lib.connection_send(bus->conn, msg, &serial);
+    g_lib.message_unref(msg);
+    if (!ok || serial == 0) return -1;
+    // Never call dbus_connection_flush() here: it blocks until the outgoing
+    // queue drains. Pump the existing nonblocking dispatch instead so a queued
+    // send makes progress without stalling the desktop when a tray app stalls.
+    (void)artery_dbus_dispatch(bus, 0);
+    if (out_serial) *out_serial = serial;
+    return 0;
+}
+
 int32_t artery_dbus_send_reply(
     ArteryDbus *bus,
     const char *dest,

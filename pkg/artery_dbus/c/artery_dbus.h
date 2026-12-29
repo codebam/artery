@@ -164,6 +164,23 @@ int32_t artery_dbus_call(
     size_t out_body_cap
 );
 
+// Send a method call without waiting for its reply. Writes the assigned request
+// serial to *out_serial (when non-null) so the caller can match the eventual
+// reply/error event by reply_serial. Returns 0 on success, <0 on failure.
+int32_t artery_dbus_send_call(
+    ArteryDbus *bus,
+    const char *dest,
+    const char *path,
+    const char *iface,
+    const char *method,
+    const uint8_t *body_tlv,
+    size_t body_len,
+    uint32_t arg_count,
+    const int32_t *fds,
+    uint32_t fd_count,
+    uint32_t *out_serial
+);
+
 // Send a method reply to a received method call.
 int32_t artery_dbus_send_reply(
     ArteryDbus *bus,

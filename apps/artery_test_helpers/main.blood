@@ -382,9 +382,9 @@ priv fn menu_row(id: i32, label: str, props: artery_dbus.TlvEncoder) -> artery_d
     out
 }
 
-priv fn build_tray_menu_reply() -> artery_dbus.TlvEncoder {
+priv fn build_tray_menu_reply_with_open_label(open_label: str) -> artery_dbus.TlvEncoder {
     let children = artery_dbus.TlvEncoder.new()
-    let c1 = artery_dbus.TlvEncoder.new(); c1.push_variant("(ia{sv}av)", menu_row(1, "_Open", artery_dbus.TlvEncoder.new())); children.buf.push_bytes(c1.buf.view_of()); children.arg_count += 1
+    let c1 = artery_dbus.TlvEncoder.new(); c1.push_variant("(ia{sv}av)", menu_row(1, open_label, artery_dbus.TlvEncoder.new())); children.buf.push_bytes(c1.buf.view_of()); children.arg_count += 1
 
     let p2 = artery_dbus.TlvEncoder.new()
     let k2 = artery_dbus.TlvEncoder.new(); k2.push_str("type")
@@ -443,6 +443,10 @@ priv fn build_tray_menu_reply() -> artery_dbus.TlvEncoder {
     reply.push_u32(1)
     reply.push_struct(root)
     reply
+}
+
+priv fn build_tray_menu_reply() -> artery_dbus.TlvEncoder {
+    build_tray_menu_reply_with_open_label("_Open")
 }
 
 priv fn build_sni_props(title: str, has_menu: bool) -> artery_dbus.TlvEncoder {
@@ -519,19 +523,50 @@ priv fn decode_scroll_args(mut d: artery_dbus.TlvDecoder) -> Option<(i32, str)> 
     .Some((delta, orient))
 }
 
+priv fn tray_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn run_tray_item(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std.sys.Stdio, std.sys.Fs } {
     let has_menu = true
     let title = "Test"
-    for i in 0..args.len() {
-        let a = args[i]
+    let props_gate = ""
+    let menu_gate = ""
+    let refresh_gate = ""
+    let argi: u64 = 0u64
+    while argi < args.len() {
+        let a = args[argi]
         if a == "--no-menu" {
             has_menu = false
+        } else if a == "--props-gate" {
+            if argi + 1u64 >= args.len() {
+                eprint("tray-item: --props-gate needs a path")
+                return 1
+            }
+            props_gate = args[argi + 1u64].clone()
+            argi += 1u64
+        } else if a == "--menu-gate" {
+            if argi + 1u64 >= args.len() {
+                eprint("tray-item: --menu-gate needs a path")
+                return 1
+            }
+            menu_gate = args[argi + 1u64].clone()
+            argi += 1u64
+        } else if a == "--refresh-gate" {
+            if argi + 1u64 >= args.len() {
+                eprint("tray-item: --refresh-gate needs a path")
+                return 1
+            }
+            refresh_gate = args[argi + 1u64].clone()
+            argi += 1u64
         } else if !a.starts_with("--") {
             title = a.clone()
         } else {
             eprint("tray-item: unknown argument $a")
             return 1
         }
+        argi += 1u64
     }
     let conn = artery_dbus.DbusConn.open_session() catch {
         artery_dbus.DbusError { message } => { eprint("tray-item: $message"); return 1 }
@@ -565,8 +600,35 @@ priv fn run_tray_item(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std
         }
         say("registered $unique")
 
+        let held_props_sender = ""
+        let held_props_serial: u32 = 0u32
+        let held_layout_sender = ""
+        let held_layout_serial: u32 = 0u32
+        let refresh_sent = false
         loop {
             if conn.dispatch(100) < 0 { break }
+            if held_props_serial != 0u32 && tray_path_exists(props_gate) {
+                let reply = build_sni_props(title, has_menu)
+                let _ = try { let _r = conn.send_reply(held_props_sender, held_props_serial, reply)?; } catch { std.Malformed { .. } => {} }
+                say("released props")
+                held_props_serial = 0u32
+                held_props_sender = ""
+            }
+            if held_layout_serial != 0u32 && tray_path_exists(menu_gate) {
+                let reply = build_tray_menu_reply_with_open_label("_StaleOpen")
+                let _ = try { let _r = conn.send_reply(held_layout_sender, held_layout_serial, reply)?; } catch { std.Malformed { .. } => {} }
+                say("released menu getlayout")
+                held_layout_serial = 0u32
+                held_layout_sender = ""
+            }
+            if !refresh_gate.is_empty() && !refresh_sent && tray_path_exists(refresh_gate) {
+                let sig_args = artery_dbus.TlvEncoder.new()
+                sig_args.push_i32(2i32)
+                sig_args.push_i32(0i32)
+                let _ = try { let _ok = conn.emit_signal("", "/MenuBar", "com.canonical.dbusmenu", "LayoutUpdated", sig_args)?; true } catch { std.Malformed { .. } => false }
+                refresh_sent = true
+                say("emitted layout updated")
+            }
             loop {
                 let msg = match conn.poll_event() {
                     .Some(m) => m
@@ -578,8 +640,14 @@ priv fn run_tray_item(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std
                 }
                 if msg.kind != artery_dbus.EVENT_METHOD_CALL { continue }
                 if msg.iface == "org.freedesktop.DBus.Properties" && msg.member == "GetAll" {
-                    let reply = build_sni_props(title, has_menu)
-                    let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+                    if !props_gate.is_empty() && !tray_path_exists(props_gate) && held_props_serial == 0u32 {
+                        held_props_sender = msg.sender.clone()
+                        held_props_serial = msg.serial
+                        say("deferred props")
+                    } else {
+                        let reply = build_sni_props(title, has_menu)
+                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+                    }
                 } else if msg.iface == "org.kde.StatusNotifierItem" {
                     let d = artery_dbus.TlvDecoder.new(msg.body)
                     let malformed = false
@@ -613,7 +681,19 @@ priv fn run_tray_item(args: [str]) -> i32 needs { artery_dbus.ArteryDbusSys, std
                     let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, artery_dbus.TlvEncoder.new())?; } catch { std.Malformed { .. } => {} }
                 } else if has_menu && msg.iface == "com.canonical.dbusmenu" && msg.path == "/MenuBar" {
                     if msg.member == "GetLayout" {
-                        let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, build_tray_menu_reply())?; } catch { std.Malformed { .. } => {} }
+                        if !menu_gate.is_empty() && !tray_path_exists(menu_gate) && held_layout_serial == 0u32 {
+                            held_layout_sender = msg.sender.clone()
+                            held_layout_serial = msg.serial
+                            say("deferred menu getlayout")
+                        } else {
+                            say("menu getlayout")
+                            let reply = if menu_gate.is_empty() {
+                                build_tray_menu_reply()
+                            } else {
+                                build_tray_menu_reply_with_open_label("_FreshOpen")
+                            }
+                            let _ = try { let _r = conn.send_reply(msg.sender, msg.serial, reply)?; } catch { std.Malformed { .. } => {} }
+                        }
                     } else if msg.member == "AboutToShow" {
                         say("menu about to show")
                         let r = artery_dbus.TlvEncoder.new()
