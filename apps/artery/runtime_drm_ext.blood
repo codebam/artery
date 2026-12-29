@@ -1985,13 +1985,76 @@ priv fn validate_pending_output_head(
     true
 }
 
-/// Validate every head in a request together (duplicates, per-head resolution
-/// and the all-disabled guard) without mutating runtime or state.
+priv fn output_name_for_id(rt: artery.runtime.ArteryRuntime, output_id: u64) -> str {
+    for oi in 0..rt.space.outputs.len() {
+        if rt.space.outputs[oi].id == output_id {
+            return rt.space.outputs[oi].name.clone()
+        }
+    }
+    ""
+}
+
+/// Build the proposed logical output list for a Wayland batch without mutating
+/// runtime or state. Mirrors apply_pending_output_head's resolved mode, scale,
+/// transform and enabled semantics so validation sees the exact topology apply
+/// would commit.
+priv fn proposed_output_list_for_pending(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    configs: [vein.handlers.PendingOutputConfig],
+) -> Vec<artery.state.outputs.OutputInfo> {
+    let proposed: Vec<artery.state.outputs.OutputInfo> = []
+    for i in 0..state.outputs.list.len() {
+        proposed.push(state.outputs.list[i].clone())
+    }
+    for ci in 0..configs.len() {
+        let cfg = configs[ci]
+        let oi = match find_output_index_by_id(rt, cfg.output_id) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let name = rt.space.outputs[oi].name.clone()
+        let idx = match artery.state.outputs.find_output_index_in_list(proposed.view_of(), name) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let matched_mode: Option<vein.desktop.Mode> = .None
+        if cfg.width > 0i32 && cfg.height > 0i32 {
+            let modes_view = rt.space.outputs[oi].modes.view_of()
+            if find_output_mode_index(modes_view, cfg.width, cfg.height, cfg.refresh_mhz) is .Some(mi) {
+                matched_mode = .Some(rt.space.outputs[oi].modes[mi])
+            }
+        }
+        proposed[idx].enabled = cfg.enabled
+        proposed[idx].x = cfg.x
+        proposed[idx].y = cfg.y
+        if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
+            proposed[idx].scale = cfg.scale
+        }
+        if cfg.transform >= 0i32 && cfg.transform <= 7i32 {
+            proposed[idx].transform = transform_i32_to_str(cfg.transform)
+        }
+        if matched_mode is .Some(mm) {
+            proposed[idx].width = std.num.max(mm.width, 1i32).to_u32()
+            proposed[idx].height = std.num.max(mm.height, 1i32).to_u32()
+            proposed[idx].refresh_mhz = if mm.refresh_mhz > 0i32 { mm.refresh_mhz.to_u32() } else { 60000u32 }
+        } else {
+            if cfg.width > 0i32 { proposed[idx].width = cfg.width.to_u32() }
+            if cfg.height > 0i32 { proposed[idx].height = cfg.height.to_u32() }
+            if cfg.refresh_mhz > 0i32 { proposed[idx].refresh_mhz = cfg.refresh_mhz.to_u32() }
+        }
+    }
+    proposed
+}
+
+/// Validate every head in a request together (duplicates, per-head resolution,
+/// all-disabled guard and the resulting mirror graph) without mutating runtime
+/// or state.
 priv fn validate_pending_output_batch(
     rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
     configs: [vein.handlers.PendingOutputConfig],
-) -> bool needs { vein.backend.VeinBackendSys } {
+) -> bool needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     for i in 0..configs.len() {
         if !validate_pending_output_head(rt, state, configs[i]) {
             return false
@@ -2020,6 +2083,13 @@ priv fn validate_pending_output_batch(
         if enabled_count == 0u64 {
             return false
         }
+    }
+    let proposed = proposed_output_list_for_pending(rt, state, configs)
+    if artery.state.outputs.validate_proposed_mirror_topology(
+        state.outputs.list.view_of(), mut proposed
+    ) is .Some(reason) {
+        artery.sys.log_err("wlr-output-management: rejected mirror-splitting configuration: $reason")
+        return false
     }
     true
 }
@@ -2190,8 +2260,31 @@ priv fn apply_pending_output_head(
     }
 }
 
+/// Finish a Wayland batch's mirror topology: disabling a source promotes its
+/// surviving enabled sinks with the same rule as IPC output.configure,
+/// re-elects an independent active desktop, and synchronizes Space usable
+/// rectangles so the promoted sink leaves the source scene cleanly.
+priv fn finalize_pending_output_mirrors(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    configs: [vein.handlers.PendingOutputConfig],
+) {
+    for ci in 0..configs.len() {
+        if configs[ci].enabled { continue }
+        let name = output_name_for_id(rt, configs[ci].output_id)
+        if !name.is_empty() {
+            let _ = artery.state.outputs.reconcile_mirror_loss(mut state.outputs.list, name)
+        }
+    }
+    let _ = state.outputs.ensure_active_desktop()
+    let _ = artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+}
+
 priv fn finish_wlr_output_apply(mut rt: artery.runtime.ArteryRuntime, mut state: artery.state.ArteryState) needs { vein.VeinSys, artery.sys.ArterySys } {
     rt.space.arrange_layers()
+    // arrange_layers restores full logical usable_rects; mirror sinks must stay
+    // zero-area or the next main-loop scale sync publishes a spurious serial.
+    let _ = artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
     rt.sync_all_view_outputs(state)
     artery.apply.output.broadcast_output_layout(mut state)
     artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
@@ -2222,6 +2315,7 @@ pub fn apply_wlr_output_configs(
             for i in 0..pending.len() {
                 apply_pending_output_head(mut rt, mut state, pending[i])
             }
+            finalize_pending_output_mirrors(mut rt, mut state, pending.view_of())
             rt.handlers.output_mgmt.reconcile_outputs(rt.space)
             finish_wlr_output_apply(mut rt, mut state)
         } else {
@@ -2262,6 +2356,7 @@ pub fn apply_wlr_output_configs(
             let hcfg = requests[ri].heads[hi]
             apply_pending_output_head(mut rt, mut state, hcfg)
         }
+        finalize_pending_output_mirrors(mut rt, mut state, requests[ri].heads.view_of())
         rt.handlers.output_mgmt.complete_output_config_apply(cfg_id, cid, rt.space, requests[ri].serial)
         finish_wlr_output_apply(mut rt, mut state)
     }

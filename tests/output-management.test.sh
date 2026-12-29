@@ -75,7 +75,13 @@ if [ -z "$WAYLAND_DISPLAY" ]; then
   exit 2
 fi
 export WAYLAND_DISPLAY
-echo "ok   the compositor is up on $WAYLAND_DISPLAY"
+SOCK=$(grep -o 'control socket at [^ ]*' "$LOG" | head -1 | awk '{print $4}')
+if [ -z "$SOCK" ]; then
+  echo "FAIL the compositor never published its control socket"
+  tail -20 "$LOG"
+  exit 2
+fi
+echo "ok   the compositor is up on $WAYLAND_DISPLAY (control socket $SOCK)"
 
 status=0
 if "$OM_CLIENT" --expect-heads 2 >"$WORK/om.log" 2>&1; then
@@ -95,6 +101,90 @@ else
   cat "$WORK/smoke.log" 2>/dev/null | sed 's/^/     /'
   tail -20 "$LOG"
   status=1
+fi
+
+# Attach HEADLESS-2 as a mirror sink of HEADLESS-1 through the IPC path,
+# then drive the Wayland protocol against the live attached pair.
+if [ "$status" -eq 0 ]; then
+  if ! "$VIEWPORT" msg --socket "$SOCK" -t output.configure --name HEADLESS-2 --mirror HEADLESS-1 >"$WORK/mirror-setup.log" 2>&1; then
+    echo "FAIL could not configure the HEADLESS-2 mirror of HEADLESS-1"
+    cat "$WORK/mirror-setup.log" | sed 's/^/     /'
+    tail -20 "$LOG"
+    status=1
+  else
+    "$VIEWPORT" msg --socket "$SOCK" -t output.confirm --name HEADLESS-2 >/dev/null 2>&1 || true
+    mirror_set=0
+    layout=
+    for _ in $(seq 100); do
+      layout=$("$VIEWPORT" msg --socket "$SOCK" -t output.query 2>/dev/null | tail -1)
+      if echo "$layout" | grep -q '"name":"HEADLESS-2".*"role":"mirror-sink".*"mirror_source":"HEADLESS-1"'; then
+        mirror_set=1
+        break
+      fi
+      sleep 0.05
+    done
+    if [ "$mirror_set" -ne 1 ]; then
+      echo "FAIL the mirror pair was not published before the wire cases"
+      echo "$layout"
+      tail -20 "$LOG"
+      status=1
+    else
+      echo "ok   HEADLESS-2 mirrors HEADLESS-1 before the wire cases"
+    fi
+  fi
+fi
+
+if [ "$status" -eq 0 ] && "$OM_CLIENT" --expect-heads 2 --mirror-cases >"$WORK/mirror.log" 2>&1; then
+  echo "ok   sink scale/transform split requests failed; position-only preserved the mirror"
+  cat "$WORK/mirror.log" | sed 's/^/     /'
+elif [ "$status" -eq 0 ]; then
+  echo "FAIL the output-management mirror cases"
+  cat "$WORK/mirror.log" 2>/dev/null | sed 's/^/     /'
+  tail -20 "$LOG"
+  status=1
+fi
+
+if [ "$status" -eq 0 ]; then
+  layout=$("$VIEWPORT" msg --socket "$SOCK" -t output.query 2>/dev/null | tail -1)
+  pair_ok=1
+  echo "$layout" | grep -q '"name":"HEADLESS-2".*"role":"mirror-sink".*"mirror_source":"HEADLESS-1"' || pair_ok=0
+  echo "$layout" | grep -q '"name":"HEADLESS-1".*"role":"mirror-source"' || pair_ok=0
+  if [ "$pair_ok" -eq 1 ]; then
+    echo "ok   position-only apply left the mirror pair attached"
+  else
+    echo "FAIL the mirror pair was not preserved after position-only apply"
+    echo "$layout"
+    status=1
+  fi
+fi
+
+if [ "$status" -eq 0 ] && "$OM_CLIENT" --expect-heads 2 --disable-source >"$WORK/disable.log" 2>&1; then
+  echo "ok   disabling the mirror source promoted the sink"
+  cat "$WORK/disable.log" | sed 's/^/     /'
+elif [ "$status" -eq 0 ]; then
+  echo "FAIL the output-management source-disable case"
+  cat "$WORK/disable.log" 2>/dev/null | sed 's/^/     /'
+  tail -20 "$LOG"
+  status=1
+fi
+
+if [ "$status" -eq 0 ]; then
+  layout=$("$VIEWPORT" msg --socket "$SOCK" -t output.query 2>/dev/null | tail -1)
+  enabled_count=$(echo "$layout" | grep -o '"enabled":true' | wc -l)
+  active_count=$(echo "$layout" | grep -o '"active":true' | wc -l)
+  layout_ok=1
+  echo "$layout" | grep -q '"name":"HEADLESS-1"[^}]*"enabled":false' || layout_ok=0
+  echo "$layout" | grep -q '"name":"HEADLESS-2"[^}]*"enabled":true[^}]*"role":"desktop"' || layout_ok=0
+  ! echo "$layout" | grep -q 'mirror-sink' || layout_ok=0
+  ! echo "$layout" | grep -q 'mirror-source' || layout_ok=0
+  ! echo "$layout" | grep -q 'mirror_source' || layout_ok=0
+  if [ "$layout_ok" -eq 1 ] && [ "$enabled_count" -eq 1 ] && [ "$active_count" -eq 1 ]; then
+    echo "ok   promoted sink is the single logical desktop with no dangling mirror link"
+  else
+    echo "FAIL promoted layout did not leave one logical desktop and no dangling link"
+    echo "$layout"
+    status=1
+  fi
 fi
 
 exit $status
