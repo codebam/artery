@@ -4678,6 +4678,30 @@ priv fn complete_pending_start(
     }
 }
 
+/// Apply one pending start after its node readiness has been observed at
+/// `observed_ms`: keep it pending, complete it, or time out and queue its
+/// failed portal reply. The caller owns the surrounding list and replies.
+priv fn finish_pending_start_entry(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    move entry: PendingScreencastStart,
+    node: u32,
+    observed_ms: u64,
+    mut replies: Vec<(str, u32)>,
+) -> Option<PendingScreencastStart> needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena } {
+    match pending_start_decision(entry.started_ms, entry.deadline_ms, observed_ms, node) {
+        .Pending => .Some(move entry),
+        .Ready => {
+            complete_pending_start(mut rt, mut state, entry, node, observed_ms)
+            .None
+        }
+        .TimedOut => {
+            replies.push(drop_pending_start_entry(mut rt.dbus_state, entry, "timeout", observed_ms))
+            .None
+        }
+    }
+}
+
 /// Drive bounded pending startup: non-blocking node-readiness checks against a
 /// monotonic deadline, cancelled on lock. Unrelated compositor work keeps
 /// running between ticks; each terminal transition drops the handle once.
@@ -4699,16 +4723,51 @@ pub fn poll_screencast_pending_starts(
             continue
         }
         let node = pending_start_node(entry)
-        match pending_start_decision(entry.started_ms, entry.deadline_ms, now_ms, node) {
-            .Pending => {
-                keep.push(move entry)
+        let kept = finish_pending_start_entry(mut rt, mut state, move entry, node, now_ms, mut replies)
+        if kept is .Some(entry_keep) {
+            keep.push(move entry_keep)
+        }
+    }
+    rt.dbus_state.pending_screencast_starts = keep
+    if rt.dbus_session is .Some(dc) {
+        for i in 0..replies.len() {
+            reply_portal_result_raw(dc, replies[i].0, replies[i].1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+    }
+}
+
+/// Production entry point for the main loop: probe each node non-blockingly
+/// and sample the current monotonic clock *after* the event-loop wait, portal
+/// handlers, and node observation. A node that becomes ready while the loop
+/// slept is therefore judged against observation time, never the pre-wait
+/// frame timestamp; cancelled starts drop their handle and reply once.
+pub fn poll_screencast_pending_starts_now(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.mem.Arena, std.sys.Clock } {
+    if rt.dbus_state.pending_screencast_starts.is_empty() {
+        return
+    }
+    let locked = state.lock_power.locked || rt.handlers.session_lock.locked
+    if locked {
+        let locked_ms = std.sys.Clock.now() / 1_000_000u64
+        let replies = cancel_all_pending_starts(mut rt.dbus_state, "lock", locked_ms)
+        if rt.dbus_session is .Some(dc) {
+            for i in 0..replies.len() {
+                reply_portal_result_raw(dc, replies[i].0, replies[i].1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
             }
-            .Ready => {
-                complete_pending_start(mut rt, mut state, entry, node, now_ms)
-            }
-            .TimedOut => {
-                replies.push(drop_pending_start_entry(mut rt.dbus_state, entry, "timeout", now_ms))
-            }
+        }
+        return
+    }
+    let old = std.mem.take(mut rt.dbus_state.pending_screencast_starts)
+    let keep: Vec<PendingScreencastStart> = []
+    let replies: Vec<(str, u32)> = []
+    for entry in move old {
+        let node = pending_start_node(entry)
+        let observed_ms = std.sys.Clock.now() / 1_000_000u64
+        let kept = finish_pending_start_entry(mut rt, mut state, move entry, node, observed_ms, mut replies)
+        if kept is .Some(entry_keep) {
+            keep.push(move entry_keep)
         }
     }
     rt.dbus_state.pending_screencast_starts = keep
@@ -11282,6 +11341,109 @@ test "screencast pending start timeout deadline beats late node callback" {
         assert rt.dbus_state.pending_start_cleanups == 1u64
         assert rt.dbus_state.pending_start_completions == 0u64
         assert rt.dbus_state.pw_streams.is_empty()
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start production clock wait crossing deadline times out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena, std.sys.Clock.Test } {
+        let rt = test_new_artery_runtime("wayland-pending-crossing-test", "Pending Crossing Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let sender = ":1.54"
+        rt.dbus_state.cast_sessions.insert("/sess/pending_cross", CastSession {
+            path: "/sess/pending_cross", app_id: "org.test.Share", owner: sender.clone(),
+        })
+        // Start at 1000ms with a 1500ms deadline. The main loop samples its
+        // frame time at 1499ms before the poll wait; the wait crosses the
+        // deadline, the node turns ready at 1502ms, and poll returns at 1503ms.
+        pending_start_seed(mut rt, "/sess/pending_cross", "/req/pending_cross", sender, 861u32, 0u32, 1000u64)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_screencast_starts[0].deadline_ms == 1500u64
+        std.sys.Clock.Test.advance(std.time.millis(1499i64))
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+
+        // The production wrapper samples the current clock at readiness
+        // evaluation (1503ms), so the late 1502ms node must time out.
+        std.sys.Clock.Test.advance(std.time.millis(4i64))
+        rt.dbus_state.pending_screencast_starts[0].stream.node_id = 56u32
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_cross") is .Some(cs) {
+            assert !cs.started
+        } else {
+            assert false
+        }
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert !delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+        assert state.ipc.clients[0].tx_buf.is_empty()
+
+        // Trailing production ticks cannot resurrect the start or emit success.
+        std.sys.Clock.Test.advance(std.time.millis(100i64))
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+        assert state.ipc.clients[0].tx_buf.is_empty()
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start production clock pre-deadline readiness succeeds once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena, std.sys.Clock.Test } {
+        let rt = test_new_artery_runtime("wayland-pending-predeadline-test", "Pending Predeadline Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let sender = ":1.55"
+        rt.dbus_state.cast_sessions.insert("/sess/pending_predeadline", CastSession {
+            path: "/sess/pending_predeadline", app_id: "org.test.Share", owner: sender.clone(),
+        })
+        pending_start_seed(mut rt, "/sess/pending_predeadline", "/req/pending_predeadline", sender, 862u32, 0u32, 2000u64)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_screencast_starts[0].deadline_ms == 2500u64
+
+        // Node ready before the deadline (2399ms) succeeds once through the
+        // same production time-selection path.
+        std.sys.Clock.Test.advance(std.time.millis(2399i64))
+        rt.dbus_state.pending_screencast_starts[0].stream.node_id = 43u32
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert rt.dbus_state.pw_streams[0].node_id == 43u32
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_predeadline") is .Some(cs) {
+            assert cs.started
+        } else {
+            assert false
+        }
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+        let tx_after_first = state.ipc.clients[0].tx_buf.len()
+
+        // Trailing production ticks (including past the deadline) leave one
+        // completion, one stream, and no extra active broadcast.
+        std.sys.Clock.Test.advance(std.time.millis(50i64))
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        std.sys.Clock.Test.advance(std.time.millis(200i64))
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert state.ipc.clients[0].tx_buf.len() == tx_after_first
 
         cleanup_streams(mut rt)
         cleanup_dbus_resources(mut rt.dbus_state)
