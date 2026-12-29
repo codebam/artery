@@ -373,3 +373,88 @@ test "seat keyboard config runtime apply refresh failure and modifiers" {
         skc_destroy_runtime(move rt)
     }
 }
+
+test "seat keyboard config ipc batch barrier query and sequential callers" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = skc_new_runtime()?
+        let state = new_test_state()
+        let client_a = add_mock_ipc_client(mut state, true, true)
+        let client_b = add_mock_ipc_client(mut state, true, true)
+
+        assert rt.apply_keyboard_config(mut state)
+
+        // Establish the last good live settings through the real IPC path.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.keyboard\",\"layout\":\"de\",\"repeat_rate\":40,\"repeat_delay\":250}")
+        assert take_client_lines(mut state, client_a).is_empty()
+        assert !state.pending_keyboard_config_dirty
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        let handle_good: u64 = if rt.xkb is .Some(x) { x.handle } else { 0u64 }
+        assert handle_good != 0u64
+
+        // One batch: refused layout, query, then barrier. The refusal error must
+        // queue before the query reply and barrier response, and the query must
+        // observe only the last good settings.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.keyboard\",\"layout\":\"zz_not_a_layout\",\"repeat_rate\":99,\"repeat_delay\":50}")
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.query\"}")
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"artery.msg.barrier\"}")
+        let batch_lines = take_client_lines(mut state, client_a)
+        assert batch_lines.len() == 3u64
+        assert batch_lines[0].contains("\"type\":\"error\"")
+        assert batch_lines[0].contains("\"context\":\"config.keyboard\"")
+        assert batch_lines[0].contains("xkb refused keymap")
+        assert batch_lines[0].contains("zz_not_a_layout")
+        assert batch_lines[1].contains("\"type\":\"config\"")
+        assert batch_lines[1].contains("\"keyboard\":{\"layout\":\"de\",\"repeat_rate\":40,\"repeat_delay\":250}")
+        assert batch_lines[2].contains("\"context\":\"artery.msg.barrier\"")
+        assert !state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_client == 0u64
+        assert state.pending_keyboard_config_context == ""
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+        assert state.config.keyboard.repeat_delay == .Some(250)
+        assert state.input_config.xkb_layout == .Some("de")
+        assert state.input_config.repeat_rate == .Some(40)
+        assert state.input_config.repeat_delay == .Some(250)
+        let handle_after_refusal: u64 = if rt.xkb is .Some(x) { x.handle } else { 0u64 }
+        assert handle_after_refusal == handle_good
+
+        // input.config refuses the same way and its error also precedes the barrier.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"input.config\",\"layout\":\"zz_other_bogus\",\"repeat_rate\":77}")
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"artery.msg.barrier\"}")
+        let input_lines = take_client_lines(mut state, client_a)
+        assert input_lines.len() == 2u64
+        assert input_lines[0].contains("\"type\":\"error\"")
+        assert input_lines[0].contains("\"context\":\"input.config\"")
+        assert input_lines[0].contains("xkb refused keymap")
+        assert input_lines[1].contains("\"context\":\"artery.msg.barrier\"")
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        assert state.config.keyboard.layout == .Some("de")
+
+        // Sequential requests from different callers keep their own error
+        // target/context, while B's valid change applies immediately and its
+        // pointer setting remains deferred to apply_pending_hardware.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.keyboard\",\"layout\":\"zz_second_bad\",\"repeat_rate\":88}")
+        rt.dispatch_ipc_line(mut state, client_b, "{\"type\":\"input.config\",\"layout\":\"fr\",\"repeat_rate\":35,\"repeat_delay\":300,\"natural_scroll\":true}")
+        let errs_a = take_client_lines(mut state, client_a)
+        assert errs_a.len() == 1u64
+        assert errs_a[0].contains("\"type\":\"error\"")
+        assert errs_a[0].contains("\"context\":\"config.keyboard\"")
+        assert errs_a[0].contains("zz_second_bad")
+        assert take_client_lines(mut state, client_b).is_empty()
+        assert rt.xkb_config.layout == "fr"
+        assert rt.xkb_repeat_rate == 35i32
+        assert rt.xkb_repeat_delay == 300i32
+        assert state.config.keyboard.layout == .Some("fr")
+        assert state.config.keyboard.repeat_rate == .Some(35)
+        assert state.config.keyboard.repeat_delay == .Some(300)
+        assert state.input_config.natural_scroll == .Some(true)
+        assert state.pending_input_config_dirty
+        assert !state.pending_keyboard_config_dirty
+
+        skc_destroy_runtime(move rt)
+    }
+}
