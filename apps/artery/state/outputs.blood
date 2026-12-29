@@ -102,6 +102,309 @@ pub struct OutputInfo {
     pub gpu_index: u64 = 0
 }
 
+/// True for the exact wire transform names accepted by `artery_ipc.Transform`.
+pub fn output_transform_valid(s: str) -> bool {
+    match s {
+        "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270" => true,
+        _ => false
+    }
+}
+
+/// Convert a validated transform wire name to its wl_output/wlr transform code.
+pub fn output_transform_code(s: str) -> i32 {
+    match s {
+        "90" => 1i32
+        "180" => 2i32
+        "270" => 3i32
+        "flipped" => 4i32
+        "flipped-90" => 5i32
+        "flipped-180" => 6i32
+        "flipped-270" => 7i32
+        _ => 0i32
+    }
+}
+
+/// Resolved per-output display profile after merging wildcard/exact config
+/// entries and matching configured modes against the connector's real modes.
+pub struct OutputProfile {
+    pub mode_idx: u64 = 0u64
+    pub width: u32 = 1920u32
+    pub height: u32 = 1080u32
+    pub refresh_mhz: u32 = 60000u32
+    pub scale: f64 = 1.0
+    pub transform: str = "normal"
+    pub enabled: bool = true
+    pub x: Option<i32> = .None
+    pub y: Option<i32> = .None
+    pub diagnostic: Option<str> = .None
+}
+
+/// Display-preferred resolution at its highest refresh, preserving the
+/// no-config behavior of `pick_drm_preferred_mode`.
+priv fn profile_preferred_mode(modes: [vein.backend.DrmMode]) -> (u64, u32, u32, u32) {
+    if modes.is_empty() {
+        return (0u64, 1920u32, 1080u32, 60000u32)
+    }
+    let pref_w = modes[0].width
+    let pref_h = modes[0].height
+    for j in 0..modes.len() {
+        if modes[j].preferred {
+            pref_w = modes[j].width
+            pref_h = modes[j].height
+            break
+        }
+    }
+    let mi: u64 = 0u64
+    let best_r: u32 = 0u32
+    for j in 0..modes.len() {
+        let m = modes[j]
+        if m.width == pref_w && m.height == pref_h && m.refresh_mhz >= best_r {
+            best_r = m.refresh_mhz
+            mi = j
+        }
+    }
+    let m = modes[mi]
+    let r = if m.refresh_mhz > 0u32 { m.refresh_mhz } else { 60000u32 }
+    (mi, m.width, m.height, r)
+}
+
+priv fn profile_fastest_at(modes: [vein.backend.DrmMode], w: u32, h: u32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_r: u32 = 0u32
+    for i in 0..modes.len() {
+        let m = modes[i]
+        if m.width == w && m.height == h && (best is .None || m.refresh_mhz >= best_r) {
+            best = .Some(i)
+            best_r = m.refresh_mhz
+        }
+    }
+    best
+}
+
+priv fn profile_rate_match(
+    modes: [vein.backend.DrmMode],
+    w: u32,
+    h: u32,
+    target_mhz: i64,
+    target_hz: u32,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_diff: i64 = 0i64
+    for i in 0..modes.len() {
+        let m = modes[i]
+        if m.width != w || m.height != h {
+            continue
+        }
+        let mhz_hz = (m.refresh_mhz.to_f64() / 1000.0).round().to_u32()
+        if mhz_hz != target_hz {
+            continue
+        }
+        let diff_raw = m.refresh_mhz.to_i64() - target_mhz
+        let diff = if diff_raw < 0i64 { 0i64 - diff_raw } else { diff_raw }
+        if best is .None || diff < best_diff {
+            best = .Some(i)
+            best_diff = diff
+        }
+    }
+    best
+}
+
+/// Parse `"WIDTHxHEIGHT"` or `"WIDTHxHEIGHT@RATE"` into physical dimensions and
+/// an optional rate in hertz. Returns `.None` for malformed or unsupported input.
+priv fn profile_parse_mode(raw: str) -> Option<(u32, u32, Option<f64>)> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let at_parts = s.split("@")
+    if at_parts.len() > 2u64 {
+        return .None
+    }
+    let dims_part = at_parts[0].trim()
+    let rate_opt: Option<f64> = .None
+    if at_parts.len() == 2u64 {
+        let rs = at_parts[1].trim()
+        if rs.is_empty() {
+            return .None
+        }
+        let rate = std.num.parse_f64(rs) catch {
+            std.Malformed { .. } => return .None
+        }
+        if !(rate > 0.0) || rate.is_nan() || rate.is_infinite() || rate > 1_000_000.0 {
+            return .None
+        }
+        rate_opt = .Some(rate)
+    }
+    let dims = dims_part.split("x")
+    if dims.len() != 2u64 {
+        return .None
+    }
+    let wv = std.num.parse_u64(dims[0].trim()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    let hv = std.num.parse_u64(dims[1].trim()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if wv == 0u64 || hv == 0u64 || wv > 4_294_967_295u64 || hv > 4_294_967_295u64 {
+        return .None
+    }
+    .Some((wv.to_u32(), hv.to_u32(), rate_opt))
+}
+
+priv fn profile_existing_mode(
+    modes: [vein.backend.DrmMode],
+    w: u32,
+    h: u32,
+    refresh_mhz: u32,
+) -> Option<u64> {
+    if w == 0u32 || h == 0u32 {
+        return .None
+    }
+    if refresh_mhz > 0u32 {
+        for i in 0..modes.len() {
+            let m = modes[i]
+            if m.width == w && m.height == h && m.refresh_mhz == refresh_mhz {
+                return .Some(i)
+            }
+        }
+    }
+    profile_fastest_at(modes, w, h)
+}
+
+/// Resolve the merged `"*"`/connector `outputs` profile for `name` against the
+/// connector's actual `modes`. Precedence: an explicit `mode` (whose rate is
+/// matched to the nearest whole hertz, falling back to the fastest mode of
+/// that size or to the preferred mode with a diagnostic) over `max_refresh`
+/// (fastest refresh at the preferred resolution, not the largest resolution)
+/// over the remembered `existing` mode over the preferred default. Scale,
+/// transform, enabled, x and y come from the exact connector entry, then `"*"`,
+/// then `existing`, then neutral defaults.
+pub fn resolve_output_profile(
+    outputs: Map<str, artery.config.OutputConfig>,
+    name: str,
+    modes: [vein.backend.DrmMode],
+    existing: Option<OutputInfo>,
+) -> OutputProfile {
+    let prof = OutputProfile {}
+    let pref = profile_preferred_mode(modes)
+    prof.mode_idx = pref.0
+    prof.width = pref.1
+    prof.height = pref.2
+    prof.refresh_mhz = pref.3
+
+    let base_scale: f64 = 1.0
+    let base_transform: str = "normal"
+    let base_enabled: bool = true
+    if existing is .Some(ex) {
+        if ex.scale > 0.0 && !ex.scale.is_nan() && !ex.scale.is_infinite() {
+            base_scale = ex.scale
+        }
+        if output_transform_valid(ex.transform) {
+            base_transform = ex.transform.clone()
+        }
+        base_enabled = ex.enabled
+        prof.x = .Some(ex.x)
+        prof.y = .Some(ex.y)
+    }
+    prof.scale = base_scale
+    prof.transform = base_transform
+    prof.enabled = base_enabled
+
+    let cfg = artery.config.effective_output_config(outputs, name) ?? artery.config.OutputConfig {}
+    let mode_raw: Option<str> = .None
+    if cfg.mode is .Some(m) {
+        let t = m.trim()
+        if !t.is_empty() {
+            mode_raw = .Some(t.clone())
+        }
+    }
+    if mode_raw is .Some(raw) {
+        let parsed = profile_parse_mode(raw)
+        if parsed is .None {
+            prof.diagnostic = .Some("$name: invalid mode \"$raw\"; falling back to preferred ${pref.1}x${pref.2}@${pref.3}mHz")
+        } else if parsed is .Some((rw, rh, rate_opt)) {
+            let fastest_opt = profile_fastest_at(modes, rw, rh)
+            if fastest_opt is .None {
+                prof.diagnostic = .Some("$name: configured mode \"$raw\" not available; falling back to preferred ${pref.1}x${pref.2}@${pref.3}mHz")
+            } else {
+                let fastest = fastest_opt ?? 0u64
+                let chosen: Option<u64> = if rate_opt is .Some(rate) {
+                    let target_mhz = (rate * 1000.0).round().to_i64()
+                    let target_hz = rate.round().to_u32()
+                    let exact_opt = profile_rate_match(modes, rw, rh, target_mhz, target_hz)
+                    if exact_opt is .Some(_) {
+                        exact_opt
+                    } else {
+                        let fm = modes[fastest]
+                        let fr = if fm.refresh_mhz > 0u32 { fm.refresh_mhz } else { 60000u32 }
+                        prof.diagnostic = .Some("$name: mode \"$raw\" rate unavailable at ${rw}x${rh}; using fastest ${fm.width}x${fm.height}@${fr}mHz")
+                        .Some(fastest)
+                    }
+                } else {
+                    .Some(fastest)
+                }
+                let mi = chosen ?? 0u64
+                let m = modes[mi]
+                prof.mode_idx = mi
+                prof.width = m.width
+                prof.height = m.height
+                prof.refresh_mhz = if m.refresh_mhz > 0u32 { m.refresh_mhz } else { 60000u32 }
+            }
+        }
+    } else if cfg.max_refresh is .Some(_) {
+        // max_refresh only maximises the refresh rate at the preferred
+        // resolution; the preferred profile is already in place above.
+    } else if existing is .Some(ex) {
+        if profile_existing_mode(modes, ex.width, ex.height, ex.refresh_mhz) is .Some(mi) {
+            let m = modes[mi]
+            prof.mode_idx = mi
+            prof.width = m.width
+            prof.height = m.height
+            prof.refresh_mhz = if m.refresh_mhz > 0u32 { m.refresh_mhz } else { 60000u32 }
+        } else {
+            prof.diagnostic = .Some("$name: remembered mode ${ex.width}x${ex.height}@${ex.refresh_mhz}mHz unavailable; falling back to preferred ${pref.1}x${pref.2}@${pref.3}mHz")
+        }
+    }
+
+    if cfg.scale is .Some(s) {
+        if s > 0.0 && !s.is_nan() && !s.is_infinite() {
+            prof.scale = s
+        } else if prof.diagnostic.is_none() {
+            prof.diagnostic = .Some("$name: invalid scale $s; using ${prof.scale}")
+        }
+    }
+    if cfg.transform is .Some(t) {
+        let tt = t.trim()
+        if output_transform_valid(tt) {
+            prof.transform = tt.clone()
+        } else if prof.diagnostic.is_none() {
+            prof.diagnostic = .Some("$name: invalid transform \"$t\"; using ${prof.transform}")
+        }
+    }
+    if cfg.enabled is .Some(en) { prof.enabled = en }
+    if cfg.x is .Some(x) { prof.x = .Some(x) }
+    if cfg.y is .Some(y) { prof.y = .Some(y) }
+    prof
+}
+
+/// True when at least one output in `list` is enabled.
+pub fn outputs_any_enabled(list: [OutputInfo]) -> bool {
+    for i in 0..list.len() {
+        if list[i].enabled { return true }
+    }
+    false
+}
+
+/// Index of the first enabled output, or `.None` when all are disabled.
+pub fn outputs_first_enabled_index(list: [OutputInfo]) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].enabled { return .Some(i) }
+    }
+    .None
+}
+
 pub fn OutputInfo.logical_rect(r#self: OutputInfo) -> artery.state.views.Rect {
     let s = if r#self.scale > 0.0 && !r#self.scale.is_nan() && !r#self.scale.is_infinite() { r#self.scale } else { 1.0 }
     let lw = (r#self.width.to_f64() / s).round().to_i32()

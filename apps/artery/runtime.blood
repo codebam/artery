@@ -3953,7 +3953,8 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     let opened_dev: Option<vein.backend.SeatDeviceHandle> = .None
     let opened_drm: Option<vein.backend.DrmDevice> = .None
     let drm_outs: Vec<DrmOutputSlot> = []
-    let total_w: u32 = 0u32
+    let drm_profiles: Vec<artery.state.outputs.OutputProfile> = []
+    let next_boot_x: i32 = 0i32
 
     for pi in 0..card_paths.len() {
         let dev = seat.open_device(card_paths[pi]) catch {
@@ -3973,33 +3974,58 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 if c.connected && !c.non_desktop && c.mode_count > 0u32 {
                     let modes = d.connector_modes(c.connector_id)
                     if !modes.is_empty() {
-                        if pick_drm_preferred_mode(modes.view_of()) is .Some((mi, mw, mh, mr)) {
-                            let crtc_opt = pick_drm_output_crtc(
-                                crtcs.view_of(),
-                                planes.view_of(),
-                                used_crtcs.view_of(),
-                                c.crtc_id,
-                            )
-                            if crtc_opt is .Some(crtc) {
-                                used_crtcs.push(crtc)
-                                let r_mhz = if mr > 0u32 { mr.to_i32() } else { 60000i32 }
-                                let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
-                                drm_outs.push(DrmOutputSlot {
-                                    connector_id: c.connector_id,
-                                    crtc_id: crtc,
-                                    mode_idx: mi.to_u32(),
-                                    x: total_w,
-                                    y: 0u32,
-                                    width: mw,
-                                    height: mh,
-                                    refresh_mhz: r_mhz,
-                                    name: oname,
-                                    hdr_capable: c.has_hdr_metadata,
-                                    vrr_capable: c.vrr_capable,
-                                })
-                                artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${mw}x${mh}@${r_mhz}mHz at +${total_w}+0")
-                                total_w += mw
+                        let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
+                        let prof = artery.state.outputs.resolve_output_profile(
+                            state.config.outputs,
+                            oname,
+                            modes.view_of(),
+                            .None,
+                        )
+                        if prof.diagnostic is .Some(msg) {
+                            artery.sys.log_err("drm: $msg")
+                        }
+                        let crtc_opt = pick_drm_output_crtc(
+                            crtcs.view_of(),
+                            planes.view_of(),
+                            used_crtcs.view_of(),
+                            c.crtc_id,
+                        )
+                        if crtc_opt is .Some(crtc) {
+                            used_crtcs.push(crtc)
+                            let r_mhz = prof.refresh_mhz.to_i32()
+                            let tr_code = artery.state.outputs.output_transform_code(prof.transform)
+                            let pos_x: i32 = match prof.x {
+                                .Some(px) => px,
+                                .None => next_boot_x,
                             }
+                            let pos_y: i32 = prof.y ?? 0i32
+                            let (lw, _lh) = artery.runtime_drm_ext.output_logical_size(
+                                prof.width.to_i32(),
+                                prof.height.to_i32(),
+                                prof.scale,
+                                tr_code,
+                            )
+                            let right = pos_x + std.num.max(lw, 1i32)
+                            if right > next_boot_x {
+                                next_boot_x = right
+                            }
+                            prof.x = .Some(pos_x)
+                            prof.y = .Some(pos_y)
+                            artery.sys.log_err("drm: output ${drm_outs.len() + 1u64} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${prof.width}x${prof.height}@${r_mhz}mHz scale=${prof.scale} transform=${prof.transform} at +${pos_x}+${pos_y} enabled=${prof.enabled}")
+                            drm_outs.push(DrmOutputSlot {
+                                connector_id: c.connector_id,
+                                crtc_id: crtc,
+                                mode_idx: prof.mode_idx.to_u32(),
+                                x: std.num.max(pos_x, 0i32).to_u32(),
+                                y: std.num.max(pos_y, 0i32).to_u32(),
+                                width: prof.width,
+                                height: prof.height,
+                                refresh_mhz: r_mhz,
+                                name: oname,
+                                hdr_capable: c.has_hdr_metadata,
+                                vrr_capable: c.vrr_capable,
+                            })
+                            drm_profiles.push(move prof)
                         }
                     }
                 }
@@ -4238,8 +4264,29 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     rt.space.outputs = []
     rt.space.layer_maps = []
     state.outputs.list = []
+    // Last-head guard: never let a configured output block turn every screen off.
+    let any_profile_enabled = false
+    for i in 0..drm_profiles.len() {
+        if drm_profiles[i].enabled {
+            any_profile_enabled = true
+            break
+        }
+    }
+    if !any_profile_enabled && !drm_profiles.is_empty() {
+        drm_profiles[0].enabled = true
+        artery.sys.log_err("drm: output profile disables every output; keeping ${drm_outs[0].name} enabled")
+    }
+    let active_oi: u64 = 0u64
+    let active_found = false
+    for i in 0..drm_profiles.len() {
+        if !active_found && drm_profiles[i].enabled {
+            active_oi = i
+            active_found = true
+        }
+    }
     for oi in 0..drm_outs.len() {
         let o = drm_outs[oi].clone()
+        let prof = drm_profiles[oi].clone()
         let oid = oi + 1u64
         drm_outs[oi].output_id = oid
         if opened_drm is .Some(d_gsz) {
@@ -4248,6 +4295,10 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 rt.handlers.output_mgmt.set_output_gamma_size(oid, gsz.to_u32())
             }
         }
+        let pos_x = prof.x ?? 0i32
+        let pos_y = prof.y ?? 0i32
+        let tr_code = artery.state.outputs.output_transform_code(prof.transform)
+        let int_sc = std.num.max(1i32, prof.scale.round().to_i32())
         let out = vein.desktop.Output.new(
             oid,
             o.name,
@@ -4256,13 +4307,18 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             "",
             597i32,
             336i32,
-            o.width.to_i32(),
-            o.height.to_i32(),
-            o.refresh_mhz
+            prof.width.to_i32(),
+            prof.height.to_i32(),
+            prof.refresh_mhz.to_i32()
         )
-        out.x = o.x.to_i32()
-        out.y = o.y.to_i32()
-        out.usable_rect = vein.desktop.Rect.new(o.x.to_i32(), o.y.to_i32(), o.width.to_i32(), o.height.to_i32())
+        out.x = pos_x
+        out.y = pos_y
+        out.scale = int_sc
+        out.fractional_scale_120 = std.num.max(120u32, (prof.scale * 120.0).round().to_u32())
+        out.transform = tr_code.to_u32()
+        out.enabled = prof.enabled
+        out.power_on = prof.enabled
+        out.usable_rect = out.logical_rect()
         rt.space.add_output(move out)
         let wl_gid = provide { std.mem.Arena } {
             let cs_name = std.ffi.CStr.from_str(o.name) catch { std.Malformed { .. } => c"DRM" }
@@ -4270,11 +4326,11 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             vein.VeinSys.wl_add_output_global(
                 rt.display.handle,
                 oid,
-                o.x.to_i32(),
-                o.y.to_i32(),
-                o.width.to_i32(),
-                o.height.to_i32(),
-                o.refresh_mhz,
+                pos_x,
+                pos_y,
+                prof.width.to_i32(),
+                prof.height.to_i32(),
+                prof.refresh_mhz.to_i32(),
                 597i32,
                 336i32,
                 cs_name,
@@ -4286,8 +4342,8 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         } else {
             artery.sys.log_err("drm: failed to add wl_output global for ${o.name}")
         }
-        vein.VeinSys.wl_set_output_scale(rt.display.handle, oid, 1i32)
-        rt.last_synced_output_scales.insert(oid, 1i32)
+        vein.VeinSys.wl_set_output_scale(rt.display.handle, oid, int_sc)
+        rt.last_synced_output_scales.insert(oid, int_sc)
         let cfg_hdr = match state.config.output_hdr.get_cloned(o.name) {
             .Some(v) => v
             .None => state.config.output_hdr.get_cloned("*") ?? false
@@ -4300,20 +4356,28 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 .None => if state.outputs.adaptive_sync { .Always } else { .Off }
             }
         }
+        let is_active = oi == active_oi
         state.outputs.list.push(artery.state.outputs.OutputInfo {
             name: o.name.clone(),
-            x: o.x.to_i32(),
-            y: o.y.to_i32(),
-            width: o.width,
-            height: o.height,
-            refresh_mhz: o.refresh_mhz.to_u32(),
-            active: oi == 0u64,
-            primary: oi == 0u64,
+            x: pos_x,
+            y: pos_y,
+            width: prof.width,
+            height: prof.height,
+            refresh_mhz: prof.refresh_mhz,
+            scale: prof.scale,
+            transform: prof.transform.clone(),
+            enabled: prof.enabled,
+            power: prof.enabled,
+            active: is_active,
+            primary: is_active,
             hdr_capable: o.hdr_capable,
             hdr: want_hdr,
             vrr: cfg_vrr_mode,
             vrr_capable: o.vrr_capable,
         })
+        if !prof.enabled {
+            state.queue_drm_power(o.name.clone(), false)
+        }
         if want_hdr {
             state.queue_drm_hdr(o.name.clone(), true)
         }

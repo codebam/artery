@@ -1100,3 +1100,342 @@ test "drm_ext hotplug connector id replacement rebinds slot preserves survivor a
         destroy_drm_ext_test_runtime(move rt)
     }
 }
+
+priv fn drm_profile_cfg(json: str) -> artery.config.ConfigFile {
+    match artery.config.parse_config_json(json) {
+        .Ok(c) => c,
+        .Err(_) => artery.config.ConfigFile {},
+    }
+}
+
+priv fn drm_profile_modes_full() -> Vec<vein.backend.DrmMode> {
+    let modes: Vec<vein.backend.DrmMode> = [
+        drm_ext_test_mode(1920u32, 1080u32, 60000u32, true),
+        drm_ext_test_mode(1920u32, 1080u32, 144000u32, false),
+        drm_ext_test_mode(2560u32, 1440u32, 60000u32, false),
+        drm_ext_test_mode(2560u32, 1440u32, 239765u32, false),
+        drm_ext_test_mode(3840u32, 2160u32, 60000u32, false),
+        drm_ext_test_mode(1280u32, 720u32, 360000u32, false),
+    ]
+    modes
+}
+
+priv fn drm_profile_same(
+    a: artery.state.outputs.OutputProfile,
+    b: artery.state.outputs.OutputProfile,
+) -> bool {
+    a.mode_idx == b.mode_idx
+        && a.width == b.width
+        && a.height == b.height
+        && a.refresh_mhz == b.refresh_mhz
+        && a.scale == b.scale
+        && a.transform == b.transform
+        && a.enabled == b.enabled
+        && a.x == b.x
+        && a.y == b.y
+}
+
+test "drm_ext output profile resolves explicit refresh max_refresh wildcard order and fallbacks" {
+    let modes = drm_profile_modes_full()
+
+    // max_refresh maximises refresh at the preferred resolution, not the largest
+    // or the fastest overall mode.
+    let cfg_max = drm_profile_cfg(r#"{"outputs":{"*":{"max_refresh":true}}}"#)
+    let pmax = artery.state.outputs.resolve_output_profile(cfg_max.outputs, "DP-1", modes.view_of(), .None)
+    assert pmax.mode_idx == 1u64
+    assert pmax.width == 1920u32 && pmax.height == 1080u32 && pmax.refresh_mhz == 144000u32
+    assert pmax.scale == 1.0 && pmax.transform == "normal" && pmax.enabled
+    assert pmax.diagnostic.is_none()
+
+    // An explicit mode with a rate beats max_refresh; rate matches nearest whole Hz.
+    let cfg_explicit = drm_profile_cfg(r#"{"outputs":{"*":{"max_refresh":true,"mode":"2560x1440@240"}}}"#)
+    let pexp = artery.state.outputs.resolve_output_profile(cfg_explicit.outputs, "DP-1", modes.view_of(), .None)
+    assert pexp.mode_idx == 3u64
+    assert pexp.width == 2560u32 && pexp.height == 1440u32 && pexp.refresh_mhz == 239765u32
+    assert pexp.diagnostic.is_none()
+
+    // A mode without a rate matches resolution alone at its fastest refresh.
+    let cfg_res = drm_profile_cfg(r#"{"outputs":{"DP-2":{"mode":"2560x1440"}}}"#)
+    let pres = artery.state.outputs.resolve_output_profile(cfg_res.outputs, "DP-2", modes.view_of(), .None)
+    assert pres.mode_idx == 3u64 && pres.refresh_mhz == 239765u32
+    assert pres.diagnostic.is_none()
+
+    // Exact connector fields override wildcard fields regardless of JSON order.
+    let json_a = r#"{"outputs":{"*":{"mode":"1920x1080@60","max_refresh":true,"scale":1.5,"transform":"90","x":10,"y":20},"DP-2":{"mode":"2560x1440@240","scale":1.25}}}"#
+    let json_b = r#"{"outputs":{"DP-2":{"scale":1.25,"mode":"2560x1440@240"},"*":{"y":20,"x":10,"transform":"90","scale":1.5,"max_refresh":true,"mode":"1920x1080@60"}}}"#
+    let cfg_a = drm_profile_cfg(json_a)
+    let cfg_b = drm_profile_cfg(json_b)
+    let pa = artery.state.outputs.resolve_output_profile(cfg_a.outputs, "DP-2", modes.view_of(), .None)
+    let pb = artery.state.outputs.resolve_output_profile(cfg_b.outputs, "DP-2", modes.view_of(), .None)
+    assert pa.mode_idx == 3u64 && pa.width == 2560u32 && pa.height == 1440u32 && pa.refresh_mhz == 239765u32
+    assert pa.scale == 1.25 && pa.transform == "90"
+    assert pa.x == .Some(10i32) && pa.y == .Some(20i32)
+    assert drm_profile_same(pa, pb)
+    let p1a = artery.state.outputs.resolve_output_profile(cfg_a.outputs, "DP-1", modes.view_of(), .None)
+    let p1b = artery.state.outputs.resolve_output_profile(cfg_b.outputs, "DP-1", modes.view_of(), .None)
+    assert p1a.mode_idx == 0u64 && p1a.refresh_mhz == 60000u32
+    assert p1a.scale == 1.5 && p1a.transform == "90" && p1a.x == .Some(10i32) && p1a.y == .Some(20i32)
+    assert drm_profile_same(p1a, p1b)
+
+    // Missing resolution falls back to preferred resolution/max refresh with diagnostic.
+    let cfg_missing = drm_profile_cfg(r#"{"outputs":{"DP-1":{"mode":"3440x1440@120"}}}"#)
+    let pmiss = artery.state.outputs.resolve_output_profile(cfg_missing.outputs, "DP-1", modes.view_of(), .None)
+    assert pmiss.mode_idx == 1u64 && pmiss.width == 1920u32 && pmiss.height == 1080u32 && pmiss.refresh_mhz == 144000u32
+    assert pmiss.diagnostic is .Some(_)
+    if pmiss.diagnostic is .Some(d) {
+        assert d.contains("3440x1440@120") && d.contains("falling back")
+    }
+
+    // Missing rate at an available size uses fastest at that size with diagnostic.
+    let cfg_rate = drm_profile_cfg(r#"{"outputs":{"DP-1":{"mode":"2560x1440@120"}}}"#)
+    let prate = artery.state.outputs.resolve_output_profile(cfg_rate.outputs, "DP-1", modes.view_of(), .None)
+    assert prate.mode_idx == 3u64 && prate.refresh_mhz == 239765u32
+    assert prate.diagnostic is .Some(_)
+    if prate.diagnostic is .Some(d) {
+        assert d.contains("using fastest") && d.contains("2560x1440@239765mHz")
+    }
+
+    // Malformed mode falls back to preferred with a diagnostic.
+    let cfg_bad = drm_profile_cfg(r#"{"outputs":{"DP-1":{"mode":"bogus"}}}"#)
+    let pbad = artery.state.outputs.resolve_output_profile(cfg_bad.outputs, "DP-1", modes.view_of(), .None)
+    assert pbad.mode_idx == 1u64
+    assert pbad.diagnostic is .Some(_)
+
+    // With no config, a rebound head keeps its remembered mode/scale/transform/position.
+    let existing = artery.state.outputs.OutputInfo {
+        name: "DP-2",
+        width: 2560u32,
+        height: 1440u32,
+        refresh_mhz: 239765u32,
+        scale: 1.5,
+        transform: "90",
+        x: -120i32,
+        y: 40i32,
+        enabled: false,
+        power: false,
+    }
+    let cfg_empty = drm_profile_cfg("{}")
+    let pex = artery.state.outputs.resolve_output_profile(cfg_empty.outputs, "DP-2", modes.view_of(), .Some(existing))
+    assert pex.mode_idx == 3u64 && pex.scale == 1.5 && pex.transform == "90" && !pex.enabled
+    assert pex.x == .Some(-120i32) && pex.y == .Some(40i32)
+}
+
+test "drm_ext output profile publishes rotated fractional secondary and reconnect matches" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = hp_mk_rt()?
+        let gles = vein.render.GlesRenderer.create_surfaceless()?
+        hp_enable_sim(mut rt, gles)
+        let state = artery.state.ArteryState.new(1280u32, 720u32)
+        state.corner_radius = 0i32
+        state.outputs.list = []
+        state.config = drm_profile_cfg(r#"{"outputs":{"*":{"max_refresh":true},"DP-2":{"mode":"2560x1440@240","scale":1.5,"transform":"90"}}}"#)
+
+        let modes_a: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1600u32, 900u32, 60000u32, true),
+            drm_ext_test_mode(1600u32, 900u32, 75000u32, false),
+        ]
+        let modes_b: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(2560u32, 1440u32, 60000u32, true),
+            drm_ext_test_mode(2560u32, 1440u32, 239765u32, false),
+            drm_ext_test_mode(1920u32, 1080u32, 60000u32, false),
+        ]
+        let probe_a = hp_probe(10u32, 1u32, 20u32, true, modes_a.clone())
+        let probe_b = hp_probe(11u32, 2u32, 0u32, true, modes_b.clone())
+        let probes_ab: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [probe_a.clone(), probe_b.clone()]
+        let probes_a: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [probe_a.clone()]
+        let crtcs: Vec<vein.backend.RawDrmCrtcInfo> = [
+            vein.backend.RawDrmCrtcInfo { crtc_id: 20u32, active: 0u32, mode_valid: 1u32, width: 1600u32, height: 900u32, refresh_mhz: 60000u32 },
+            vein.backend.RawDrmCrtcInfo { crtc_id: 21u32, active: 0u32, mode_valid: 1u32, width: 2560u32, height: 1440u32, refresh_mhz: 60000u32 },
+        ]
+        let planes: Vec<vein.backend.RawDrmPlaneInfo> = [
+            vein.backend.RawDrmPlaneInfo { plane_id: 1u32, possible_crtcs: 0x3u32, plane_type: 1u32, crtc_id: 0u32 },
+        ]
+
+        rt.drm_sim.calls = []
+        hp_script_present_fb(mut rt, [0i32, 0i32])
+        assert artery.runtime_drm_ext.reconcile_drm_hotplug(mut rt, mut state, probes_ab.view_of(), crtcs.view_of(), planes.view_of())
+        assert rt.drm_outputs.len() == 2u64 && state.outputs.list.len() == 2u64 && rt.space.outputs.len() == 2u64
+        assert rt.drm_outputs[0].name == "DP-1" && rt.drm_outputs[1].name == "DP-2"
+        // Wildcard max_refresh gives DP-1 its preferred resolution at fastest refresh.
+        assert rt.drm_outputs[0].mode_idx == 1u32 && rt.drm_outputs[0].width == 1600u32 && rt.drm_outputs[0].height == 900u32
+        assert rt.drm_outputs[0].refresh_mhz == 75000i32 && rt.drm_outputs[0].x == 0u32 && rt.drm_outputs[0].y == 0u32
+        // Exact DP-2 profile picks explicit mode (nearest-Hz 240 -> 239765mHz),
+        // rotated fractional scale and auto-placement after DP-1's logical width.
+        assert rt.drm_outputs[1].mode_idx == 1u32 && rt.drm_outputs[1].width == 2560u32 && rt.drm_outputs[1].height == 1440u32
+        assert rt.drm_outputs[1].refresh_mhz == 239765i32 && rt.drm_outputs[1].x == 1600u32 && rt.drm_outputs[1].y == 0u32
+        assert rt.drm_outputs[1].output_id == 2u64 && rt.drm_outputs[1].dpms_on
+        assert rt.drm_outputs[1].gpu_fbo_0 != 0u64 && rt.drm_outputs[1].gpu_fb_0 != 0u32
+        let b_fb1 = rt.drm_outputs[1].gpu_fb_1
+        assert hp_has_present_fb(rt.drm_sim.calls.view_of(), 11u32, 21u32, 1u32, b_fb1, 0i32)
+
+        let ia = state.outputs.find_index("DP-1") ?? 0u64
+        let ib = state.outputs.find_index("DP-2") ?? 0u64
+        assert state.outputs.list[ia].active && state.outputs.list[ia].primary && state.outputs.list[ia].enabled
+        assert state.outputs.list[ia].width == 1600u32 && state.outputs.list[ia].height == 900u32 && state.outputs.list[ia].refresh_mhz == 75000u32
+        assert state.outputs.list[ib].scale == 1.5 && state.outputs.list[ib].transform == "90"
+        assert state.outputs.list[ib].width == 2560u32 && state.outputs.list[ib].height == 1440u32 && state.outputs.list[ib].refresh_mhz == 239765u32
+        assert state.outputs.list[ib].x == 1600i32 && state.outputs.list[ib].y == 0i32
+        assert state.outputs.list[ib].enabled && state.outputs.list[ib].power
+        let brect = state.outputs.list[ib].logical_rect()
+        assert brect.x == 1600i32 && brect.y == 0i32 && brect.width == 960i32 && brect.height == 1707i32
+        assert rt.fb_width == 2560u32 && rt.fb_height == 1707u32
+        assert rt.space.outputs[1].x == 1600i32 && rt.space.outputs[1].y == 0i32
+        assert rt.space.outputs[1].scale == 2i32 && rt.space.outputs[1].fractional_scale_120 == 180u32
+        assert rt.space.outputs[1].transform == 1u32 && rt.space.outputs[1].enabled && rt.space.outputs[1].power_on
+        assert rt.space.outputs[1].current_mode == 1u64 && rt.space.outputs[1].modes.len() == 3u64
+        let bphys = rt.space.outputs[1].physical_mode()
+        assert bphys.width == 2560i32 && bphys.height == 1440i32 && bphys.refresh_mhz == 239765i32
+
+        // Disconnect and reconnect B: the same chosen mode/slot/profile and layout return.
+        assert artery.runtime_drm_ext.reconcile_drm_hotplug(mut rt, mut state, probes_a.view_of(), crtcs.view_of(), planes.view_of())
+        assert rt.drm_outputs.len() == 1u64 && state.outputs.list.len() == 1u64
+        assert rt.fb_width == 1600u32 && rt.fb_height == 900u32
+        rt.drm_sim.calls = []
+        hp_script_present_fb(mut rt, [0i32])
+        assert artery.runtime_drm_ext.reconcile_drm_hotplug(mut rt, mut state, probes_ab.view_of(), crtcs.view_of(), planes.view_of())
+        assert rt.drm_outputs.len() == 2u64 && state.outputs.list.len() == 2u64 && rt.space.outputs.len() == 2u64
+        assert rt.drm_outputs[1].mode_idx == 1u32 && rt.drm_outputs[1].width == 2560u32 && rt.drm_outputs[1].height == 1440u32
+        assert rt.drm_outputs[1].refresh_mhz == 239765i32 && rt.drm_outputs[1].x == 1600u32 && rt.drm_outputs[1].y == 0u32
+        assert rt.drm_outputs[1].output_id == 2u64 && rt.drm_outputs[1].dpms_on
+        let ib2 = state.outputs.find_index("DP-2") ?? 0u64
+        assert state.outputs.list[ib2].scale == 1.5 && state.outputs.list[ib2].transform == "90"
+        assert state.outputs.list[ib2].width == 2560u32 && state.outputs.list[ib2].height == 1440u32 && state.outputs.list[ib2].refresh_mhz == 239765u32
+        assert state.outputs.list[ib2].x == 1600i32 && state.outputs.list[ib2].y == 0i32
+        let brect2 = state.outputs.list[ib2].logical_rect()
+        assert brect2.x == 1600i32 && brect2.y == 0i32 && brect2.width == 960i32 && brect2.height == 1707i32
+        assert rt.fb_width == 2560u32 && rt.fb_height == 1707u32
+        assert rt.space.outputs[1].x == 1600i32 && rt.space.outputs[1].scale == 2i32
+        assert rt.space.outputs[1].fractional_scale_120 == 180u32 && rt.space.outputs[1].transform == 1u32
+        assert rt.space.outputs[1].current_mode == 1u64
+
+        // Cleanup scanout resources and runtime.
+        for si in 0..rt.drm_outputs.len() {
+            let slot = rt.drm_outputs[si].clone()
+            artery.runtime.free_drm_slot_scanout(rt, slot)
+        }
+        rt.gles = .None
+        gles.destroy()
+        destroy_drm_ext_test_runtime(move rt)
+    }
+}
+
+test "drm_ext output profile guards all-disabled preserves unaffected heads and reports fallback" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        // All-disabled layout keeps the first head enabled and active/primary.
+        let rt1 = hp_mk_rt()?
+        let state1 = artery.state.ArteryState.new(1280u32, 720u32)
+        state1.outputs.list = []
+        state1.config = drm_profile_cfg(r#"{"outputs":{"*":{"enabled":false}}}"#)
+        let modes_dp1: Vec<vein.backend.DrmMode> = [drm_ext_test_mode(1280u32, 720u32, 60000u32, true)]
+        let modes_dp2: Vec<vein.backend.DrmMode> = [drm_ext_test_mode(1600u32, 900u32, 60000u32, true)]
+        let probes1: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [
+            hp_probe(10u32, 1u32, 20u32, true, modes_dp1),
+            hp_probe(11u32, 2u32, 0u32, true, modes_dp2),
+        ]
+        let crtcs1: Vec<vein.backend.RawDrmCrtcInfo> = [
+            vein.backend.RawDrmCrtcInfo { crtc_id: 20u32, active: 0u32, mode_valid: 1u32, width: 1280u32, height: 720u32, refresh_mhz: 60000u32 },
+            vein.backend.RawDrmCrtcInfo { crtc_id: 21u32, active: 0u32, mode_valid: 1u32, width: 1600u32, height: 900u32, refresh_mhz: 60000u32 },
+        ]
+        let planes1: Vec<vein.backend.RawDrmPlaneInfo> = [
+            vein.backend.RawDrmPlaneInfo { plane_id: 1u32, possible_crtcs: 0x3u32, plane_type: 1u32, crtc_id: 0u32 },
+        ]
+        let plan1 = artery.runtime_drm_ext.plan_drm_hotplug(rt1, state1, probes1.view_of(), crtcs1.view_of(), planes1.view_of(), [])
+        assert plan1.changed && plan1.next_infos.len() == 2u64
+        assert plan1.next_infos[0].name == "DP-1" && plan1.next_infos[0].enabled && plan1.next_infos[0].power
+        assert plan1.next_infos[0].active && plan1.next_infos[0].primary
+        assert !plan1.next_infos[1].enabled && !plan1.next_infos[1].power
+        assert !plan1.next_infos[1].active && !plan1.next_infos[1].primary
+        assert plan1.next_space[0].enabled && plan1.next_space[0].power_on
+        assert !plan1.next_space[1].enabled && !plan1.next_space[1].power_on
+        assert plan1.next_slots[0].dpms_on && !plan1.next_slots[1].dpms_on
+        assert plan1.diagnostics.len() == 1u64
+        if plan1.diagnostics.len() == 1u64 {
+            assert plan1.diagnostics[0].contains("keeping DP-1 enabled")
+        }
+        destroy_drm_ext_test_runtime(move rt1)
+
+        // Retained DP-1 is unaffected by wildcard disable/scale; new DP-2 stays off.
+        let rt2 = hp_mk_rt()?
+        let state2 = artery.state.ArteryState.new(1280u32, 720u32)
+        state2.outputs.list = []
+        let d = vein.backend.DrmDevice { handle: 0u64, fd: -1i32 }
+        let gid = hp_seed_output(mut rt2, mut state2, d, 1u64, "DP-1", 10u32, 20u32, 0i32, 1280u32, 720u32, 60000u32, true)
+        assert gid != 0u64
+        state2.config = drm_profile_cfg(r#"{"outputs":{"*":{"enabled":false,"scale":2.0}}}"#)
+        let modes_survivor: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1280u32, 720u32, 60000u32, true),
+            drm_ext_test_mode(1280u32, 720u32, 144000u32, false),
+        ]
+        let modes_new: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1600u32, 900u32, 60000u32, true),
+        ]
+        let probes2: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [
+            hp_probe(10u32, 1u32, 20u32, true, modes_survivor),
+            hp_probe(11u32, 2u32, 0u32, true, modes_new),
+        ]
+        let crtcs2: Vec<vein.backend.RawDrmCrtcInfo> = [
+            vein.backend.RawDrmCrtcInfo { crtc_id: 20u32, active: 1u32, mode_valid: 1u32, width: 1280u32, height: 720u32, refresh_mhz: 60000u32 },
+            vein.backend.RawDrmCrtcInfo { crtc_id: 21u32, active: 0u32, mode_valid: 1u32, width: 1600u32, height: 900u32, refresh_mhz: 60000u32 },
+        ]
+        let planes2: Vec<vein.backend.RawDrmPlaneInfo> = [
+            vein.backend.RawDrmPlaneInfo { plane_id: 1u32, possible_crtcs: 0x3u32, plane_type: 1u32, crtc_id: 0u32 },
+        ]
+        let plan2 = artery.runtime_drm_ext.plan_drm_hotplug(rt2, state2, probes2.view_of(), crtcs2.view_of(), planes2.view_of(), [])
+        assert plan2.next_infos.len() == 2u64
+        assert plan2.next_infos[0].name == "DP-1" && plan2.next_infos[0].enabled && plan2.next_infos[0].scale == 1.0
+        assert plan2.next_infos[0].transform == "normal" && plan2.next_infos[0].width == 1280u32 && plan2.next_infos[0].x == 0i32
+        assert plan2.next_infos[0].active && plan2.next_infos[0].primary
+        assert plan2.next_slots[0].connector_id == 10u32 && plan2.next_slots[0].mode_idx == 0u32 && plan2.next_slots[0].dpms_on
+        assert plan2.next_infos[1].name == "DP-2" && !plan2.next_infos[1].enabled && !plan2.next_infos[1].power
+        assert !plan2.next_slots[1].dpms_on
+        assert plan2.diagnostics.is_empty()
+        destroy_drm_ext_test_runtime(move rt2)
+
+        // Missing mode falls back to preferred mode with a diagnostic and layout.
+        let rt3 = hp_mk_rt()?
+        let state3 = artery.state.ArteryState.new(1280u32, 720u32)
+        state3.outputs.list = []
+        state3.config = drm_profile_cfg(r#"{"outputs":{"DP-2":{"mode":"1024x768@60","scale":1.5,"transform":"270"}}}"#)
+        let modes_missing: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1600u32, 900u32, 60000u32, true),
+            drm_ext_test_mode(1600u32, 900u32, 75000u32, false),
+        ]
+        let probes3: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [
+            hp_probe(11u32, 2u32, 0u32, true, modes_missing),
+        ]
+        let crtcs3: Vec<vein.backend.RawDrmCrtcInfo> = [
+            vein.backend.RawDrmCrtcInfo { crtc_id: 21u32, active: 0u32, mode_valid: 1u32, width: 1600u32, height: 900u32, refresh_mhz: 60000u32 },
+        ]
+        let planes3: Vec<vein.backend.RawDrmPlaneInfo> = [
+            vein.backend.RawDrmPlaneInfo { plane_id: 1u32, possible_crtcs: 0x1u32, plane_type: 1u32, crtc_id: 0u32 },
+        ]
+        let plan3 = artery.runtime_drm_ext.plan_drm_hotplug(rt3, state3, probes3.view_of(), crtcs3.view_of(), planes3.view_of(), [])
+        assert plan3.changed && plan3.next_infos.len() == 1u64
+        assert plan3.next_infos[0].width == 1600u32 && plan3.next_infos[0].height == 900u32 && plan3.next_infos[0].refresh_mhz == 75000u32
+        assert plan3.next_infos[0].scale == 1.5 && plan3.next_infos[0].transform == "270"
+        let mrect = plan3.next_infos[0].logical_rect()
+        assert mrect.x == 0i32 && mrect.y == 0i32 && mrect.width == 600i32 && mrect.height == 1067i32
+        assert plan3.fb_width == 600u32 && plan3.fb_height == 1067u32
+        assert plan3.next_slots[0].mode_idx == 1u32 && plan3.next_slots[0].width == 1600u32 && plan3.next_slots[0].height == 900u32
+        assert plan3.next_slots[0].refresh_mhz == 75000i32
+        assert plan3.diagnostics.len() == 1u64
+        if plan3.diagnostics.len() == 1u64 {
+            assert plan3.diagnostics[0].contains("1024x768@60") && plan3.diagnostics[0].contains("falling back")
+        }
+        destroy_drm_ext_test_runtime(move rt3)
+    }
+}
