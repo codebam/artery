@@ -381,6 +381,69 @@ pub fn fill_rect_alpha(
     )
 }
 
+/// True when a surface and every committed subsurface descendant can be rendered
+/// by the software capture path (single-pixel or SHM pixel buffer present).
+priv fn software_capture_surface_tree_complete(
+    rt: artery.runtime.ArteryRuntime,
+    surf_id: u64,
+    depth: i32,
+) -> bool {
+    if surf_id == 0u64 || depth > 8i32 {
+        return false
+    }
+    let drawable = rt.single_pixel_surfaces.get_cloned(surf_id).is_some()
+        || rt.find_surface_pixels(surf_id).is_some()
+    if !drawable {
+        return false
+    }
+    if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            if !software_capture_surface_tree_complete(rt, cid, depth + 1i32) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// True when all mapped popup descendants owned by `parent_xdg` (and their
+/// committed subsurface/nested-popup trees) can be rendered by software capture.
+priv fn software_capture_popup_tree_complete(
+    rt: artery.runtime.ArteryRuntime,
+    parent_xdg: u64,
+    depth: i32,
+) -> bool {
+    if depth > 8i32 {
+        return false
+    }
+    if parent_xdg == 0u64 {
+        return true
+    }
+    for pi in 0..rt.space.popups.popups.len() {
+        let pop = rt.space.popups.popups[pi]
+        if !pop.mapped || pop.parent_surface_id != parent_xdg {
+            continue
+        }
+        if !software_capture_surface_tree_complete(rt, pop.surface_id, 0i32) {
+            return false
+        }
+        let child_xdg: u64 = 0u64
+        for xsi in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[xsi].surface_id == pop.surface_id {
+                child_xdg = rt.handlers.xdg.surfaces[xsi].obj_id
+                break
+            }
+        }
+        if child_xdg != 0u64 {
+            if !software_capture_popup_tree_complete(rt, child_xdg, depth + 1i32) {
+                return false
+            }
+        }
+    }
+    true
+}
+
 /// Blend a surface and its child subsurfaces recursively into `out` (with alpha_modifier).
 priv fn blend_capture_surface_tree(
     rt: artery.runtime.ArteryRuntime,
@@ -415,6 +478,27 @@ priv fn blend_capture_surface_tree(
     let alpha_u8 = (eff_alpha * 255.0f32).to_u8()
     if alpha_u8 == 0u8 {
         return
+    }
+    // Below-parent subsurfaces are stacked beneath this surface.
+    if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(below_children) {
+        for ci in 0..below_children.len() {
+            let cid = below_children[ci]
+            let is_below = false
+            let ox: i32 = 0i32
+            let oy: i32 = 0i32
+            if rt.compositor.subcompositor.nodes.get_view(cid) is .Some(node) {
+                is_below = node.below_parent
+                ox = node.pos_x
+                oy = node.pos_y
+            }
+            if !is_below { continue }
+            blend_capture_surface_tree(
+                rt, mut out, iw, ih, cid,
+                dst_x + ox - src_x, dst_y + oy - src_y,
+                0i32, 0i32, 0i32, 0i32,
+                eff_alpha, depth + 1i32
+            )
+        }
     }
     if rt.single_pixel_surfaces.get_cloned(surf_id) is .Some((sr, sg, sb, sa)) {
         let dw = if vp_dst is .Some(vd) { vd.w } else if max_w > 0i32 { max_w } else { 1i32 }
@@ -462,12 +546,15 @@ priv fn blend_capture_surface_tree(
     if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(children) {
         for ci in 0..children.len() {
             let cid = children[ci]
+            let is_below = false
             let ox: i32 = 0i32
             let oy: i32 = 0i32
             if rt.compositor.subcompositor.nodes.get_view(cid) is .Some(node) {
+                is_below = node.below_parent
                 ox = node.pos_x
                 oy = node.pos_y
             }
+            if is_below { continue }
             blend_capture_surface_tree(
                 rt, mut out, iw, ih, cid,
                 dst_x + ox - src_x, dst_y + oy - src_y,
@@ -534,13 +621,36 @@ pub fn composite_window_capture_with_popups(
     gw: u32,
     gh: u32,
 ) -> Option<Vec<u8>> needs { artery.sys.ArterySys } {
-    let has_base = rt.find_surface_pixels(base_surf_id).is_some()
-        || rt.single_pixel_surfaces.get_cloned(base_surf_id).is_some()
-    if !has_base {
-        return .None
-    }
     let iw = gw.to_i32()
     let ih = gh.to_i32()
+    // Find the parent xdg_surface object id for this window by toplevel window id,
+    // falling back to the base surface identity for view/surface-routed capture.
+    let parent_xdg: u64 = 0u64
+    if target_win_id != 0u64 {
+        for si in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[si].window_id == target_win_id {
+                parent_xdg = rt.handlers.xdg.surfaces[si].obj_id
+                break
+            }
+        }
+    }
+    if parent_xdg == 0u64 {
+        for si in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[si].surface_id == base_surf_id {
+                parent_xdg = rt.handlers.xdg.surfaces[si].obj_id
+                break
+            }
+        }
+    }
+    // Refuse partial software frames: if any surface in the selected window's
+    // own tree (or own popups) needs GPU/texture composition, route to the full
+    // isolated GPU tree capture instead of dropping it.
+    if !software_capture_surface_tree_complete(rt, base_surf_id, 0i32) {
+        return .None
+    }
+    if parent_xdg != 0u64 && !software_capture_popup_tree_complete(rt, parent_xdg, 0i32) {
+        return .None
+    }
     let total = gw.to_u64() * gh.to_u64() * 4u64
     let out: Vec<u8> = std.Vec.filled(total, 0u8)
     let bi: u64 = 3u64
@@ -548,14 +658,6 @@ pub fn composite_window_capture_with_popups(
 
     blend_capture_surface_tree(rt, mut out, iw, ih, base_surf_id, 0i32, 0i32, gx, gy, iw, ih, 1.0f32, 0i32)
 
-    // Find the parent xdg_surface object id for this window.
-    let parent_xdg: u64 = 0u64
-    for si in 0..rt.handlers.xdg.surfaces.len() {
-        if rt.handlers.xdg.surfaces[si].window_id == target_win_id {
-            parent_xdg = rt.handlers.xdg.surfaces[si].obj_id
-            break
-        }
-    }
     if parent_xdg != 0u64 {
         composite_nested_popups_for_capture(rt, mut out, iw, ih, parent_xdg, 0i32, 0i32, 0i32)
     }

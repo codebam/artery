@@ -9448,12 +9448,172 @@ priv fn ArteryRuntime.draw_cursor_onto_fb(mut rt: ArteryRuntime, state: artery.s
     )
 }
 
-/// GPU readback fallback for window capture when the base surface has no SHM pixels
-/// (e.g. DMA-BUF-only windows). Renders the surface tree into an offscreen target/FBO
-/// and returns top-down BGRA bytes sized `w x h`, or `.None` when unavailable.
-priv fn ArteryRuntime.capture_window_gpu_buffer(
+/// True when `surf_id` has a drawable GPU representation: a single-pixel solid,
+/// a DMA-BUF texture with positive dimensions, or a cached SHM texture.
+priv fn ArteryRuntime.gpu_capture_surface_drawable(rt: ArteryRuntime, surf_id: u64) -> bool {
+    if surf_id == 0u64 {
+        return false
+    }
+    if rt.single_pixel_surfaces.get_cloned(surf_id).is_some() {
+        return true
+    }
+    if rt.dmabuf_surfaces.get_cloned(surf_id) is .Some(tid) {
+        if tid == 0u64 {
+            return false
+        }
+        if rt.dmabuf_surface_dims.get_cloned(surf_id) is .Some((dw, dh)) {
+            return dw > 0u32 && dh > 0u32
+        }
+        return false
+    }
+    if rt.shm_tex_cache.get_cloned(surf_id) is .Some(tid) {
+        if tid == 0u64 {
+            return false
+        }
+        if rt.find_surface_pixels(surf_id) is .Some(pi) {
+            return rt.surface_pixels[pi].width > 0u32 && rt.surface_pixels[pi].height > 0u32
+        }
+        return false
+    }
+    false
+}
+
+/// True when a surface and every committed subsurface descendant can be drawn
+/// completely by the isolated GPU surface-tree renderer.
+priv fn ArteryRuntime.gpu_capture_surface_tree_complete(
     rt: ArteryRuntime,
     surf_id: u64,
+    depth: i32,
+) -> bool {
+    if surf_id == 0u64 || depth > 8i32 {
+        return false
+    }
+    if !rt.gpu_capture_surface_drawable(surf_id) {
+        return false
+    }
+    if rt.compositor.subcompositor.children_of.get_view(surf_id) is .Some(children) {
+        for ci in 0..children.len() {
+            let cid = children[ci]
+            if !rt.gpu_capture_surface_tree_complete(cid, depth + 1i32) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Resolve the xdg_surface object id owning this window's popups from toplevel
+/// window identity, falling back to the base surface identity.
+priv fn ArteryRuntime.capture_window_parent_xdg(
+    rt: ArteryRuntime,
+    base_surf_id: u64,
+    target_win_id: u64,
+) -> u64 {
+    if target_win_id != 0u64 {
+        for si in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[si].window_id == target_win_id {
+                return rt.handlers.xdg.surfaces[si].obj_id
+            }
+        }
+    }
+    for si in 0..rt.handlers.xdg.surfaces.len() {
+        if rt.handlers.xdg.surfaces[si].surface_id == base_surf_id {
+            return rt.handlers.xdg.surfaces[si].obj_id
+        }
+    }
+    0u64
+}
+
+/// True when every mapped popup descendant owned by `parent_xdg` (and its
+/// committed subsurface/nested-popup trees) is complete for GPU rendering.
+priv fn ArteryRuntime.gpu_capture_popup_tree_complete(
+    rt: ArteryRuntime,
+    parent_xdg: u64,
+    depth: i32,
+) -> bool {
+    if depth > 8i32 {
+        return false
+    }
+    if parent_xdg == 0u64 {
+        return true
+    }
+    for pi in 0..rt.space.popups.popups.len() {
+        let pop = rt.space.popups.popups[pi]
+        if !pop.mapped || pop.parent_surface_id != parent_xdg {
+            continue
+        }
+        if !rt.gpu_capture_surface_tree_complete(pop.surface_id, 0i32) {
+            return false
+        }
+        let child_xdg: u64 = 0u64
+        for xsi in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[xsi].surface_id == pop.surface_id {
+                child_xdg = rt.handlers.xdg.surfaces[xsi].obj_id
+                break
+            }
+        }
+        if child_xdg != 0u64 {
+            if !rt.gpu_capture_popup_tree_complete(child_xdg, depth + 1i32) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Push only this window's mapped popup descendants (and nested popups) onto the
+/// isolated GPU capture frame; unrelated popups and the desktop are never added.
+priv fn ArteryRuntime.push_gpu_capture_popup_tree(
+    rt: ArteryRuntime,
+    mut frame: vein.render.OutputFrame,
+    parent_xdg: u64,
+    off_x: i32,
+    off_y: i32,
+    src_x: i32,
+    src_y: i32,
+    iw: i32,
+    ih: i32,
+    depth: i32,
+) {
+    if parent_xdg == 0u64 || depth > 8i32 {
+        return
+    }
+    for pi in 0..rt.space.popups.popups.len() {
+        let pop = rt.space.popups.popups[pi]
+        if !pop.mapped || pop.parent_surface_id != parent_xdg {
+            continue
+        }
+        let px = off_x + pop.geometry.x
+        let py = off_y + pop.geometry.y
+        rt.push_surface_tree(
+            mut frame, pop.surface_id, px, py, 0i32, 0i32,
+            pop.geometry.width, pop.geometry.height, 0.0f32, 1.0f32,
+            0i32, 0i32, iw, ih, 0i32, true,
+        )
+        let child_xdg: u64 = 0u64
+        for xsi in 0..rt.handlers.xdg.surfaces.len() {
+            if rt.handlers.xdg.surfaces[xsi].surface_id == pop.surface_id {
+                child_xdg = rt.handlers.xdg.surfaces[xsi].obj_id
+                break
+            }
+        }
+        if child_xdg != 0u64 {
+            rt.push_gpu_capture_popup_tree(
+                mut frame, child_xdg, px, py, src_x, src_y, iw, ih, depth + 1i32,
+            )
+        }
+    }
+}
+
+/// Isolated GPU readback capture for a window's complete surface tree (base,
+/// committed subsurfaces, and own mapped xdg_popup descendants). Renders into an
+/// offscreen target/FBO and returns top-down BGRA bytes sized `w x h`, or `.None`
+/// when any part of the tree lacks a drawable buffer or readback fails.
+/// `src_x`/`src_y` crop the base surface exactly like `push_surface_tree`.
+pub fn ArteryRuntime.capture_window_gpu_tree_buffer(
+    rt: ArteryRuntime,
+    target_win_id: u64,
+    base_surf_id: u64,
     src_x: i32,
     src_y: i32,
     w: u32,
@@ -9461,11 +9621,21 @@ priv fn ArteryRuntime.capture_window_gpu_buffer(
 ) -> Option<Vec<u8>> needs { vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let iw = w.to_i32()
     let ih = h.to_i32()
-    if surf_id == 0u64 || iw <= 0i32 || ih <= 0i32 {
+    if base_surf_id == 0u64 || iw <= 0i32 || ih <= 0i32 {
+        return .None
+    }
+    let parent_xdg = rt.capture_window_parent_xdg(base_surf_id, target_win_id)
+    if !rt.gpu_capture_surface_tree_complete(base_surf_id, 0i32) {
+        return .None
+    }
+    if parent_xdg != 0u64 && !rt.gpu_capture_popup_tree_complete(parent_xdg, 0i32) {
         return .None
     }
     let frame = vein.render.OutputFrame.new(0u64, vein.render.FrameContext.new(iw, ih))
-    rt.push_surface_tree(mut frame, surf_id, 0i32, 0i32, src_x, src_y, iw, ih, 0.0f32, 1.0f32, 0i32, 0i32, iw, ih, 0i32, true)
+    rt.push_surface_tree(mut frame, base_surf_id, 0i32, 0i32, src_x, src_y, iw, ih, 0.0f32, 1.0f32, 0i32, 0i32, iw, ih, 0i32, true)
+    if parent_xdg != 0u64 {
+        rt.push_gpu_capture_popup_tree(mut frame, parent_xdg, 0i32, 0i32, src_x, src_y, iw, ih, 0i32)
+    }
     if frame.elements.is_empty() {
         return .None
     }
@@ -9518,6 +9688,21 @@ priv fn ArteryRuntime.capture_window_gpu_buffer(
         }
     }
     .None
+}
+
+/// Isolated GPU readback capture for a window base/subsurface tree (and own
+/// mapped popups via surface identity). Returns `.None` when any tree member is
+/// unavailable or readback fails; callers must never substitute a desktop crop.
+/// Used by foreign-toplevel capture and isolated `SOURCE_WINDOW` ScreenCast streams.
+pub fn ArteryRuntime.capture_window_gpu_buffer(
+    rt: ArteryRuntime,
+    surf_id: u64,
+    src_x: i32,
+    src_y: i32,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> needs { vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    rt.capture_window_gpu_tree_buffer(0u64, surf_id, src_x, src_y, w, h)
 }
 
 priv fn ArteryRuntime.complete_pending_captures(mut rt: ArteryRuntime, state: artery.state.ArteryState, now_ns: u64) needs { vein.VeinSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
