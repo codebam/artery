@@ -615,6 +615,37 @@ static int build_config(struct state *state, struct cfg_build *b)
 	return build_config_serial(state, state->serial, b);
 }
 
+static int build_config_disable(struct state *state, int disabled_idx,
+	struct cfg_build *b)
+{
+	memset(b, 0, sizeof(*b));
+	b->cfg = zwlr_output_manager_v1_create_configuration(state->manager,
+		state->serial);
+	if (b->cfg == NULL) {
+		return -1;
+	}
+	zwlr_output_configuration_v1_add_listener(b->cfg, &config_listener,
+		state);
+	b->count = state->head_count;
+	b->heads = calloc((size_t)b->count, sizeof(*b->heads));
+	if (b->heads == NULL) {
+		return -1;
+	}
+	for (int i = 0; i < b->count; i++) {
+		if (i == disabled_idx) {
+			zwlr_output_configuration_v1_disable_head(b->cfg,
+				state->heads[i].head);
+			continue;
+		}
+		b->heads[i] = zwlr_output_configuration_v1_enable_head(b->cfg,
+			state->heads[i].head);
+		if (b->heads[i] == NULL) {
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static void destroy_config(struct cfg_build *b)
 {
 	if (b->cfg != NULL) {
@@ -688,13 +719,241 @@ static int smoke_only(struct wl_display *display, struct state *state,
 	return 0;
 }
 
+static int expect_rejected_no_change(struct wl_display *display,
+	struct state *state, int h0, int h1, uint32_t serial,
+	struct head_snap before0, struct head_snap before1,
+	struct cfg_build *b, const char *what)
+{
+	if (expect_result(display, state, 2u, what) != 0) {
+		destroy_config(b);
+		return -1;
+	}
+	struct head_snap now0 = snap_head(state, h0);
+	struct head_snap now1 = snap_head(state, h1);
+	if (state->done_count != 0 || state->serial != serial) {
+		fprintf(stderr, "%s bumped serial/done%c", what, 10);
+		destroy_config(b);
+		return -1;
+	}
+	if (!snap_equal(now0, before0) || !snap_equal(now1, before1)) {
+		fprintf(stderr, "%s mutated head state%c", what, 10);
+		destroy_config(b);
+		return -1;
+	}
+	destroy_config(b);
+	printf("ok   %s failed with no serial or layout change%c", what, 10);
+	return 0;
+}
+
+static int run_mirror_cases(struct wl_display *display, struct state *state)
+{
+	int h0 = find_head_index(state, "HEADLESS-1");
+	int h1 = find_head_index(state, "HEADLESS-2");
+	if (h0 < 0 || h1 < 0) {
+		fprintf(stderr, "mirror cases: missing HEADLESS heads%c", 10);
+		return 1;
+	}
+	uint32_t serial0 = state->serial;
+	struct head_snap cur0 = snap_head(state, h0);
+	struct head_snap cur1 = snap_head(state, h1);
+	print_snap("mirror", h0, cur0);
+	print_snap("mirror", h1, cur1);
+	if (!cur0.enabled || !cur1.enabled) {
+		fprintf(stderr, "mirror cases: both heads must be enabled%c", 10);
+		return 1;
+	}
+	struct cfg_build b;
+
+	if (build_config(state, &b) != 0)
+		return 1;
+	zwlr_output_configuration_head_v1_set_scale(b.heads[h1],
+		wl_fixed_from_double(2.0));
+	reset_result(state);
+	zwlr_output_configuration_v1_test(b.cfg);
+	if (expect_rejected_no_change(display, state, h0, h1, serial0,
+		cur0, cur1, &b, "sink scale test") != 0)
+		return 1;
+
+	if (build_config(state, &b) != 0)
+		return 1;
+	zwlr_output_configuration_head_v1_set_transform(b.heads[h1],
+		WL_OUTPUT_TRANSFORM_90);
+	reset_result(state);
+	zwlr_output_configuration_v1_test(b.cfg);
+	if (expect_rejected_no_change(display, state, h0, h1, serial0,
+		cur0, cur1, &b, "sink transform test") != 0)
+		return 1;
+
+	if (build_config(state, &b) != 0)
+		return 1;
+	zwlr_output_configuration_head_v1_set_scale(b.heads[h1],
+		wl_fixed_from_double(2.0));
+	reset_result(state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_rejected_no_change(display, state, h0, h1, serial0,
+		cur0, cur1, &b, "sink scale apply") != 0)
+		return 1;
+
+	if (build_config(state, &b) != 0)
+		return 1;
+	zwlr_output_configuration_head_v1_set_transform(b.heads[h1],
+		WL_OUTPUT_TRANSFORM_90);
+	reset_result(state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_rejected_no_change(display, state, h0, h1, serial0,
+		cur0, cur1, &b, "sink transform apply") != 0)
+		return 1;
+
+	if (build_config(state, &b) != 0)
+		return 1;
+	zwlr_output_configuration_head_v1_set_position(b.heads[h0], 333, 44);
+	zwlr_output_configuration_head_v1_set_scale(b.heads[h1],
+		wl_fixed_from_double(2.0));
+	reset_result(state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_rejected_no_change(display, state, h0, h1, serial0,
+		cur0, cur1, &b, "split with source move") != 0)
+		return 1;
+
+	if (build_config(state, &b) != 0)
+		return 1;
+	int32_t new_x = cur1.x + 32;
+	int32_t new_y = cur1.y + 24;
+	zwlr_output_configuration_head_v1_set_position(b.heads[h1],
+		new_x, new_y);
+	reset_result(state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_result(display, state, 1u, "mirror position-only apply") != 0) {
+		destroy_config(&b);
+		return 1;
+	}
+	if (state->done_count == 0) {
+		if (dispatch_until(display, &state->done, 5000) < 0) {
+			fprintf(stderr, "position-only apply: no done(serial)%c", 10);
+			destroy_config(&b);
+			return 1;
+		}
+	}
+	if (drain_for(display, 50) < 0 || state->result_count != 1) {
+		fprintf(stderr, "position-only apply: duplicate result%c", 10);
+		destroy_config(&b);
+		return 1;
+	}
+	if (state->serial == serial0) {
+		fprintf(stderr, "position-only apply did not advance serial%c", 10);
+		destroy_config(&b);
+		return 1;
+	}
+	uint32_t serial1 = state->serial;
+	struct head_snap pos0 = snap_head(state, h0);
+	struct head_snap pos1 = snap_head(state, h1);
+	print_snap("positioned", h0, pos0);
+	print_snap("positioned", h1, pos1);
+	if (pos1.x != new_x || pos1.y != new_y) {
+		fprintf(stderr, "position-only apply did not move sink%c", 10);
+		destroy_config(&b);
+		return 1;
+	}
+	if (!snap_equal(pos0, cur0)) {
+		fprintf(stderr, "position-only apply changed source%c", 10);
+		destroy_config(&b);
+		return 1;
+	}
+	destroy_config(&b);
+	printf("ok   position-only apply moved the sink and kept the source unchanged%c", 10);
+
+	if (build_config(state, &b) != 0)
+		return 1;
+	zwlr_output_configuration_head_v1_set_scale(b.heads[h1],
+		wl_fixed_from_double(2.0));
+	reset_result(state);
+	zwlr_output_configuration_v1_test(b.cfg);
+	if (expect_rejected_no_change(display, state, h0, h1, serial1,
+		pos0, pos1, &b, "post-position sink scale test") != 0)
+		return 1;
+	printf("ok   position-only apply preserved the mirror pair%c", 10);
+	return 0;
+}
+
+static int run_disable_source(struct wl_display *display, struct state *state)
+{
+	int h0 = find_head_index(state, "HEADLESS-1");
+	int h1 = find_head_index(state, "HEADLESS-2");
+	if (h0 < 0 || h1 < 0) {
+		fprintf(stderr, "disable source: missing HEADLESS heads%c", 10);
+		return 1;
+	}
+	uint32_t serial0 = state->serial;
+	struct head_snap before0 = snap_head(state, h0);
+	struct head_snap before1 = snap_head(state, h1);
+	if (!before0.enabled || !before1.enabled) {
+		fprintf(stderr, "disable source: both heads must start enabled%c", 10);
+		return 1;
+	}
+	struct cfg_build b;
+	if (build_config_disable(state, h0, &b) != 0)
+		return 1;
+	reset_result(state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_result(display, state, 1u, "disable mirror source") != 0) {
+		destroy_config(&b);
+		return 1;
+	}
+	if (state->done_count == 0) {
+		if (dispatch_until(display, &state->done, 5000) < 0) {
+			fprintf(stderr, "disable source: no done(serial)%c", 10);
+			destroy_config(&b);
+			return 1;
+		}
+	}
+	if (drain_for(display, 50) < 0 || state->result_count != 1) {
+		fprintf(stderr, "disable source: duplicate result%c", 10);
+		destroy_config(&b);
+		return 1;
+	}
+	if (state->serial == serial0) {
+		fprintf(stderr, "disable source did not advance serial%c", 10);
+		destroy_config(&b);
+		return 1;
+	}
+	struct head_snap after0 = snap_head(state, h0);
+	struct head_snap after1 = snap_head(state, h1);
+	print_snap("source-disabled", h0, after0);
+	print_snap("source-disabled", h1, after1);
+	destroy_config(&b);
+	if (after0.enabled) {
+		fprintf(stderr, "disable source: HEADLESS-1 still enabled%c", 10);
+		return 1;
+	}
+	if (!after1.enabled) {
+		fprintf(stderr, "disable source: promoted HEADLESS-2 is disabled%c", 10);
+		return 1;
+	}
+	if (after1.x != before1.x || after1.y != before1.y
+		|| after1.width != before1.width || after1.height != before1.height
+		|| after1.transform != before1.transform
+		|| !(after1.scale > before1.scale - 0.001
+			&& after1.scale < before1.scale + 0.001)) {
+		fprintf(stderr, "disable source: promoted sink geometry changed%c", 10);
+		return 1;
+	}
+	printf("ok   disabling the mirror source succeeded and promoted the sink%c", 10);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	int expect_heads = 1;
 	bool smoke = false;
+	bool mirror_cases = false;
+	bool disable_source = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--smoke") == 0) {
 			smoke = true;
+		} else if (strcmp(argv[i], "--mirror-cases") == 0) {
+			mirror_cases = true;
+		} else if (strcmp(argv[i], "--disable-source") == 0) {
+			disable_source = true;
 		} else if (strcmp(argv[i], "--expect-heads") == 0 && i + 1 < argc) {
 			expect_heads = atoi(argv[++i]);
 		}
@@ -755,6 +1014,17 @@ int main(int argc, char **argv)
 	}
 	printf("ok   advertised %d heads and done(serial=%u)\n",
 		state.head_count, state.serial);
+
+	if (mirror_cases) {
+		int rc = run_mirror_cases(display, &state);
+		wl_display_disconnect(display);
+		return rc;
+	}
+	if (disable_source) {
+		int rc = run_disable_source(display, &state);
+		wl_display_disconnect(display);
+		return rc;
+	}
 
 	uint32_t initial_serial = state.serial;
 	struct head_snap init0 = snap_head(&state, h0);
