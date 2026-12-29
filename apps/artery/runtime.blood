@@ -101,6 +101,8 @@ pub struct DrmOutputSlot {
     pub tearing_fail_strikes: u32 = 0u32
     pub tearing_disabled: bool = false
     pub presented_once: bool = false
+    /// Last night-light temperature programmed into this head's gamma LUT.
+    pub applied_gamma_temp: f64 = 6500.0
 }
 
 /// A newly hotplugged head whose scanout/first submission is transiently busy.
@@ -136,6 +138,13 @@ pub struct DrmSimConnectorModes {
     pub modes: Vec<vein.backend.DrmMode>
 }
 
+/// One gamma LUT submission recorded through the simulated DRM boundary.
+pub struct DrmSimGammaCall {
+    pub crtc_id: u32 = 0u32
+    pub lut_size: u32 = 0u32
+    pub lut: Vec<u16> = []
+}
+
 /// Deterministic DRM boundary used by hotplug tests. `kind` values:
 /// 1 = set_dpms, 2 = present_fb, 3 = present_dumb_region, 4 = add_fb.
 pub struct DrmSimState {
@@ -153,6 +162,8 @@ pub struct DrmSimState {
     pub connector_modes: Vec<DrmSimConnectorModes> = []
     pub output_config_fail_output_ids: Vec<u64> = []
     pub calls: Vec<DrmSimCall> = []
+    pub gamma_size: i32 = 16i32
+    pub gamma_calls: Vec<DrmSimGammaCall> = []
 }
 
 /// Per-frame flags for `build_drm_slot_frame` / `build_drm_output_frame`.
@@ -298,6 +309,7 @@ pub struct ArteryRuntime {
     pub surface_entered_outputs: Map<u64, Vec<u64>> = Map.new()
     pub surface_output_sync_cache: Map<u64, (u32, i32, u32, u64)> = Map.new()
     pub client_gamma_lut: Map<u64, Vec<u16>> = Map.new()
+    pub gamma_dirty_output_ids: Set<u64> = Set.new()
     pub pending_gamma_reads: Vec<PendingGammaRead> = []
     pub touch_clients: Map<u64, u64> = Map.new()
     pub touch_slot_targets: Map<u64, (u64, u64)> = Map.new()
@@ -343,7 +355,6 @@ pub struct ArteryRuntime {
     pub hw_cursor_ok: bool = false
     pub hw_cursor_warned: bool = false
     pub last_applied_dim: f64 = -1.0
-    pub last_applied_gamma_temp: f64 = 6500.0
     pub last_blanked_state: bool = false
     pub gamma_reapply_after_wake: bool = false
     pub drm_wake_retry_until_ms: u64 = 0
@@ -3746,6 +3757,39 @@ pub fn ArteryRuntime.drm_connector_modes(
         return []
     }
     d.connector_modes(connector_id)
+}
+
+pub fn ArteryRuntime.drm_get_gamma_size(
+    rt: ArteryRuntime,
+    d: vein.backend.DrmDevice,
+    crtc_id: u32,
+) -> i32 needs { vein.backend.VeinBackendSys } {
+    if rt.drm_sim.enabled {
+        return rt.drm_sim.gamma_size
+    }
+    d.get_gamma_size(crtc_id)
+}
+
+pub fn ArteryRuntime.drm_set_gamma_lut(
+    mut rt: ArteryRuntime,
+    d: vein.backend.DrmDevice,
+    crtc_id: u32,
+    rgb: [u16],
+    lut_size: u32,
+) -> i32 needs { vein.backend.VeinBackendSys } {
+    if rt.drm_sim.enabled {
+        let copy: Vec<u16> = []
+        for i in 0..rgb.len() {
+            copy.push(rgb[i])
+        }
+        rt.drm_sim.gamma_calls.push(DrmSimGammaCall {
+            crtc_id,
+            lut_size,
+            lut: move copy,
+        })
+        return 0i32
+    }
+    d.set_gamma_lut(crtc_id, rgb, lut_size)
 }
 
 pub fn ArteryRuntime.drm_present_fb(
@@ -7708,22 +7752,11 @@ priv fn ArteryRuntime.present_drm_gpu(
 }
 
 priv fn gamma_lut_is_identity(want_dim: f64, temp_k: f64) -> bool {
-    want_dim >= 0.999 && temp_k >= 6499.0 && temp_k <= 6501.0
+    artery.state.outputs.gamma_lut_is_identity(want_dim, temp_k)
 }
 
 priv fn kelvin_to_rgb_gains(kelvin: f64) -> (f64, f64, f64) {
-    let k: f64 = if kelvin < 1000.0 { 1000.0 } else if kelvin > 25000.0 { 25000.0 } else { kelvin }
-    if k <= 6500.0 {
-        let frac: f64 = (k - 1000.0) / 5500.0
-        let r: f64 = 1.0
-        let g: f64 = 0.25 + 0.75 * frac
-        let b: f64 = if k <= 1900.0 { 0.0 } else { (k - 1900.0) / 4600.0 }
-        return (r, g, b)
-    }
-    let cool: f64 = (k - 6500.0) / 18500.0
-    let r: f64 = 1.0 - 0.35 * cool
-    let g: f64 = 1.0 - 0.20 * cool
-    (r, g, 1.0)
+    artery.state.outputs.kelvin_to_rgb_gains(kelvin)
 }
 
 /// Non-blocking incremental step for one pending gamma fd.
@@ -7851,6 +7884,7 @@ pub fn ArteryRuntime.pump_gamma_reads(mut rt: ArteryRuntime, now_ms: u64) -> boo
             let n = pr.byte_len / 6u64
             let lut = gamma_planar_to_lut(pr.raw.view_of(), n)
             rt.client_gamma_lut.insert(pr.output_id, move lut)
+            rt.gamma_dirty_output_ids.insert(pr.output_id)
             let _ = artery.sys.ArterySys.fd_close(pr.fd)
             dirty = true
         } else if st == 0i32 {
@@ -8365,63 +8399,58 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
         let rsts = rt.handlers.output_mgmt.take_pending_gamma_resets()
         if !rsts.is_empty() {
             for ri in 0..rsts.len() {
-                let _ = rt.client_gamma_lut.remove(rsts[ri])
+                let reset_oid = rsts[ri]
+                let _ = rt.client_gamma_lut.remove(reset_oid)
+                rt.gamma_dirty_output_ids.insert(reset_oid)
             }
             gamma_dirty = true
         }
+        // Pending entries are per-head change notifications; `state.outputs` holds
+        // the authoritative requested temperature for each head.
+        let pending_gamma = std.mem.take(mut state.pending_drm_gamma)
+        let has_pending_gamma = !pending_gamma.is_empty()
         let want_dim = if state.lock_power.outputs_blanked { 1.0 } else { state.input.idle.current_dim }
         let dim_diff = if want_dim >= rt.last_applied_dim { want_dim - rt.last_applied_dim } else { rt.last_applied_dim - want_dim }
-        if gamma_dirty || state.pending_drm_gamma_temp.is_some() || dim_diff >= 0.005 {
-            if state.pending_drm_gamma_temp is .Some(temp_k) {
-                state.pending_drm_gamma_temp = .None
-                rt.last_applied_gamma_temp = temp_k
-            }
+        let gamma_ids_dirty = !rt.gamma_dirty_output_ids.is_empty()
+        if gamma_dirty || has_pending_gamma || gamma_ids_dirty || dim_diff >= 0.005 {
             rt.last_applied_dim = want_dim
-            let (rg0, gg0, bg0) = kelvin_to_rgb_gains(rt.last_applied_gamma_temp)
-            let rg = rg0 * want_dim
-            let gg = gg0 * want_dim
-            let bg = bg0 * want_dim
-            let empty_lut: [u16; 0] = []
+            let dim_stale = dim_diff >= 0.005
             for oi in 0..rt.drm_outputs.len() {
                 if !rt.drm_outputs[oi].dpms_on { continue }
                 let crtc = rt.drm_outputs[oi].crtc_id
+                let oname = rt.drm_outputs[oi].name.clone()
                 let oid = if rt.drm_outputs[oi].output_id != 0u64 { rt.drm_outputs[oi].output_id } else { oi + 1u64 }
-                let has_client = rt.client_gamma_lut.get_view(oid).is_some()
-                let identity_gains = gamma_lut_is_identity(want_dim, rt.last_applied_gamma_temp)
-                if !has_client && identity_gains {
-                    let _ = d.set_gamma_lut(crtc, empty_lut, 0u32)
+                let want_temp = state.outputs.gamma_temp_for(oname)
+                let temp_stale = rt.drm_outputs[oi].applied_gamma_temp != want_temp
+                let id_dirty = rt.gamma_dirty_output_ids.contains(oid)
+                if !dim_stale && !temp_stale && !id_dirty {
                     continue
                 }
+                let client_lut: Vec<u16> = []
+                let has_client_lut = false
                 if rt.client_gamma_lut.get_view(oid) is .Some(clut) {
-                    let n = clut.len() / 3u64
-                    if n > 1u64 {
-                        let out_lut: Vec<u16> = std.Vec.filled(n * 3u64, 0u16)
-                        for k in 0..n {
-                            let r_val = (clut[k * 3u64 + 0u64].to_f64() * rg).round()
-                            let g_val = (clut[k * 3u64 + 1u64].to_f64() * gg).round()
-                            let b_val = (clut[k * 3u64 + 2u64].to_f64() * bg).round()
-                            out_lut[k * 3u64 + 0u64] = std.num.clamp(r_val, 0.0, 65535.0).to_u16()
-                            out_lut[k * 3u64 + 1u64] = std.num.clamp(g_val, 0.0, 65535.0).to_u16()
-                            out_lut[k * 3u64 + 2u64] = std.num.clamp(b_val, 0.0, 65535.0).to_u16()
-                        }
-                        let _ = d.set_gamma_lut(crtc, out_lut.view_of(), n.to_u32())
+                    has_client_lut = true
+                    for ci in 0..clut.len() {
+                        client_lut.push(clut[ci])
                     }
+                }
+                let plan = if has_client_lut {
+                    artery.state.outputs.plan_gamma_output(want_temp, want_dim, client_lut.view_of(), 0i32)
                 } else {
-                    let gsz = d.get_gamma_size(crtc)
-                    if gsz > 1i32 && gsz <= 4096i32 {
-                        let n = gsz.to_u64()
-                        let lut: Vec<u16> = std.Vec.filled(n * 3u64, 0u16)
-                        let denom = (n - 1u64).to_f64()
-                        for k in 0..n {
-                            let frac = k.to_f64() / denom
-                            lut[k * 3u64 + 0u64] = (frac * rg * 65535.0).to_u16()
-                            lut[k * 3u64 + 1u64] = (frac * gg * 65535.0).to_u16()
-                            lut[k * 3u64 + 2u64] = (frac * bg * 65535.0).to_u16()
-                        }
-                        let _ = d.set_gamma_lut(crtc, lut.view_of(), n.to_u32())
+                    let gsz = rt.drm_get_gamma_size(d, crtc)
+                    artery.state.outputs.plan_gamma_output(want_temp, want_dim, [], gsz)
+                }
+                rt.drm_outputs[oi].applied_gamma_temp = want_temp
+                if plan.submit {
+                    if plan.bypass {
+                        let empty_lut: [u16; 0] = []
+                        let _ = rt.drm_set_gamma_lut(d, crtc, empty_lut, 0u32)
+                    } else {
+                        let _ = rt.drm_set_gamma_lut(d, crtc, plan.lut.view_of(), plan.lut_size)
                     }
                 }
             }
+            rt.gamma_dirty_output_ids = Set.new()
         }
     }
     rt.sync_drm_leases()

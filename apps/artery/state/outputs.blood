@@ -1057,6 +1057,142 @@ pub fn OutputManager.set_gamma_temp(mut r#self: OutputManager, kelvin: f64) -> f
     clamped
 }
 
+/// Clamped requested temperature for a named head; missing heads fall back to
+/// the manager default so hotplug races cannot leak another head's value.
+pub fn OutputManager.gamma_temp_for(r#self: OutputManager, name: str) -> f64 {
+    match r#self.find_index(name) {
+        .Some(i) => clamp_gamma_temp(r#self.list[i].gamma_temp),
+        .None => clamp_gamma_temp(r#self.gamma_temp),
+    }
+}
+
+/// Set one named head's requested gamma temperature without touching other heads.
+pub fn OutputManager.set_gamma_temp_for(
+    mut r#self: OutputManager,
+    name: str,
+    kelvin: f64,
+) -> Option<f64> {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let clamped = clamp_gamma_temp(kelvin)
+    r#self.list[idx].gamma_temp = clamped
+    .Some(clamped)
+}
+
+/// Exact temperature-to-RGB gain formula shared by every head.
+pub fn kelvin_to_rgb_gains(kelvin: f64) -> (f64, f64, f64) {
+    let k: f64 = if kelvin < 1000.0 { 1000.0 } else if kelvin > 25000.0 { 25000.0 } else { kelvin }
+    if k <= 6500.0 {
+        let frac: f64 = (k - 1000.0) / 5500.0
+        let r: f64 = 1.0
+        let g: f64 = 0.25 + 0.75 * frac
+        let b: f64 = if k <= 1900.0 { 0.0 } else { (k - 1900.0) / 4600.0 }
+        return (r, g, b)
+    }
+    let cool: f64 = (k - 6500.0) / 18500.0
+    let r: f64 = 1.0 - 0.35 * cool
+    let g: f64 = 1.0 - 0.20 * cool
+    (r, g, 1.0)
+}
+
+/// Per-head temperature gains multiplied by the global idle dim level.
+pub fn gamma_gains_for_output(temp_k: f64, dim: f64) -> (f64, f64, f64) {
+    let clamped = clamp_gamma_temp(temp_k)
+    let (r0, g0, b0) = kelvin_to_rgb_gains(clamped)
+    (r0 * dim, g0 * dim, b0 * dim)
+}
+
+pub fn gamma_lut_is_identity(want_dim: f64, temp_k: f64) -> bool {
+    want_dim >= 0.999 && temp_k >= 6499.0 && temp_k <= 6501.0
+}
+
+pub fn gamma_ramp_lut(n: u64, r_gain: f64, g_gain: f64, b_gain: f64) -> Vec<u16> {
+    let lut: Vec<u16> = std.Vec.filled(n * 3u64, 0u16)
+    if n > 1u64 {
+        let denom = (n - 1u64).to_f64()
+        for k in 0..n {
+            let frac = k.to_f64() / denom
+            lut[k * 3u64 + 0u64] = (frac * r_gain * 65535.0).to_u16()
+            lut[k * 3u64 + 1u64] = (frac * g_gain * 65535.0).to_u16()
+            lut[k * 3u64 + 2u64] = (frac * b_gain * 65535.0).to_u16()
+        }
+    }
+    lut
+}
+
+/// Multiply a client-provided interleaved RGB table by this head's night-light
+/// and idle-dim gains instead of replacing it.
+pub fn gamma_scale_client_lut(
+    client: [u16],
+    n: u64,
+    r_gain: f64,
+    g_gain: f64,
+    b_gain: f64,
+) -> Vec<u16> {
+    let out_lut: Vec<u16> = std.Vec.filled(n * 3u64, 0u16)
+    for k in 0..n {
+        let r_val = (client[k * 3u64 + 0u64].to_f64() * r_gain).round()
+        let g_val = (client[k * 3u64 + 1u64].to_f64() * g_gain).round()
+        let b_val = (client[k * 3u64 + 2u64].to_f64() * b_gain).round()
+        out_lut[k * 3u64 + 0u64] = std.num.clamp(r_val, 0.0, 65535.0).to_u16()
+        out_lut[k * 3u64 + 1u64] = std.num.clamp(g_val, 0.0, 65535.0).to_u16()
+        out_lut[k * 3u64 + 2u64] = std.num.clamp(b_val, 0.0, 65535.0).to_u16()
+    }
+    out_lut
+}
+
+/// Pure lookup-table plan for one head: per-head temperature gains, optional
+/// client table scaling, identity bypass, or hardware-size ramp.
+pub struct GammaHeadPlan {
+    pub temp_k: f64 = 6500.0
+    pub r_gain: f64 = 1.0
+    pub g_gain: f64 = 1.0
+    pub b_gain: f64 = 1.0
+    pub submit: bool = false
+    pub bypass: bool = false
+    pub lut: Vec<u16> = []
+    pub lut_size: u32 = 0u32
+}
+
+pub fn plan_gamma_output(
+    temp_k: f64,
+    want_dim: f64,
+    client_lut: [u16],
+    gamma_size: i32,
+) -> GammaHeadPlan {
+    let plan = GammaHeadPlan { temp_k: clamp_gamma_temp(temp_k) }
+    let (rg, gg, bg) = gamma_gains_for_output(plan.temp_k, want_dim)
+    plan.r_gain = rg
+    plan.g_gain = gg
+    plan.b_gain = bg
+    if !client_lut.is_empty() {
+        let n = client_lut.len() / 3u64
+        if n > 1u64 {
+            plan.submit = true
+            plan.bypass = false
+            plan.lut = gamma_scale_client_lut(client_lut, n, rg, gg, bg)
+            plan.lut_size = n.to_u32()
+        }
+        return plan
+    }
+    if gamma_lut_is_identity(want_dim, plan.temp_k) {
+        plan.submit = true
+        plan.bypass = true
+        plan.lut_size = 0u32
+        return plan
+    }
+    if gamma_size > 1i32 && gamma_size <= 4096i32 {
+        let n = gamma_size.to_u64()
+        plan.submit = true
+        plan.bypass = false
+        plan.lut = gamma_ramp_lut(n, rg, gg, bg)
+        plan.lut_size = n.to_u32()
+    }
+    plan
+}
+
 pub fn OutputManager.find_index(r#self: OutputManager, name: str) -> Option<u64> {
     for i in 0..r#self.list.len() {
         if r#self.list[i].name == name {
