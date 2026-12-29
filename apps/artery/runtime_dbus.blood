@@ -248,6 +248,8 @@ pub struct DbusRuntimeState {
     // Screenshot reap bookkeeping
     pub screenshots_reaped_ms: u64 = 0u64
     pub next_screenshot_seq: u64 = 1u64
+    /// Handle to the single in-flight async screenshot job (0 = none).
+    pub pending_screenshot: u64 = 0u64
 
     // System D-Bus (logind, UPower, power-profiles-daemon, NetworkManager, BlueZ)
     pub sys_conn: Option<artery_dbus.DbusConn> = .None
@@ -1550,6 +1552,9 @@ pub fn check_input_capture_key(
 /// Propagate session lock state to RemoteDesktop/ScreenCast and InputCapture portals,
 /// deactivating and disabling any active capture when locked.
 pub fn set_portals_locked(mut d: DbusRuntimeState, locked: bool) needs { vein.backend.VeinBackendSys } {
+    if locked && d.pending_screenshot != 0u64 {
+        let _ = artery.services.screenshot_job_request_cancel(d.pending_screenshot)
+    }
     d.rd_portal.set_locked(locked)
     let (deact_opt, disabled) = d.input_capture.set_locked(locked)
     if deact_opt is .Some(deact) {
@@ -1682,6 +1687,10 @@ pub fn cleanup_dbus_resources(mut d: DbusRuntimeState) needs { artery_dbus.Arter
     d.tray_menu_open = Set.new<str>()
     d.tray_menu_generations = Map.new<str, u64>()
     d.tray_menu_positions = Map.new<str, TrayMenuPosition>()
+    if d.pending_screenshot != 0u64 {
+        let _ = artery.services.screenshot_job_shutdown(d.pending_screenshot)
+        d.pending_screenshot = 0u64
+    }
     close_system_bus(mut d)
 }
 
@@ -1918,7 +1927,7 @@ pub fn poll_dbus(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     now_ms: u64,
-) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, std.sys.Env, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.sys.Threads, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, std.sys.Env, std.sys.Fs } {
     sync_portal_live_and_lock(mut rt, state)
 
     // Poll EIS socketpairs (sender injections + receiver disconnect cleanup).
@@ -1991,6 +2000,11 @@ pub fn poll_dbus(
                 handle_tray_reply(mut rt, mut state, dc, mut msg, now_ms)
             }
         }
+    }
+
+    // Resolve completed (or cancelled) async Screenshot jobs and reply once.
+    let _ = provide { std.mem.Arena } {
+        poll_screenshot_completions(mut rt.dbus_state, dc)
     }
 
     // Resolve deferred MPRIS file:// cover art (filesystem leaf) and broadcast.
@@ -2269,7 +2283,7 @@ priv fn handle_method_call(
     dc: artery_dbus.DbusConn,
     mut msg: artery_dbus.DbusMessage,
     now_ms: u64,
-) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, artery.sys.ArterySys, std.sys.Threads, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     defer close_msg_fds(msg)
 
     if msg.iface == "org.freedesktop.DBus.Peer" {
@@ -2570,6 +2584,15 @@ priv fn handle_portal_request_close(
     // 1. Release Inhibit hold matching req_path.
     let _ = release_inhibits_by_req_path(mut rt.dbus_state, mut state, rpath, msg.sender, is_fe)
 
+    // 1b. Cancel a pending Screenshot job matching req_path (only caller or frontend).
+    if rt.dbus_state.pending_screenshot != 0u64 {
+        if artery.services.screenshot_job_meta(rt.dbus_state.pending_screenshot) is .Some(meta) {
+            if meta.req_path == rpath && portal_owner_matches(meta.sender, msg.sender, is_fe) {
+                let _ = artery.services.screenshot_job_request_cancel(rt.dbus_state.pending_screenshot)
+            }
+        }
+    }
+
     // 2. Cancel pending ScreenCast pick matching req_path (only when owned by caller or frontend).
     if rt.dbus_state.pending_pick is .Some(pk) {
         if pk.req_path == rpath && portal_owner_matches(pk.sender, msg.sender, is_fe) {
@@ -2740,6 +2763,13 @@ priv fn cleanup_departed_portal_sessions(
     }
 
     let replies: Vec<(str, u32)> = []
+
+    // Cancel any pending portal Screenshot job owned by the departed peer; reply FAILED once.
+    if d.pending_screenshot != 0u64 {
+        if artery.services.screenshot_job_cancel_for_departed(d.pending_screenshot, old_owner) is .Some(pair) {
+            replies.push(pair)
+        }
+    }
 
     // Cancel pending ScreenCast source pick owned by the departed peer or dropped session.
     if d.pending_pick is .Some(pk) {
@@ -7779,12 +7809,58 @@ pub fn reap_old_screenshots() needs { std.sys.Env, std.sys.Fs, artery.sys.Artery
     }
 }
 
+/// Poll the single bounded Screenshot job slot and send the portal reply once
+/// when the worker succeeds, fails, or is cancelled.
+priv fn poll_screenshot_completions(
+    mut d: DbusRuntimeState,
+    dc: artery_dbus.DbusConn,
+) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.mem.Arena } {
+    let box = d.pending_screenshot
+    if box == 0u64 { return }
+    match artery.services.screenshot_job_poll(box) {
+        .Idle => { d.pending_screenshot = 0u64 }
+        .Pending => {}
+        .JoinedSilent => { d.pending_screenshot = 0u64 }
+        .ReplyCancelledPending { sender, serial } => {
+            artery.sys.log_err("portal screenshot: cancelled while encoding or writing")
+            reply_portal_result_raw(dc, sender, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+        .ReplyCancelledFinished { sender, serial } => {
+            d.pending_screenshot = 0u64
+            artery.sys.log_err("portal screenshot: cancelled; partial output removed")
+            reply_portal_result_raw(dc, sender, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+        .ReplyFinished { outcome, sender, serial, path } => {
+            d.pending_screenshot = 0u64
+            match outcome {
+                .Ok => {
+                    let results = artery_dbus.TlvEncoder.new()
+                    push_dict_str(mut results, "uri", artery_ipc.file_url(path))
+                    reply_portal_result_raw(dc, sender, serial, artery.services.PORTAL_RESPONSE_SUCCESS, results)
+                }
+                .EncodeFailed => {
+                    artery.sys.log_err("portal screenshot: PNG encode failed")
+                    reply_portal_result_raw(dc, sender, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+                }
+                .WriteFailed { rc } => {
+                    artery.sys.log_err("portal screenshot: failed to write $path (rc=$rc)")
+                    reply_portal_result_raw(dc, sender, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+                }
+                .Cancelled => {
+                    artery.sys.log_err("portal screenshot: worker cancelled")
+                    reply_portal_result_raw(dc, sender, serial, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+                }
+            }
+        }
+    }
+}
+
 priv fn handle_portal_screenshot(
     mut rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
     dc: artery_dbus.DbusConn,
     mut msg: artery_dbus.DbusMessage,
-) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
+) needs { artery_dbus.ArteryDbusSys, artery.sys.ArterySys, std.sys.Threads, vein.render.VeinRenderSys, std.mem.Arena, std.sys.Env, std.sys.Fs } {
     if !is_authorized_portal_frontend(mut rt, dc, msg.sender) {
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
@@ -7796,7 +7872,7 @@ priv fn handle_portal_screenshot(
 
     // Parse (o handle, s app_id, s parent_window, a{sv} options); reject interactive = true.
     let d = artery_dbus.TlvDecoder.new(std.mem.take(mut msg.body))
-    let _req = tlv_read_str(mut d) ?? ""
+    let req_path = tlv_read_str(mut d) ?? ""
     let _app_id = tlv_read_str(mut d) ?? ""
     let _parent = tlv_read_str(mut d) ?? ""
     let interactive = false
@@ -7821,6 +7897,13 @@ priv fn handle_portal_screenshot(
     // or headless without explicit debug override.
     if is_locked_any(rt, state) || (rt.shell_surface_id == 0u64 && !rt.dbus_state.unsafe_no_consent) {
         artery.sys.log_err("portal screenshot: refusing while locked or headless without consent override")
+        reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        return
+    }
+    // Bounded work: at most one encode/write job may be in flight. Reject before
+    // touching the GPU when the previous request is still being encoded/written.
+    if rt.dbus_state.pending_screenshot != 0u64 {
+        artery.sys.log_err("portal screenshot: busy (previous job still active)")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
         return
     }
@@ -7856,20 +7939,6 @@ priv fn handle_portal_screenshot(
         0i32,
     )
 
-    let png = try {
-        image.png_encode(image.Image {
-            w,
-            h,
-            pixels: move rgba,
-        })?
-    } catch {
-        _ => {
-            artery.sys.log_err("portal screenshot: PNG encode failed")
-            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
-            return
-        }
-    }
-
     let .Some(dir) = screenshot_dir() else {
         artery.sys.log_err("portal screenshot: XDG_RUNTIME_DIR is unset or invalid")
         reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
@@ -7886,16 +7955,36 @@ priv fn handle_portal_screenshot(
     let pid = artery.sys.ArterySys.getpid()
     let ts = artery.sys.ArterySys.monotonic_ns()
     let path = "$dir/artery-portal-shot-${pid}-${seq}-${ts}.png"
-    let rc = artery.sys.write_file_exclusive(path, png.view_of())
-    if rc != 0i32 {
-        artery.sys.log_err("portal screenshot: failed to write $path (rc=$rc)")
-        reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
-        return
-    }
 
-    let results = artery_dbus.TlvEncoder.new()
-    push_dict_str(mut results, "uri", artery_ipc.file_url(path))
-    reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_SUCCESS, results)
+    // Hand owned, already-redacted RGBA pixels to the bounded async worker.
+    let spec = artery.services.ScreenshotJobSpec {
+        width: w,
+        height: h,
+        pixels: move rgba,
+        path: path.clone(),
+        sender: msg.sender.clone(),
+        serial: msg.serial,
+        req_path: req_path.clone(),
+        hold_fd: -1i32,
+        hold_stage: artery.services.SCREENSHOT_JOB_HOLD_NONE,
+    }
+    match artery.services.screenshot_job_start(rt.dbus_state.pending_screenshot, move spec) {
+        .Started { box } => {
+            rt.dbus_state.pending_screenshot = box
+        }
+        .Busy => {
+            artery.sys.log_err("portal screenshot: busy (previous job still active)")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+        .SpawnFailed => {
+            artery.sys.log_err("portal screenshot: failed to start encode worker")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+        .BoxFailed => {
+            artery.sys.log_err("portal screenshot: failed to register encode job")
+            reply_portal_result(dc, msg, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

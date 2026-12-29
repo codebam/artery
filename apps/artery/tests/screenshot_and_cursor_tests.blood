@@ -3,6 +3,581 @@
 /// and ScreenCast cursor metadata position/visibility/mode gating.
 namespace artery.tests
 
+priv fn shot_job_make_dir(prefix: str) -> str needs { artery.sys.ArterySys, std.sys.Fs } {
+    let base = "/tmp/${prefix}-${artery.sys.ArterySys.getpid()}-${artery.sys.ArterySys.monotonic_ns()}"
+    let _ = try { std.sys.Fs.create_dir_mode(base, 0o700u32)?; true } catch { std.sys.IoError { .. } => false }
+    base
+}
+
+priv fn shot_close_fd(fd: i32) needs { artery.sys.ArterySys } {
+    let _ = artery.sys.ArterySys.fd_close(fd)
+}
+
+priv fn shot_job_cleanup_box(box: u64) needs { artery.sys.ArterySys } {
+    let _ = artery.services.screenshot_job_shutdown(box)
+}
+
+/// 8x4 BGRA fixture with an opaque black redacted block, matching the
+/// compositor's pre-handoff BGRA->RGBA conversion.
+priv fn shot_job_fixture_rgba() -> Vec<u8> needs { artery.sys.ArterySys } {
+    let w: u32 = 8u32
+    let h: u32 = 4u32
+    let total = 128u64
+    let bgra: Vec<u8> = std.Vec.filled(total, 0u8)
+    for i in 0..32u64 {
+        let o = i * 4u64
+        bgra[o] = 1u8
+        bgra[o + 1u64] = 2u8
+        bgra[o + 2u64] = 3u8
+        bgra[o + 3u64] = 255u8
+    }
+    // (0,0) BGRA (10,20,30,255) -> RGBA (30,20,10,255)
+    bgra[0] = 10u8; bgra[1] = 20u8; bgra[2] = 30u8; bgra[3] = 255u8
+    // (1,0) BGRA (40,50,60,255) -> RGBA (60,50,40,255)
+    bgra[4] = 40u8; bgra[5] = 50u8; bgra[6] = 60u8; bgra[7] = 255u8
+    // (2,1) BGRA (70,80,90,255) -> RGBA (90,80,70,255)
+    bgra[40] = 70u8; bgra[41] = 80u8; bgra[42] = 90u8; bgra[43] = 255u8
+    // Redacted private region x=4..6, y=1..2 stays solid opaque black.
+    for y in 1u64..3u64 {
+        for x in 4u64..7u64 {
+            let o = (y * 8u64 + x) * 4u64
+            bgra[o] = 0u8; bgra[o + 1u64] = 0u8; bgra[o + 2u64] = 0u8; bgra[o + 3u64] = 255u8
+        }
+    }
+    // (7,3) BGRA (100,110,120,255) -> RGBA (120,110,100,255)
+    bgra[124] = 100u8; bgra[125] = 110u8; bgra[126] = 120u8; bgra[127] = 255u8
+    let rgba: Vec<u8> = std.Vec.filled(total, 0u8)
+    artery.sys.ArterySys.rgba_to_bgra_region(
+        mut rgba.slice_mut(0u64, total),
+        total,
+        8i32,
+        4i32,
+        bgra.view_of(),
+        total,
+        0i32,
+        0i32,
+        8i32,
+        4i32,
+        0i32,
+    )
+    rgba
+}
+
+priv fn shot_job_wait_reply(box: u64) -> Option<artery.services.ScreenshotJobPoll> needs { artery.sys.ArterySys } {
+    let deadline = artery.sys.ArterySys.monotonic_ns() + 10_000_000_000u64
+    loop {
+        let ev = artery.services.screenshot_job_poll(box)
+        match ev {
+            .Pending => {
+                if artery.sys.ArterySys.monotonic_ns() >= deadline { return .None }
+                artery.sys.ArterySys.sleep_ms(1u32)
+            }
+            other => return .Some(other)
+        }
+    }
+}
+
+priv fn shot_job_wait_exists(path: str) -> bool needs { artery.sys.ArterySys, std.sys.Fs } {
+    let deadline = artery.sys.ArterySys.monotonic_ns() + 5_000_000_000u64
+    while artery.sys.ArterySys.monotonic_ns() < deadline {
+        if shot_exists(path) { return true }
+        artery.sys.ArterySys.sleep_ms(1u32)
+    }
+    false
+}
+
+priv fn shot_job_wait_joined(box: u64) -> bool needs { artery.sys.ArterySys } {
+    let deadline = artery.sys.ArterySys.monotonic_ns() + 10_000_000_000u64
+    loop {
+        match artery.services.screenshot_job_poll(box) {
+            .Pending => {
+                if artery.sys.ArterySys.monotonic_ns() >= deadline { return false }
+                artery.sys.ArterySys.sleep_ms(1u32)
+            }
+            .JoinedSilent | .Idle => return true
+            _ => return false
+        }
+    }
+}
+
+test "screenshot job completes async, decodes RGBA with redaction, and replies once" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs, std.sys.Threads.Live } {
+        let base = shot_job_make_dir("artery job? %#")
+        defer shot_remove_tree(base)
+        let path = "$base/artery-portal-shot-fixture.png"
+        let pixels = shot_job_fixture_rgba()
+        let spec = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels,
+            path: path.clone(),
+            sender: ":1.7",
+            serial: 42u32,
+            req_path: "/req/shot-1",
+        }
+        match artery.services.screenshot_job_start(0u64, move spec) {
+            .Started { box } => {
+                let got = shot_job_wait_reply(box)
+                let .Some(ev) = got else { assert false; return }
+                match ev {
+                    .ReplyFinished { outcome, sender, serial, path: got_path } => {
+                        assert outcome == artery.services.ScreenshotJobOutcome.Ok
+                        assert sender == ":1.7"
+                        assert serial == 42u32
+                        assert got_path == path
+                    }
+                    _ => { assert false; return }
+                }
+                assert shot_exists(path)
+                let st = std.sys.Fs.lstat(path)?
+                assert (st.mode & 0o7777u16) == 0o600u16
+                let png_bytes = std.sys.Fs.read(path)?
+                let decoded = image.png_decode(png_bytes.view_of(), image.Caps.default(), image.PngConversion.Libpng)?
+                assert decoded.w == 8u32 && decoded.h == 4u32
+                assert decoded.pixels.len() == 128u64
+                let px = decoded.pixels
+                // BGRA framebuffer -> RGBA output (channels swapped, alpha 255).
+                assert px[0] == 30u8 && px[1] == 20u8 && px[2] == 10u8 && px[3] == 255u8
+                assert px[4] == 60u8 && px[5] == 50u8 && px[6] == 40u8 && px[7] == 255u8
+                assert px[40] == 90u8 && px[41] == 80u8 && px[42] == 70u8 && px[43] == 255u8
+                // Redacted private region stays solid opaque black.
+                assert px[84] == 0u8 && px[85] == 0u8 && px[86] == 0u8 && px[87] == 255u8
+                assert px[124] == 120u8 && px[125] == 110u8 && px[126] == 100u8 && px[127] == 255u8
+                // Reply once: the single slot is empty afterwards.
+                assert artery.services.screenshot_job_poll(box) is .Idle
+                let uri = artery_ipc.file_url(path)
+                assert uri.starts_with("file:///tmp/artery%20job%3F%20%25%23-")
+                assert uri.contains("%20")
+                assert uri.contains("%25")
+                assert uri.contains("%23")
+                assert uri.contains("%3F")
+                assert uri.ends_with(".png")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "screenshot job holds encoder/writer pending, enforces busy, and shows loop progress before release" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs, std.sys.Threads.Live } {
+        let base = shot_job_make_dir("artery-job-hold")
+        defer shot_remove_tree(base)
+        let hold = match artery.sys.create_pipe() {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        defer shot_close_fd(hold.a)
+        defer shot_close_fd(hold.b)
+        let path = "$base/held.png"
+        let pixels = shot_job_fixture_rgba()
+        let spec = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels,
+            path: path.clone(),
+            sender: ":1.21",
+            serial: 7u32,
+            req_path: "/req/held",
+            hold_fd: hold.a,
+            hold_stage: artery.services.SCREENSHOT_JOB_HOLD_BEFORE_ENCODE,
+        }
+        match artery.services.screenshot_job_start(0u64, move spec) {
+            .Started { box } => {
+                defer shot_job_cleanup_box(box)
+                assert artery.services.screenshot_job_active(box)
+                let meta = artery.services.screenshot_job_meta(box)
+                let .Some(m) = meta else { assert false; return }
+                assert m.sender == ":1.21" && m.serial == 7u32 && m.req_path == "/req/held"
+
+                // A concurrent request while the slot is occupied is rejected as busy.
+                let busy_path = "$base/busy.png"
+                let pixels2 = shot_job_fixture_rgba()
+                let spec2 = artery.services.ScreenshotJobSpec {
+                    width: 8u32,
+                    height: 4u32,
+                    pixels: move pixels2,
+                    path: busy_path.clone(),
+                    sender: ":1.22",
+                    serial: 8u32,
+                    req_path: "/req/busy",
+                }
+                assert artery.services.screenshot_job_start(box, move spec2) is .Busy
+                assert !shot_exists(busy_path)
+
+                // The frame loop keeps making progress while the encoder is held pending.
+                let progress: u64 = 0u64
+                for _ in 0..5u64 {
+                    assert artery.services.screenshot_job_poll(box) is .Pending
+                    progress += 1u64
+                    artery.sys.ArterySys.sleep_ms(1u32)
+                }
+                assert progress == 5u64
+                assert !shot_exists(path)
+
+                // Release the held encoder; completion arrives asynchronously.
+                let one: Vec<u8> = [1u8]
+                assert artery.sys.ArterySys.fd_write(hold.b, one.view_of(), 1u64) == 1i64
+                let got = shot_job_wait_reply(box)
+                let .Some(ev) = got else { assert false; return }
+                match ev {
+                    .ReplyFinished { outcome, .. } => {
+                        assert outcome == artery.services.ScreenshotJobOutcome.Ok
+                    }
+                    _ => { assert false; return }
+                }
+                assert shot_exists(path)
+                assert artery.services.screenshot_job_poll(box) is .Idle
+            }
+            _ => assert false
+        }
+
+        // Hold the writer pending after encoding; loop progress continues before release.
+        let path2 = "$base/held-writer.png"
+        let pixels_w = shot_job_fixture_rgba()
+        let spec_w = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels_w,
+            path: path2.clone(),
+            sender: ":1.23",
+            serial: 9u32,
+            req_path: "/req/held-writer",
+            hold_fd: hold.a,
+            hold_stage: artery.services.SCREENSHOT_JOB_HOLD_AFTER_ENCODE,
+        }
+        match artery.services.screenshot_job_start(0u64, move spec_w) {
+            .Started { box } => {
+                defer shot_job_cleanup_box(box)
+                let progress_w: u64 = 0u64
+                for _ in 0..3u64 {
+                    assert artery.services.screenshot_job_poll(box) is .Pending
+                    progress_w += 1u64
+                    artery.sys.ArterySys.sleep_ms(1u32)
+                }
+                assert progress_w == 3u64
+                assert !shot_exists(path2)
+                let one: Vec<u8> = [1u8]
+                assert artery.sys.ArterySys.fd_write(hold.b, one.view_of(), 1u64) == 1i64
+                let got = shot_job_wait_reply(box)
+                let .Some(ev) = got else { assert false; return }
+                match ev {
+                    .ReplyFinished { outcome, .. } => {
+                        assert outcome == artery.services.ScreenshotJobOutcome.Ok
+                    }
+                    _ => { assert false; return }
+                }
+                assert shot_exists(path2)
+                assert artery.services.screenshot_job_poll(box) is .Idle
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "screenshot job failure leaves existing file untouched and no partial files" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs, std.sys.Threads.Live } {
+        let base = shot_job_make_dir("artery-job-fail")
+        defer shot_remove_tree(base)
+
+        // Encode failure from a malformed pixel buffer: no file is created.
+        let enc_path = "$base/encode-failed.png"
+        let bad_pixels: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        let bad_spec = artery.services.ScreenshotJobSpec {
+            width: 4u32,
+            height: 4u32,
+            pixels: move bad_pixels,
+            path: enc_path.clone(),
+            sender: ":1.31",
+            serial: 11u32,
+            req_path: "/req/bad-encode",
+        }
+        match artery.services.screenshot_job_start(0u64, move bad_spec) {
+            .Started { box } => {
+                let got = shot_job_wait_reply(box)
+                let .Some(ev) = got else { assert false; return }
+                match ev {
+                    .ReplyFinished { outcome, .. } => {
+                        assert outcome == artery.services.ScreenshotJobOutcome.EncodeFailed
+                    }
+                    _ => { assert false; return }
+                }
+                assert !shot_exists(enc_path)
+                assert artery.services.screenshot_job_poll(box) is .Idle
+            }
+            _ => assert false
+        }
+
+        // Write failure (O_EXCL existing destination): original file stays intact,
+        // and the directory holds no partial output from the failed job.
+        let wr_path = "$base/existing.png"
+        assert shot_write(wr_path, "keep")
+        let pixels = shot_job_fixture_rgba()
+        let wr_spec = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels,
+            path: wr_path.clone(),
+            sender: ":1.32",
+            serial: 12u32,
+            req_path: "/req/existing",
+        }
+        match artery.services.screenshot_job_start(0u64, move wr_spec) {
+            .Started { box } => {
+                let got = shot_job_wait_reply(box)
+                let .Some(ev) = got else { assert false; return }
+                match ev {
+                    .ReplyFinished { outcome, .. } => {
+                        match outcome {
+                            .WriteFailed { rc } => assert rc != 0i32
+                            _ => assert false
+                        }
+                    }
+                    _ => { assert false; return }
+                }
+                assert shot_exists(wr_path)
+                assert std.sys.Fs.read_text(wr_path)? == "keep"
+                let entries = std.sys.Fs.list(base)?
+                assert entries.len() == 1u64
+                assert entries[0].name == "existing.png"
+                assert artery.services.screenshot_job_poll(box) is .Idle
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "screenshot job cancellation cleanup covers lock, request cancel, departed sender, and no partial files" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs, std.sys.Threads.Live, vein.backend.VeinBackendSys } {
+        let base = shot_job_make_dir("artery-job-cancel")
+        defer shot_remove_tree(base)
+
+        // Lock cancellation: wait until the post-write hold has created the file,
+        // then propagate lock through set_portals_locked and verify reply-once cleanup.
+        let hold1 = match artery.sys.create_pipe() {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        defer shot_close_fd(hold1.a)
+        defer shot_close_fd(hold1.b)
+        let lock_path = "$base/lock-cancel.png"
+        let pixels1 = shot_job_fixture_rgba()
+        let lock_spec = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels1,
+            path: lock_path.clone(),
+            sender: ":1.31",
+            serial: 9u32,
+            req_path: "/req/lock-1",
+            hold_fd: hold1.a,
+            hold_stage: artery.services.SCREENSHOT_JOB_HOLD_AFTER_WRITE,
+        }
+        match artery.services.screenshot_job_start(0u64, move lock_spec) {
+            .Started { box } => {
+                defer shot_job_cleanup_box(box)
+                assert shot_job_wait_exists(lock_path)
+                assert artery.services.screenshot_job_poll(box) is .Pending
+                let d = artery.runtime_dbus.DbusRuntimeState.new()
+                d.pending_screenshot = box
+                artery.runtime_dbus.set_portals_locked(mut d, true)
+                let reply_kind = match artery.services.screenshot_job_poll(box) {
+                    .ReplyCancelledPending { sender, serial } => {
+                        assert sender == ":1.31" && serial == 9u32
+                        1i32
+                    }
+                    .ReplyCancelledFinished { sender, serial } => {
+                        assert sender == ":1.31" && serial == 9u32
+                        2i32
+                    }
+                    _ => 0i32
+                }
+                assert reply_kind != 0i32
+                assert !shot_exists(lock_path)
+                if reply_kind == 1i32 {
+                    assert shot_job_wait_joined(box)
+                    assert artery.services.screenshot_job_poll(box) is .Idle
+                } else {
+                    assert artery.services.screenshot_job_poll(box) is .Idle
+                }
+                d.pending_screenshot = 0u64
+            }
+            _ => assert false
+        }
+
+        // Request cancellation: matching meta + request_cancel is idempotent, replies once,
+        // removes the output, and leaves the single slot reusable.
+        let hold2 = match artery.sys.create_pipe() {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        defer shot_close_fd(hold2.a)
+        defer shot_close_fd(hold2.b)
+        let close_path = "$base/request-cancel.png"
+        let pixels2 = shot_job_fixture_rgba()
+        let close_spec = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels2,
+            path: close_path.clone(),
+            sender: ":1.41",
+            serial: 10u32,
+            req_path: "/req/close-2",
+            hold_fd: hold2.a,
+            hold_stage: artery.services.SCREENSHOT_JOB_HOLD_AFTER_WRITE,
+        }
+        match artery.services.screenshot_job_start(0u64, move close_spec) {
+            .Started { box } => {
+                defer shot_job_cleanup_box(box)
+                assert shot_job_wait_exists(close_path)
+                let meta = artery.services.screenshot_job_meta(box)
+                let .Some(m) = meta else { assert false; return }
+                assert m.req_path == "/req/close-2" && m.sender == ":1.41" && m.serial == 10u32
+                assert artery.services.screenshot_job_request_cancel(box)
+                assert !artery.services.screenshot_job_request_cancel(box)
+                let reply_kind = match artery.services.screenshot_job_poll(box) {
+                    .ReplyCancelledPending { sender, serial } => {
+                        assert sender == ":1.41" && serial == 10u32
+                        1i32
+                    }
+                    .ReplyCancelledFinished { sender, serial } => {
+                        assert sender == ":1.41" && serial == 10u32
+                        2i32
+                    }
+                    _ => 0i32
+                }
+                assert reply_kind != 0i32
+                assert !shot_exists(close_path)
+                if reply_kind == 1i32 {
+                    assert shot_job_wait_joined(box)
+                    assert artery.services.screenshot_job_poll(box) is .Idle
+                } else {
+                    assert artery.services.screenshot_job_poll(box) is .Idle
+                }
+            }
+            _ => assert false
+        }
+
+        // Departed sender: only the owner can cancel, and the caller owns the single reply.
+        let hold3 = match artery.sys.create_pipe() {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        defer shot_close_fd(hold3.a)
+        defer shot_close_fd(hold3.b)
+        let dep_path = "$base/departed-cancel.png"
+        let pixels3 = shot_job_fixture_rgba()
+        let dep_spec = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels3,
+            path: dep_path.clone(),
+            sender: ":1.51",
+            serial: 13u32,
+            req_path: "/req/departed-3",
+            hold_fd: hold3.a,
+            hold_stage: artery.services.SCREENSHOT_JOB_HOLD_BEFORE_ENCODE,
+        }
+        match artery.services.screenshot_job_start(0u64, move dep_spec) {
+            .Started { box } => {
+                defer shot_job_cleanup_box(box)
+                assert artery.services.screenshot_job_cancel_for_departed(box, ":1.99") is .None
+                match artery.services.screenshot_job_cancel_for_departed(box, ":1.51") {
+                    .Some((sender, serial)) => {
+                        assert sender == ":1.51" && serial == 13u32
+                    }
+                    .None => { assert false; return }
+                }
+                assert artery.services.screenshot_job_cancel_for_departed(box, ":1.51") is .None
+                assert shot_job_wait_joined(box)
+                assert !shot_exists(dep_path)
+                assert artery.services.screenshot_job_poll(box) is .Idle
+            }
+            _ => assert false
+        }
+
+        let entries = std.sys.Fs.list(base)?
+        assert entries.len() == 0u64
+    }
+}
+
+test "screenshot job shutdown joins pending worker and removes written files" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs, std.sys.Threads.Live, artery_dbus.ArteryDbusSys, vein.backend.VeinBackendSys } {
+        let base = shot_job_make_dir("artery-job-shutdown")
+        defer shot_remove_tree(base)
+
+        // Direct job shutdown after the worker has already written the file.
+        let hold1 = match artery.sys.create_pipe() {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        defer shot_close_fd(hold1.a)
+        defer shot_close_fd(hold1.b)
+        let path1 = "$base/shutdown-written.png"
+        let pixels1 = shot_job_fixture_rgba()
+        let spec1 = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels1,
+            path: path1.clone(),
+            sender: ":1.61",
+            serial: 14u32,
+            req_path: "/req/shutdown-1",
+            hold_fd: hold1.a,
+            hold_stage: artery.services.SCREENSHOT_JOB_HOLD_AFTER_WRITE,
+        }
+        match artery.services.screenshot_job_start(0u64, move spec1) {
+            .Started { box } => {
+                assert shot_job_wait_exists(path1)
+                assert artery.services.screenshot_job_shutdown(box)
+                assert !shot_exists(path1)
+                assert artery.services.screenshot_job_poll(box) is .Idle
+                assert !artery.services.screenshot_job_shutdown(box)
+            }
+            _ => assert false
+        }
+
+        // cleanup_dbus_resources shutdown hook cancels and joins a held encoder.
+        let hold2 = match artery.sys.create_pipe() {
+            .Ok(p) => p
+            .Err(_) => { assert false; return }
+        }
+        defer shot_close_fd(hold2.a)
+        defer shot_close_fd(hold2.b)
+        let path2 = "$base/shutdown-held.png"
+        let pixels2 = shot_job_fixture_rgba()
+        let spec2 = artery.services.ScreenshotJobSpec {
+            width: 8u32,
+            height: 4u32,
+            pixels: move pixels2,
+            path: path2.clone(),
+            sender: ":1.62",
+            serial: 15u32,
+            req_path: "/req/shutdown-2",
+            hold_fd: hold2.a,
+            hold_stage: artery.services.SCREENSHOT_JOB_HOLD_BEFORE_ENCODE,
+        }
+        match artery.services.screenshot_job_start(0u64, move spec2) {
+            .Started { box } => {
+                defer shot_job_cleanup_box(box)
+                assert artery.services.screenshot_job_poll(box) is .Pending
+                let d = artery.runtime_dbus.DbusRuntimeState.new()
+                d.pending_screenshot = box
+                let t0 = artery.sys.ArterySys.monotonic_ns()
+                artery.runtime_dbus.cleanup_dbus_resources(mut d)
+                let dt_ms = (artery.sys.ArterySys.monotonic_ns() - t0) / 1_000_000u64
+                assert dt_ms < 3000u64
+                assert d.pending_screenshot == 0u64
+                assert !shot_exists(path2)
+                assert artery.services.screenshot_job_poll(box) is .Idle
+            }
+            _ => assert false
+        }
+
+        let entries = std.sys.Fs.list(base)?
+        assert entries.len() == 0u64
+    }
+}
+
 priv fn shot_set_env(key: str, value: str) needs { artery.sys.ArterySys } {
     let _ = provide { std.mem.Arena } {
         let ck = try { std.ffi.CStr.from_str(key)? } catch { std.Malformed { .. } => return }
