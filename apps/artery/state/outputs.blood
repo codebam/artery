@@ -65,6 +65,8 @@ pub struct OutputSnapshot {
     pub icc_path: Option<str>
     pub icc_generation: u64
     pub power: bool
+    pub active: bool
+    pub primary: bool
 }
 pub struct ProvisionalChange {
     pub output_name: str
@@ -102,6 +104,141 @@ pub struct OutputInfo {
     pub gpu_index: u64 = 0
 }
 
+/// True when this head follows another output and owns no desktop rectangle.
+pub fn OutputInfo.is_mirror_sink(r#self: OutputInfo) -> bool {
+    r#self.mirror_of.is_some()
+}
+
+/// Scale equality used by the mirror compatibility contract (tolerates JSON rounding).
+pub fn mirror_scale_equal(a: f64, b: f64) -> bool {
+    let d = a - b
+    d > -0.000001 && d < 0.000001
+}
+
+/// Human-readable reason two heads cannot mirror, or `.None` when compatible.
+/// The first renderer path requires the same GPU, physical mode, transform and scale;
+/// content is never copied across GPUs or scaled arbitrarily.
+pub fn mirror_pair_error(sink: OutputInfo, source: OutputInfo) -> Option<str> {
+    if sink.gpu_index != source.gpu_index {
+        return .Some("different GPUs")
+    }
+    if sink.width != source.width || sink.height != source.height {
+        return .Some("different modes")
+    }
+    if sink.transform != source.transform {
+        return .Some("different transforms")
+    }
+    if !mirror_scale_equal(sink.scale, source.scale) {
+        return .Some("different scales")
+    }
+    .None
+}
+
+/// True when two heads can form a direct same-GPU mirror pair.
+pub fn mirror_geometry_matches(sink: OutputInfo, source: OutputInfo) -> bool {
+    mirror_pair_error(sink, source) is .None
+}
+
+/// Human-readable reason an attach/configure request for `sink` (already holding
+/// its proposed geometry/enabled/mirror state) cannot mirror `target_name`, or
+/// `.None` when the resulting pair is supported. Covers self/missing targets,
+/// chains, cycles, disabled endpoints, cross-GPU pairs and mode/scale/transform
+/// mismatches. Validation is pure so callers can refuse before mutating state.
+pub fn mirror_attach_error(list: [OutputInfo], sink: OutputInfo, target_name: str) -> Option<str> {
+    if target_name == sink.name {
+        return .Some("cannot mirror output to itself")
+    }
+    let target_idx = match find_output_index_in_list(list, target_name) {
+        .Some(ti) => ti,
+        .None => return .Some("unknown mirror target $target_name"),
+    }
+    let n_out = list.len()
+    let walk: u64 = target_idx
+    let steps: u64 = 0
+    while steps <= n_out {
+        let next_name = match list[walk].mirror_of.clone() {
+            .Some(nn) => nn,
+            .None => break,
+        }
+        if next_name == sink.name {
+            return .Some("mirror cycle involving $target_name")
+        }
+        let next_walk = match find_output_index_in_list(list, next_name) {
+            .Some(ni) => ni,
+            .None => break,
+        }
+        walk = next_walk
+        steps += 1
+    }
+    if steps > n_out {
+        return .Some("mirror cycle involving $target_name")
+    }
+    let target = list[target_idx]
+    if target.mirror_of.is_some() {
+        return .Some("mirror target $target_name is already a mirror sink (mirror chains are not supported)")
+    }
+    if !target.enabled {
+        return .Some("mirror source $target_name is disabled")
+    }
+    if !sink.enabled {
+        return .Some("mirror sink ${sink.name} must be enabled")
+    }
+    if sink.gpu_index != target.gpu_index {
+        return .Some("mirror source $target_name and sink ${sink.name} are on different GPUs")
+    }
+    if sink.width != target.width || sink.height != target.height {
+        return .Some("mirror source $target_name and sink ${sink.name} must have the same mode")
+    }
+    if !mirror_scale_equal(sink.scale, target.scale) {
+        return .Some("mirror source $target_name and sink ${sink.name} must have the same scale")
+    }
+    if sink.transform != target.transform {
+        return .Some("mirror source $target_name and sink ${sink.name} must have the same transform")
+    }
+    .None
+}
+
+/// True when this output either follows another head or supplies mirror sinks;
+/// both cases disable direct scanout so the mirror pair renders from one scene
+/// through the normal composed path and presents identical pixels.
+pub fn output_in_mirror_group(list: [OutputInfo], name: str) -> bool {
+    if outputs_have_mirror_sinks(list, name) {
+        return true
+    }
+    for i in 0..list.len() {
+        if list[i].name == name && list[i].mirror_of.is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolve the direct, compatible source for a mirror sink in `list`.
+/// Returns `.None` for independent heads, dangling/missing sources, chains and
+/// incompatible pairs (callers fall back to independent presentation instead
+/// of copying or scaling between mismatched heads).
+pub fn mirror_direct_source(sink: OutputInfo, list: [OutputInfo]) -> Option<OutputInfo> {
+    let src_name = match sink.mirror_of.clone() {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    if src_name == sink.name {
+        return .None
+    }
+    let idx = match find_output_index_in_list(list, src_name) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let src = list[idx].clone()
+    if !src.enabled || src.mirror_of.is_some() {
+        return .None
+    }
+    if mirror_pair_error(sink, src) is .Some(_) {
+        return .None
+    }
+    .Some(src)
+}
+
 /// True for the exact wire transform names accepted by `artery_ipc.Transform`.
 pub fn output_transform_valid(s: str) -> bool {
     match s {
@@ -136,6 +273,7 @@ pub struct OutputProfile {
     pub enabled: bool = true
     pub x: Option<i32> = .None
     pub y: Option<i32> = .None
+    pub mirror: Option<str> = .None
     pub diagnostic: Option<str> = .None
 }
 
@@ -386,6 +524,12 @@ pub fn resolve_output_profile(
     if cfg.enabled is .Some(en) { prof.enabled = en }
     if cfg.x is .Some(x) { prof.x = .Some(x) }
     if cfg.y is .Some(y) { prof.y = .Some(y) }
+    if cfg.mirror is .Some(m) {
+        let mt = m.trim()
+        if !mt.is_empty() {
+            prof.mirror = .Some(mt.clone())
+        }
+    }
     prof
 }
 
@@ -406,6 +550,11 @@ pub fn outputs_first_enabled_index(list: [OutputInfo]) -> Option<u64> {
 }
 
 pub fn OutputInfo.logical_rect(r#self: OutputInfo) -> artery.state.views.Rect {
+    // A mirror sink owns no logical desktop/input rectangle; it is presented
+    // from its source's scene instead of adding a second workspace area.
+    if r#self.mirror_of is .Some(_) {
+        return artery.state.views.Rect {}
+    }
     let s = if r#self.scale > 0.0 && !r#self.scale.is_nan() && !r#self.scale.is_infinite() { r#self.scale } else { 1.0 }
     let lw = (r#self.width.to_f64() / s).round().to_i32()
     let lh = (r#self.height.to_f64() / s).round().to_i32()
@@ -425,6 +574,7 @@ pub fn OutputInfo.logical_rect(r#self: OutputInfo) -> artery.state.views.Rect {
 pub fn outputs_next_x(list: [OutputInfo]) -> i32 {
     let next_x: i32 = 0i32
     for i in 0..list.len() {
+        if list[i].mirror_of is .Some(_) { continue }
         let lr = list[i].logical_rect()
         let right = lr.x + lr.width
         if right > next_x {
@@ -443,6 +593,7 @@ pub fn outputs_desktop_bounds(list: [OutputInfo]) -> (u32, u32) {
     let max_r: i64 = 0i64
     let max_b: i64 = 0i64
     for i in 0..list.len() {
+        if list[i].mirror_of is .Some(_) { continue }
         let lr = list[i].logical_rect()
         let r = lr.x.to_i64() + lr.width.to_i64()
         let b = lr.y.to_i64() + lr.height.to_i64()
@@ -460,12 +611,14 @@ pub fn outputs_desktop_bounds(list: [OutputInfo]) -> (u32, u32) {
 pub fn outputs_primary_refresh(list: [OutputInfo]) -> i32 {
     for i in 0..list.len() {
         let o = list[i]
+        if o.mirror_of is .Some(_) { continue }
         if (o.active || o.primary) && o.refresh_mhz > 0u32 {
             return o.refresh_mhz.to_i32()
         }
     }
     for i in 0..list.len() {
         let o = list[i]
+        if o.mirror_of is .Some(_) { continue }
         if o.refresh_mhz > 0u32 {
             return o.refresh_mhz.to_i32()
         }
@@ -489,6 +642,8 @@ pub fn OutputInfo.restore(mut r#self: OutputInfo, snap: OutputSnapshot) {
     r#self.icc_path = snap.icc_path.clone()
     r#self.icc_generation = snap.icc_generation
     r#self.power = snap.power
+    r#self.active = snap.active
+    r#self.primary = snap.primary
 }
 
 pub fn OutputInfo.snapshot(r#self: OutputInfo) -> OutputSnapshot {
@@ -507,6 +662,8 @@ pub fn OutputInfo.snapshot(r#self: OutputInfo) -> OutputSnapshot {
         icc_path: r#self.icc_path.clone(),
         icc_generation: r#self.icc_generation,
         power: r#self.power,
+        active: r#self.active,
+        primary: r#self.primary,
     }
 }
 
@@ -547,7 +704,7 @@ pub fn plan_auto_hdr(
             let matched_any = false
             for j in 0..outputs.len() {
                 let o = outputs[j]
-                if !o.enabled || !o.hdr_capable {
+                if !o.enabled || !o.hdr_capable || o.mirror_of.is_some() {
                     continue
                 }
                 let area = o.logical_rect()
@@ -564,7 +721,7 @@ pub fn plan_auto_hdr(
                     let tname = tkeys[ti]
                     if tracked.get_cloned(tname) == .Some(v.id) {
                         for j in 0..outputs.len() {
-                            if outputs[j].name == tname && outputs[j].enabled && outputs[j].hdr_capable && !outputs[j].logical_rect().is_empty() {
+                            if outputs[j].name == tname && outputs[j].enabled && outputs[j].hdr_capable && outputs[j].mirror_of.is_none() && !outputs[j].logical_rect().is_empty() {
                                 wanted.insert(tname.clone(), v.id)
                                 break
                             }
@@ -609,6 +766,104 @@ pub fn plan_auto_hdr(
     plan
 }
 
+/// Find an output by name in a plain output slice.
+pub fn find_output_index_in_list(list: [OutputInfo], name: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether any other head in `list` is configured to mirror `source_name`.
+pub fn outputs_have_mirror_sinks(list: [OutputInfo], source_name: str) -> bool {
+    for i in 0..list.len() {
+        if list[i].name == source_name { continue }
+        if list[i].mirror_of is .Some(src) && src == source_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Published topology role for one physical head.
+pub fn OutputInfo.mirror_role_name(r#self: OutputInfo, list: [OutputInfo]) -> str {
+    if r#self.mirror_of is .Some(_) {
+        return "mirror-sink"
+    }
+    if outputs_have_mirror_sinks(list, r#self.name) {
+        return "mirror-source"
+    }
+    "desktop"
+}
+
+priv fn mirror_name_less(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+pub struct MirrorReconcileResult {
+    pub changed: bool = false
+    pub promoted: Option<str> = .None
+}
+
+/// Handle loss or disabling of `lost_name`: the lexicographically first
+/// surviving enabled sink is promoted to independent source, and every other
+/// sink of the lost source follows the promoted head. Returns whether the
+/// relationships changed and the promoted head name.
+pub fn reconcile_mirror_loss(mut list: Vec<OutputInfo>, lost_name: str) -> MirrorReconcileResult {
+    let res = MirrorReconcileResult {}
+    let promoted_name: Option<str> = .None
+    for i in 0..list.len() {
+        if list[i].name == lost_name { continue }
+        if list[i].mirror_of is .Some(src) && src == lost_name && list[i].enabled {
+            match promoted_name {
+                .None => promoted_name = .Some(list[i].name.clone()),
+                .Some(cur) => {
+                    if mirror_name_less(list[i].name, cur) {
+                        promoted_name = .Some(list[i].name.clone())
+                    }
+                }
+            }
+        }
+    }
+    match promoted_name {
+        .Some(p) => {
+            res.promoted = .Some(p.clone())
+            for i in 0..list.len() {
+                if list[i].name == lost_name { continue }
+                if list[i].name == p {
+                    if list[i].mirror_of is .Some(_) {
+                        list[i].mirror_of = .None
+                        res.changed = true
+                    }
+                } else if list[i].mirror_of is .Some(src) && src == lost_name {
+                    list[i].mirror_of = .Some(p.clone())
+                    res.changed = true
+                }
+            }
+        }
+        .None => {
+            for i in 0..list.len() {
+                if list[i].name == lost_name { continue }
+                if list[i].mirror_of is .Some(src) && src == lost_name {
+                    list[i].mirror_of = .None
+                    res.changed = true
+                }
+            }
+        }
+    }
+    res
+}
+
 /// Manages outputs, provisional revert timers, mirror lookup, VRR, and auto-HDR tracking.
 pub struct OutputManager {
     pub list: Vec<OutputInfo> = []
@@ -649,6 +904,10 @@ pub fn OutputManager.set_active(mut r#self: OutputManager, name: str) -> bool {
     let idx = match r#self.find_index(name) {
         .Some(i) => i
         .None => return false,
+    }
+    // A mirror sink owns no desktop/input rectangle and can never be active/primary.
+    if r#self.list[idx].mirror_of.is_some() {
+        return false
     }
     for i in 0..r#self.list.len() {
         r#self.list[i].active = (i == idx)
@@ -740,6 +999,48 @@ pub fn OutputManager.mirror_source_name(r#self: OutputManager, name: str) -> str
         }
     }
     name.clone()
+}
+
+pub fn OutputManager.has_mirror_sinks(r#self: OutputManager, name: str) -> bool {
+    outputs_have_mirror_sinks(r#self.list.view_of(), name)
+}
+
+/// Direct, compatible mirror source for `name`, or `.None` when independent/dangling.
+pub fn OutputManager.mirror_direct_source(r#self: OutputManager, name: str) -> Option<OutputInfo> {
+    let idx = match r#self.find_index(name) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    artery.state.outputs.mirror_direct_source(r#self.list[idx], r#self.list.view_of())
+}
+
+/// Resolved direct source head for `name`, or `.None` when independent or dangling.
+pub fn OutputManager.mirror_source_output(r#self: OutputManager, name: str) -> Option<OutputInfo> {
+    let root = r#self.mirror_source_name(name)
+    if root == name {
+        return .None
+    }
+    match r#self.find_index(root) {
+        .Some(i) => .Some(r#self.list[i].clone()),
+        .None => .None,
+    }
+}
+
+/// Keep the active/primary head on an enabled independent output (never a mirror sink).
+pub fn OutputManager.ensure_active_desktop(mut r#self: OutputManager) -> bool {
+    for i in 0..r#self.list.len() {
+        let o = r#self.list[i]
+        if o.active && o.enabled && o.mirror_of.is_none() {
+            return false
+        }
+    }
+    for i in 0..r#self.list.len() {
+        if r#self.list[i].enabled && r#self.list[i].mirror_of.is_none() {
+            let nm = r#self.list[i].name.clone()
+            return r#self.set_active(nm)
+        }
+    }
+    false
 }
 
 pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now_ms: u64) {
@@ -842,6 +1143,9 @@ pub fn OutputManager.desired_vrr(r#self: OutputManager, name: str, views: [arter
         .None => return false,
     }
     let out = r#self.list[idx]
+    if out.mirror_of is .Some(_) {
+        return false
+    }
     if out.vrr is .Off || out.vrr is .Always {
         return vrr_effective(out.vrr, false, false)
     }

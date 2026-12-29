@@ -490,12 +490,13 @@ pub fn plan_drm_hotplug(
                 power: prof.enabled,
                 active: plan.next_infos.is_empty(),
                 primary: plan.next_infos.is_empty(),
+                mirror_of: prof.mirror.clone(),
                 hdr_capable: c.has_hdr_metadata,
                 vrr_capable: c.vrr_capable,
             }
             let (lw, _lh) = output_logical_size(prof.width.to_i32(), prof.height.to_i32(), prof.scale, tr_code)
             let right = pos_x + std.num.max(lw, 1i32)
-            if right > next_x {
+            if prof.mirror.is_none() && right > next_x {
                 next_x = right
             }
             let mode_list = build_space_modes(modes.view_of(), prof.width, prof.height, prof.refresh_mhz)
@@ -557,6 +558,73 @@ pub fn plan_drm_hotplug(
             && !drm_str_list_contains(plan.added_names.view_of(), nm)
             && !plan.removed_names.contains(nm) {
             plan.removed_names.push(nm.clone())
+        }
+    }
+    // New heads configured with `mirror` are only attached when the final
+    // topology offers a direct compatible same-GPU source; refused pairs leave
+    // the new head independent (no chain/cycle, no partial relation).
+    for ai in 0..plan.added_names.len() {
+        let an = plan.added_names[ai].clone()
+        let si_opt = artery.state.outputs.find_output_index_in_list(plan.next_infos.view_of(), an)
+        if si_opt is .Some(si) {
+            let info = plan.next_infos[si].clone()
+            if info.mirror_of is .Some(target) {
+                if artery.state.outputs.mirror_attach_error(plan.next_infos.view_of(), info, target) is .Some(reason) {
+                    plan.next_infos[si].mirror_of = .None
+                    plan.diagnostics.push("$an: mirror refused: $reason")
+                } else {
+                    plan.next_infos[si].active = false
+                    plan.next_infos[si].primary = false
+                }
+            }
+        }
+    }
+    // A rebound source that changed mode/scale/transform/GPU may no longer be
+    // compatible with an already-attached sink; detach that sink cleanly.
+    for i in 0..plan.next_infos.len() {
+        let info = plan.next_infos[i].clone()
+        if info.mirror_of is .Some(target) {
+            if plan.replaced_names.contains(target)
+                && !plan.added_names.contains(info.name) {
+                if artery.state.outputs.mirror_attach_error(plan.next_infos.view_of(), info, target) is .Some(reason) {
+                    plan.next_infos[i].mirror_of = .None
+                    plan.next_infos[i].active = false
+                    plan.next_infos[i].primary = false
+                    plan.diagnostics.push("${info.name}: mirror detached: $reason")
+                }
+            }
+        }
+    }
+    // Losing a mirror source promotes the lexicographically first surviving
+    // enabled sink and re-points remaining sinks at it (or detaches when none).
+    for ri in 0..plan.removed_names.len() {
+        let rname = plan.removed_names[ri].clone()
+        let _ = artery.state.outputs.reconcile_mirror_loss(mut plan.next_infos, rname)
+    }
+    // Keep promoted/independent slot/space geometry aligned with the live logical
+    // list so a promoted sink leaves the source's scene coordinates cleanly.
+    for i in 0..plan.next_infos.len() {
+        let inf = plan.next_infos[i].clone()
+        if inf.mirror_of is .Some(_) {
+            continue
+        }
+        let nx = std.num.max(inf.x, 0i32).to_u32()
+        let ny = std.num.max(inf.y, 0i32).to_u32()
+        for sli in 0..plan.next_slots.len() {
+            if plan.next_slots[sli].name == inf.name {
+                if plan.next_slots[sli].x != nx || plan.next_slots[sli].y != ny {
+                    plan.next_slots[sli].x = nx
+                    plan.next_slots[sli].y = ny
+                    plan.next_slots[sli].dirty = true
+                }
+            }
+        }
+        for spi in 0..plan.next_space.len() {
+            if plan.next_space[spi].name == inf.name {
+                plan.next_space[spi].x = inf.x
+                plan.next_space[spi].y = inf.y
+                plan.next_space[spi].usable_rect = plan.next_space[spi].logical_rect()
+            }
         }
     }
     // Guarantee active/primary output selection and a non-dark layout.
@@ -624,6 +692,8 @@ pub fn try_submit_drm_first_frame(
     preview_fb_h: u32,
 ) -> DrmFirstFrameResult needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let out = slot.clone()
+    rt.present_frame_seq += 1u64
+    rt.last_present_frame_id = rt.present_frame_seq
     let locked = state.lock_power.outputs_blanked || rt.handlers.session_lock.locked || state.lock_power.locked
     let logo_held = ((rt.evdev_mods | state.input.modifiers) & artery.input.binding.MOD_LOGO) != 0u32
     let out_oid = if out.output_id != 0u64 { out.output_id } else { 1u64 }
@@ -631,6 +701,8 @@ pub fn try_submit_drm_first_frame(
     let oy = out.y.to_i32()
     let ow = out.width.to_i32()
     let oh = out.height.to_i32()
+    let tgt = rt.mirror_frame_target(state, out.name, ox, oy, ow, oh)
+    let lock_oid = if tgt.is_mirror { tgt.source_output_id } else { 0u64 }
     if rt.vk is .Some(vk) {
         let back_idx = 1u32 - out.gpu_front
         let target_id = if back_idx == 0u32 { out.vk_target_0 } else { out.vk_target_1 }
@@ -638,8 +710,8 @@ pub fn try_submit_drm_first_frame(
         if target_id == 0u64 || drm_fb == 0u32 {
             return DrmFirstFrameResult { status: .Failed, slot: out, rc: -22i32 }
         }
-        let flags = artery.runtime.DrmSlotFrameFlags { hdr_active: out.hdr_active, locked, logo_held }
-        let frame = artery.runtime.build_drm_slot_frame(rt, state, slot_count, out_oid, ox, oy, ow, oh, flags)
+        let flags = artery.runtime.DrmSlotFrameFlags { hdr_active: out.hdr_active, locked, logo_held, lock_output_id: lock_oid }
+        let frame = artery.runtime.build_drm_slot_frame(rt, state, slot_count, out_oid, tgt.src_x, tgt.src_y, tgt.out_w, tgt.out_h, flags)
         let rendered = try {
             vk.render_frame_fast(target_id, frame)?
             true
@@ -671,8 +743,8 @@ pub fn try_submit_drm_first_frame(
         if target_id == 0u64 || drm_fb == 0u32 {
             return DrmFirstFrameResult { status: .Failed, slot: out, rc: -22i32 }
         }
-        let flags = artery.runtime.DrmSlotFrameFlags { hdr_active: out.hdr_active, locked, logo_held }
-        let frame = artery.runtime.build_drm_slot_frame(rt, state, slot_count, out_oid, ox, oy, ow, oh, flags)
+        let flags = artery.runtime.DrmSlotFrameFlags { hdr_active: out.hdr_active, locked, logo_held, lock_output_id: lock_oid }
+        let frame = artery.runtime.build_drm_slot_frame(rt, state, slot_count, out_oid, tgt.src_x, tgt.src_y, tgt.out_w, tgt.out_h, flags)
         let rendered = try {
             gles.render_frame(target_id, frame)?
             gles.finish()
@@ -705,6 +777,8 @@ pub fn try_submit_drm_first_frame(
     let old_h = rt.fb_height
     let pw = std.num.max(std.num.max(preview_fb_w, out.x + out.width), 1u32)
     let ph = std.num.max(std.num.max(preview_fb_h, out.y + out.height), 1u32)
+    pw = std.num.max(pw, std.num.max(tgt.src_x, 0i32).to_u32() + std.num.max(tgt.out_w, 0i32).to_u32())
+    ph = std.num.max(ph, std.num.max(tgt.src_y, 0i32).to_u32() + std.num.max(tgt.out_h, 0i32).to_u32())
     rt.fb_width = pw
     rt.fb_height = ph
     rt.composite_framebuffer(state, false)
@@ -717,10 +791,10 @@ pub fn try_submit_drm_first_frame(
         pw,
         ph,
         pw * 4u32,
-        out.x,
-        out.y,
-        out.width,
-        out.height,
+        std.num.max(tgt.src_x, 0i32).to_u32(),
+        std.num.max(tgt.src_y, 0i32).to_u32(),
+        std.num.max(tgt.out_w, 1i32).to_u32(),
+        std.num.max(tgt.out_h, 1i32).to_u32(),
     )
     rt.fb_width = old_w
     rt.fb_height = old_h
@@ -975,6 +1049,7 @@ pub fn apply_drm_hotplug_plan(
         }
     }
     rt.space.arrange_layers()
+    let _ = artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, plan.next_infos.view_of())
     for soi in 0..rt.space.outputs.len() {
         let so = rt.space.outputs[soi].clone()
         let int_sc = std.num.max(1i32, so.scale)
@@ -1050,7 +1125,7 @@ priv fn gate_outcome_index(xs: [DrmGateOutcome], name: str) -> Option<u64> {
     .None
 }
 
-priv fn ensure_plan_active_primary(mut plan: DrmHotplugPlan) {
+pub fn ensure_plan_active_primary(mut plan: DrmHotplugPlan) {
     if plan.next_infos.is_empty() {
         return
     }
@@ -1058,7 +1133,7 @@ priv fn ensure_plan_active_primary(mut plan: DrmHotplugPlan) {
     // least the first head enabled so a configured layout can never go all-dark.
     let first_enabled: Option<u64> = .None
     for i in 0..plan.next_infos.len() {
-        if plan.next_infos[i].enabled {
+        if plan.next_infos[i].enabled && plan.next_infos[i].mirror_of.is_none() {
             if first_enabled is .None {
                 first_enabled = .Some(i)
             }
@@ -1070,18 +1145,41 @@ priv fn ensure_plan_active_primary(mut plan: DrmHotplugPlan) {
     let enabled_idx: u64 = match first_enabled {
         .Some(i) => i,
         .None => {
-            let forced_name = plan.next_infos[0].name.clone()
-            plan.next_infos[0].enabled = true
-            plan.next_infos[0].power = true
+            let forced_idx: u64 = 0u64
+            let forced = false
+            for fi in 0..plan.next_infos.len() {
+                if plan.next_infos[fi].mirror_of.is_none() {
+                    forced_idx = fi
+                    forced = true
+                    break
+                }
+            }
+            if !forced {
+                forced_idx = 0u64
+                plan.next_infos[0].mirror_of = .None
+            }
+            let forced_name = plan.next_infos[forced_idx].name.clone()
+            plan.next_infos[forced_idx].enabled = true
+            plan.next_infos[forced_idx].power = true
+            plan.next_infos[forced_idx].active = false
+            plan.next_infos[forced_idx].primary = false
             if !plan.next_space.is_empty() {
-                plan.next_space[0].enabled = true
-                plan.next_space[0].power_on = true
+                for spi in 0..plan.next_space.len() {
+                    if plan.next_space[spi].name == forced_name {
+                        plan.next_space[spi].enabled = true
+                        plan.next_space[spi].power_on = true
+                    }
+                }
             }
             if !plan.next_slots.is_empty() {
-                plan.next_slots[0].dpms_on = true
+                for sli in 0..plan.next_slots.len() {
+                    if plan.next_slots[sli].name == forced_name {
+                        plan.next_slots[sli].dpms_on = true
+                    }
+                }
             }
             plan.diagnostics.push("output profile disables every output; keeping $forced_name enabled")
-            0u64
+            forced_idx
         }
     }
     let has_primary = false
@@ -1089,6 +1187,7 @@ priv fn ensure_plan_active_primary(mut plan: DrmHotplugPlan) {
     let first_primary_idx: u64 = enabled_idx
     let first_active_idx: u64 = enabled_idx
     for i in 0..plan.next_infos.len() {
+        if plan.next_infos[i].mirror_of is .Some(_) { continue }
         if plan.next_infos[i].primary {
             if !has_primary { first_primary_idx = i }
             has_primary = true
@@ -1492,6 +1591,12 @@ pub fn reconcile_drm_hotplug(
         attempt_plan.replaced_names = move kept_replaced
         attempt_plan.removed_names = move removed_final
         attempt_plan.rejected_names = move rejected_final
+        // A source retired by a failed first-submission gate still promotes its
+        // surviving sink(s) instead of leaving dangling mirror references.
+        for ri in 0..attempt_plan.removed_names.len() {
+            let rname = attempt_plan.removed_names[ri].clone()
+            let _ = artery.state.outputs.reconcile_mirror_loss(mut attempt_plan.next_infos, rname)
+        }
         ensure_plan_active_primary(mut attempt_plan)
         let (fb_w, fb_h) = artery.state.outputs.outputs_desktop_bounds(attempt_plan.next_infos.view_of())
         attempt_plan.fb_width = fb_w

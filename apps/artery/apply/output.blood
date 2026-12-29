@@ -19,6 +19,9 @@ priv struct OutputLayoutEntry {
     pub enabled: bool
     pub active: bool
     pub power: bool
+    pub role: str = "desktop"
+    @std.Json(omit_empty)
+    pub mirror_source: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -62,6 +65,8 @@ pub fn format_output_layout(state: artery.state.ArteryState) -> str {
             enabled: o.enabled,
             active: o.active,
             power: o.power,
+            role: o.mirror_role_name(state.outputs.list.view_of()).clone(),
+            mirror_source: o.mirror_of.clone(),
         })
     }
     std.json.encode(OutputLayoutMsg { outputs: entries })
@@ -97,6 +102,7 @@ pub fn dispatch(
         "output.revert" => {
             let name = (cur.opt_str("name") catch { std.json.Bad { .. } => .None }) ?? ""
             if state.outputs.revert(name) {
+                let _ = state.outputs.ensure_active_desktop()
                 state.auto_hdr_pending = true
                 state.needs_render = true
                 for i in 0..state.outputs.list.len() {
@@ -138,7 +144,9 @@ pub fn dispatch(
         }
         "output.active" => {
             let name = (cur.opt_str("name") catch { std.json.Bad { .. } => .None }) ?? ""
-            if state.outputs.set_active(name) {
+            if state.outputs.find_index(name) is .Some(ai) && state.outputs.list[ai].mirror_of.is_some() {
+                send_err(mut state, client_id, "output.active", "output.active: $name is a mirror sink and owns no desktop")
+            } else if state.outputs.set_active(name) {
                 broadcast_output_layout(mut state)
             } else {
                 send_err(mut state, client_id, "output.active", "output.active: no such output $name")
@@ -303,16 +311,13 @@ pub fn dispatch(
             let keep: Vec<artery.state.outputs.OutputInfo> = []
             for i in 0..state.outputs.list.len() {
                 if state.outputs.list[i].name != name {
-                    let item = state.outputs.list[i].clone()
-                    if item.mirror_of is .Some(target) {
-                        if target == name {
-                            item.mirror_of = .None
-                        }
-                    }
-                    keep.push(move item)
+                    keep.push(state.outputs.list[i].clone())
                 }
             }
             state.outputs.list = keep
+            // Removing a mirror source promotes the lexicographically first
+            // surviving enabled sink; other sinks follow the promoted head.
+            let _ = artery.state.outputs.reconcile_mirror_loss(mut state.outputs.list, name.clone())
             let _ = state.outputs.auto_hdr_tracked.remove(name)
             let _ = state.outputs.vrr_applied.remove(name)
             let keep_prov: Vec<artery.state.outputs.ProvisionalChange> = []
@@ -348,6 +353,7 @@ pub fn dispatch(
                     }
                 }
             }
+            let _ = state.outputs.ensure_active_desktop()
             state.auto_hdr_pending = true
             state.needs_render = true
             broadcast_output_layout(mut state)
@@ -367,64 +373,112 @@ pub fn dispatch(
                     return
                 }
             }
-            if (cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }) == .Some(false) && state.outputs.list[idx].enabled {
-                if state.outputs.enabled_count() <= 1 {
+            let cur_enabled = state.outputs.list[idx].enabled
+            let cur_width = state.outputs.list[idx].width
+            let cur_height = state.outputs.list[idx].height
+            let cur_refresh = state.outputs.list[idx].refresh_mhz
+            let cur_scale = state.outputs.list[idx].scale
+            let cur_transform = state.outputs.list[idx].transform.clone()
+            let cur_mirror_set = state.outputs.list[idx].mirror_of.is_some()
+            let req_enabled: Option<bool> = cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }
+            // The last-screen guard counts every surviving enabled head: mirror
+            // sinks are promoted to independent desktops when their source goes off.
+            if req_enabled == .Some(false) && cur_enabled {
+                let other_enabled = for i in 0..state.outputs.list.len() {
+                    if i != idx && state.outputs.list[i].enabled {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !other_enabled {
                     send_err(mut state, client_id, "output.configure", "cannot disable the last enabled output")
                     return
                 }
             }
             // Validate scale, transform, and mirror up front so refusals apply nothing
             // and arm no provisional revert timer.
-            let req_scale = cur.opt_f64("scale") catch { std.json.Bad { .. } => .None }
+            let req_scale: Option<f64> = cur.opt_f64("scale") catch { std.json.Bad { .. } => .None }
             if req_scale is .Some(sc) {
                 if !(sc > 0.0 && !sc.is_nan() && !sc.is_infinite()) {
                     send_err(mut state, client_id, "output.configure", "output.configure: invalid scale")
                     return
                 }
             }
-            if (cur.opt_str("transform") catch { std.json.Bad { .. } => .None }) is .Some(tr) {
-                if artery_ipc.Transform.from_wire_name(tr) is .None {
-                    send_err(mut state, client_id, "output.configure", "output.configure: invalid transform $tr")
+            let req_transform_raw: Option<str> = cur.opt_str("transform") catch { std.json.Bad { .. } => .None }
+            let req_transform: Option<str> = match req_transform_raw.clone() {
+                .Some(tr) => match artery_ipc.Transform.from_wire_name(tr) {
+                    .Some(_) => .Some(tr),
+                    .None => {
+                        send_err(mut state, client_id, "output.configure", "output.configure: invalid transform $tr")
+                        return
+                    }
+                }
+                .None => .None
+            }
+            let req_mirror: Option<str> = cur.opt_str("mirror") catch { std.json.Bad { .. } => .None }
+            let detaching_mirror = match req_mirror.clone() {
+                .Some(m) => m.is_empty(),
+                .None => false,
+            }
+            let attach_target: Option<str> = match req_mirror.clone() {
+                .Some(m) if !m.is_empty() => .Some(m.clone()),
+                _ => .None,
+            }
+            // Proposed values after this request, used to validate the resulting pair
+            // before any field is committed.
+            let prop_width = cur_width
+            let prop_height = cur_height
+            let prop_refresh = cur_refresh
+            if (cur.opt_field("mode") catch { std.json.Bad { .. } => .None }) is .Some(mode_obj) {
+                if (mode_obj.opt_u64("width") catch { std.json.Bad { .. } => .None }) is .Some(w) { if w > 0 && w <= 4_294_967_295 { prop_width = w.to_u32() } }
+                if (mode_obj.opt_u64("height") catch { std.json.Bad { .. } => .None }) is .Some(h) { if h > 0 && h <= 4_294_967_295 { prop_height = h.to_u32() } }
+                if (mode_obj.opt_u64("refresh") catch { std.json.Bad { .. } => .None }) is .Some(r) { if r > 0 && r <= 4_294_967_295 { prop_refresh = r.to_u32() } }
+            }
+            let prop_scale: f64 = req_scale ?? cur_scale
+            let prop_transform: str = req_transform.clone() ?? cur_transform.clone()
+            let prop_enabled: bool = req_enabled ?? cur_enabled
+            let has_sinks = state.outputs.has_mirror_sinks(name)
+            // An attached group keeps its mode/scale/transform/enabled frozen until detached.
+            if cur_mirror_set && !detaching_mirror {
+                let changed_mode = prop_width != cur_width || prop_height != cur_height || prop_refresh != cur_refresh
+                let changed_scale = !artery.state.outputs.mirror_scale_equal(prop_scale, cur_scale)
+                let changed_transform = prop_transform != cur_transform
+                let changed_enabled = prop_enabled != cur_enabled
+                if changed_mode || changed_scale || changed_transform || changed_enabled {
+                    send_err(mut state, client_id, "output.configure", "output.configure: $name is a mirror sink; detach it before changing mode, scale, transform or power")
                     return
                 }
             }
-            if (cur.opt_str("mirror") catch { std.json.Bad { .. } => .None }) is .Some(m) {
-                if !m.is_empty() {
-                    if m == name {
-                        send_err(mut state, client_id, "output.configure", "output.configure: cannot mirror output to itself")
-                        return
-                    }
-                    let target_idx = match state.outputs.find_index(m) {
-                        .Some(ti) => ti
-                        .None => {
-                            send_err(mut state, client_id, "output.configure", "output.configure: unknown mirror target $m")
-                            return
-                        }
-                    }
-                    let n_out = state.outputs.list.len()
-                    let walk: u64 = target_idx
-                    let steps: u64 = 0
-                    let cycle = false
-                    while steps <= n_out {
-                        let next_name = match state.outputs.list[walk].mirror_of {
-                            .Some(nn) => nn
-                            .None => break
-                        }
-                        if next_name == name {
-                            cycle = true
-                            break
-                        }
-                        let next_walk = match state.outputs.find_index(next_name) {
-                            .Some(ni) => ni
-                            .None => break
-                        }
-                        walk = next_walk
-                        steps += 1
-                    }
-                    if cycle || steps > n_out {
-                        send_err(mut state, client_id, "output.configure", "output.configure: mirror cycle involving $m")
-                        return
-                    }
+            if has_sinks && attach_target is .Some(_) {
+                send_err(mut state, client_id, "output.configure", "output.configure: $name has mirror sinks; detach them before mirroring (mirror chains are not supported)")
+                return
+            }
+            if has_sinks && req_enabled != .Some(false) {
+                let changed_mode = prop_width != cur_width || prop_height != cur_height || prop_refresh != cur_refresh
+                let changed_scale = !artery.state.outputs.mirror_scale_equal(prop_scale, cur_scale)
+                let changed_transform = prop_transform != cur_transform
+                if changed_mode || changed_scale || changed_transform {
+                    send_err(mut state, client_id, "output.configure", "output.configure: $name has mirror sinks; detach them before changing mode, scale or transform")
+                    return
+                }
+            }
+            if attach_target is .Some(m) {
+                let proposed_sink = state.outputs.list[idx].clone()
+                proposed_sink.width = prop_width
+                proposed_sink.height = prop_height
+                proposed_sink.refresh_mhz = prop_refresh
+                proposed_sink.scale = prop_scale
+                proposed_sink.transform = prop_transform.clone()
+                proposed_sink.enabled = prop_enabled
+                proposed_sink.mirror_of = .Some(m.clone())
+                if artery.state.outputs.mirror_attach_error(
+                    state.outputs.list.view_of(),
+                    proposed_sink,
+                    m,
+                ) is .Some(reason) {
+                    send_err(mut state, client_id, "output.configure", "output.configure: $reason")
+                    return
                 }
             }
             let req_hdr = cur.opt_bool("hdr") catch { std.json.Bad { .. } => .None }
@@ -453,7 +507,7 @@ pub fn dispatch(
                 return
             }
             state.outputs.begin_provisional(name, now_ms)
-            if (cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }) is .Some(en) {
+            if req_enabled is .Some(en) {
                 state.outputs.list[idx].enabled = en
                 state.outputs.list[idx].power = en
                 state.queue_drm_power(state.outputs.list[idx].name, en)
@@ -463,7 +517,7 @@ pub fn dispatch(
                 state.queue_drm_hdr(state.outputs.list[idx].name, hdr)
             }
             if req_scale is .Some(sc) { state.outputs.list[idx].scale = sc }
-            if (cur.opt_str("transform") catch { std.json.Bad { .. } => .None }) is .Some(tr) { state.outputs.list[idx].transform = tr }
+            if req_transform is .Some(tr) { state.outputs.list[idx].transform = tr }
             if (cur.opt_i64("x") catch { std.json.Bad { .. } => .None }) is .Some(x) { state.outputs.list[idx].x = x.to_i32() }
             if (cur.opt_i64("y") catch { std.json.Bad { .. } => .None }) is .Some(y) { state.outputs.list[idx].y = y.to_i32() }
             if req_vrr is .Some(vm) {
@@ -474,7 +528,7 @@ pub fn dispatch(
                 state.outputs.list[idx].vrr = vm
                 state.vrr_sync_pending = true
             }
-            if (cur.opt_str("mirror") catch { std.json.Bad { .. } => .None }) is .Some(m) {
+            if req_mirror is .Some(m) {
                 state.outputs.list[idx].mirror_of = if m.is_empty() { .None } else { .Some(m) }
             }
             if (cur.opt_str("icc") catch { std.json.Bad { .. } => .None }) is .Some(icc) {
@@ -489,29 +543,29 @@ pub fn dispatch(
                 if (mode_obj.opt_u64("height") catch { std.json.Bad { .. } => .None }) is .Some(h) { if h > 0 && h <= 4_294_967_295 { state.outputs.list[idx].height = h.to_u32() } }
                 if (mode_obj.opt_u64("refresh") catch { std.json.Bad { .. } => .None }) is .Some(r) { if r > 0 && r <= 4_294_967_295 { state.outputs.list[idx].refresh_mhz = r.to_u32() } }
             }
-            // Re-elect an enabled active output when the active output was disabled.
-            if (cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }) == .Some(false) {
+            // A mirror sink never owns the active/primary desktop; attaching one
+            // moves the active role to its source when the sink held it.
+            if attach_target is .Some(m) {
+                let sink_was_active = state.outputs.list[idx].active || state.outputs.list[idx].primary
+                state.outputs.list[idx].active = false
+                state.outputs.list[idx].primary = false
+                if sink_was_active {
+                    let _ = state.outputs.set_active(m.clone())
+                }
+            }
+            // If an enabled source is disabled, promote the first surviving sink
+            // and keep the remaining sinks following it.
+            if req_enabled == .Some(false) && cur_enabled {
+                let _ = artery.state.outputs.reconcile_mirror_loss(mut state.outputs.list, name.clone())
+            }
+            // Re-elect an enabled independent active output after disable/mirror changes.
+            if req_enabled == .Some(false) {
                 if state.outputs.list[idx].active {
                     state.outputs.list[idx].active = false
                     state.outputs.list[idx].primary = false
                 }
-                let has_enabled_active = false
-                for i in 0..state.outputs.list.len() {
-                    if state.outputs.list[i].active && state.outputs.list[i].enabled {
-                        has_enabled_active = true
-                        break
-                    }
-                }
-                if !has_enabled_active {
-                    for i in 0..state.outputs.list.len() {
-                        if state.outputs.list[i].enabled && state.outputs.list[i].mirror_of.is_none() {
-                            let elect_name = state.outputs.list[i].name.clone()
-                            let _ = state.outputs.set_active(elect_name)
-                            break
-                        }
-                    }
-                }
             }
+            let _ = state.outputs.ensure_active_desktop()
             state.auto_hdr_pending = true
             state.needs_render = true
             broadcast_output_layout(mut state)
