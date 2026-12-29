@@ -10048,30 +10048,92 @@ pub fn ArteryRuntime.capture_framebuffer(mut rt: ArteryRuntime, state: artery.st
     rt.composite_framebuffer(state, redact_private)
 }
 
+/// Resolved cursor image for software capture overlays and PipeWire cursor
+/// metadata. `pixels` is tightly packed BGRA with a `width * 4` stride.
+pub struct CursorSprite {
+    pub pixels: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub hot_x: i32
+    pub hot_y: i32
+    pub format: u32
+}
+
+/// Resolve the live cursor image: a custom surface cursor when its SHM pixels
+/// are available, otherwise the actual named cursor shape (never a new theme).
+/// Returns `.None` for an explicitly client-hidden cursor.
+pub fn ArteryRuntime.resolve_cursor_sprite(
+    rt: ArteryRuntime,
+    state: artery.state.ArteryState,
+) -> Option<CursorSprite> {
+    let status = state.input.cursor.status.clone()
+    if status is .Hidden {
+        return .None
+    }
+    let surf_id: u64 = match status.clone() {
+        .Surface { surface_id, .. } => surface_id,
+        _ => 0u64,
+    }
+    let effective_surf = if rt.cursor_surface_id != 0u64 { rt.cursor_surface_id } else { surf_id }
+    if effective_surf != 0u64 {
+        if rt.find_surface_pixels(effective_surf) is .Some(cpi) {
+            let csp = rt.surface_pixels[cpi]
+            let row_bytes = csp.width.to_u64() * 4u64
+            if csp.width > 0u32 && csp.height > 0u32
+                && csp.stride.to_u64() >= row_bytes
+                && csp.pixels.len() >= csp.stride.to_u64() * csp.height.to_u64()
+            {
+                let packed: Vec<u8> = []
+                for y in 0..csp.height.to_u64() {
+                    let base = y * csp.stride.to_u64()
+                    for x in 0..row_bytes {
+                        packed.push(csp.pixels[base + x])
+                    }
+                }
+                let (hx, hy): (i32, i32) = match status.clone() {
+                    .Surface { hotspot_x, hotspot_y, .. } => (hotspot_x, hotspot_y),
+                    _ => (rt.cursor_hot_x, rt.cursor_hot_y),
+                }
+                return .Some(CursorSprite {
+                    pixels: move packed,
+                    width: csp.width,
+                    height: csp.height,
+                    hot_x: hx,
+                    hot_y: hy,
+                    format: csp.format,
+                })
+            }
+        }
+    }
+    let shape_name = match status {
+        .Named(name) => name,
+        .Default => vein.handlers.cursor_shape_name(rt.handlers.input_ext.cursor_shape_id),
+        .Surface { .. } => vein.handlers.cursor_shape_name(rt.handlers.input_ext.cursor_shape_id),
+        .Hidden => return .None,
+    }
+    let (px, w, h, hx, hy) = render_cursor_shape_pixels(shape_name)
+    return .Some(CursorSprite {
+        pixels: move px,
+        width: w,
+        height: h,
+        hot_x: hx,
+        hot_y: hy,
+        format: 0u32,
+    })
+}
+
 priv fn ArteryRuntime.draw_cursor_onto_fb(mut rt: ArteryRuntime, state: artery.state.ArteryState) needs { artery.sys.ArterySys } {
     if !state.input.cursor.is_visible() || rt.framebuffer.is_empty() {
         return
     }
+    let .Some(sprite) = rt.resolve_cursor_sprite(state) else { return }
     let fw = rt.fb_width.to_i32()
     let fh = rt.fb_height.to_i32()
-    let cx = state.input.pointer_x.to_i32() - rt.cursor_hot_x
-    let cy = state.input.pointer_y.to_i32() - rt.cursor_hot_y
-    if rt.cursor_surface_id != 0u64 {
-        if rt.find_surface_pixels(rt.cursor_surface_id) is .Some(cpi) {
-            let csp = rt.surface_pixels[cpi]
-            artery.runtime_lock_clip.blend_surface_onto(
-                mut rt.framebuffer, fw, fh, csp.pixels.view_of(),
-                csp.width.to_i32(), csp.height.to_i32(), csp.stride, csp.format,
-                cx, cy, 0i32, 0i32
-            )
-            return
-        }
-    }
-    let shape_name = vein.handlers.cursor_shape_name(rt.handlers.input_ext.cursor_shape_id)
-    let (px, cw, ch, _, _) = render_cursor_shape_pixels(shape_name)
+    let cx = state.input.pointer_x.to_i32() - sprite.hot_x
+    let cy = state.input.pointer_y.to_i32() - sprite.hot_y
     artery.runtime_lock_clip.blend_surface_onto(
-        mut rt.framebuffer, fw, fh, px.view_of(),
-        cw.to_i32(), ch.to_i32(), cw * 4u32, 0u32,
+        mut rt.framebuffer, fw, fh, sprite.pixels.view_of(),
+        sprite.width.to_i32(), sprite.height.to_i32(), sprite.width * 4u32, sprite.format,
         cx, cy, 0i32, 0i32
     )
 }

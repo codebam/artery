@@ -8483,13 +8483,21 @@ priv fn handle_portal_screenshot(
 // PipeWire ScreenCast frame push + cursor metadata + privacy redaction
 // ---------------------------------------------------------------------------
 
-/// Whether a ScreenCast stream requested cursor metadata instead of embedded/hidden cursors.
-pub fn stream_cursor_wants_metadata(d: DbusRuntimeState, node_id: u32) -> bool {
-    let cm = d.stream_cursor_modes.get_cloned(node_id) ?? artery.services.CURSOR_MODE_EMBEDDED
-    cm == artery.services.CURSOR_MODE_METADATA
+/// Negotiated cursor mode for a ScreenCast stream (None when no mode was attached).
+pub fn stream_cursor_mode(d: DbusRuntimeState, node_id: u32) -> Option<u32> {
+    d.stream_cursor_modes.get_cloned(node_id)
 }
 
-/// Compute stream-relative cursor position and visibility (locked or out-of-bounds cursors are hidden).
+/// Whether a ScreenCast stream requested cursor metadata instead of embedded/hidden cursors.
+pub fn stream_cursor_wants_metadata(d: DbusRuntimeState, node_id: u32) -> bool {
+    match stream_cursor_mode(d, node_id) {
+        .Some(cm) => cm == artery.services.CURSOR_MODE_METADATA,
+        .None => false,
+    }
+}
+
+/// Compute stream-relative cursor position and effective visibility. Client-hidden,
+/// idle-hidden, lock/blanked, and out-of-bounds cursors are all reported hidden.
 pub fn stream_cursor_position(
     state: artery.state.ArteryState,
     origin_x: i32,
@@ -8499,7 +8507,10 @@ pub fn stream_cursor_position(
 ) -> (i32, i32, i32) {
     let cx = state.input.pointer_x.to_i32() - origin_x
     let cy = state.input.pointer_y.to_i32() - origin_y
-    let visible = if cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch && !state.lock_power.locked { 1i32 } else { 0i32 }
+    let cursor_ok = state.input.cursor.is_visible()
+        && !state.lock_power.locked
+        && !state.lock_power.outputs_blanked
+    let visible = if cursor_ok && cx >= 0i32 && cy >= 0i32 && cx < cw && cy < ch { 1i32 } else { 0i32 }
     (cx, cy, visible)
 }
 
@@ -8517,31 +8528,153 @@ pub fn stream_cursor_update_for(
     .Some(stream_cursor_position(state, origin_x, origin_y, cw, ch))
 }
 
-fn push_stream_cursor(
+/// Per-frame cursor state for one ScreenCast stream. Embedded mode bakes the
+/// resolved bitmap into the frame; metadata mode reports the bitmap/hotspot/
+/// stream-relative pointer position without baking pixels; hidden mode emits none.
+pub struct StreamCursorPayload {
+    pub mode: u32
+    pub x: i32
+    pub y: i32
+    pub hot_x: i32
+    pub hot_y: i32
+    pub visible: bool
+    pub bitmap: Vec<u8>
+    pub bitmap_w: u32
+    pub bitmap_h: u32
+    pub format: u32
+}
+
+/// Resolve the cursor payload for stream `node_id` against its current frame.
+/// `frame_redacted` (private window or lock/blanked frame) hides the cursor so
+/// redaction cannot leak a retained overlay or metadata cursor.
+pub fn stream_cursor_payload_for(
     rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
-    st: artery.services.ScreencastStream,
+    node_id: u32,
     origin_x: i32,
     origin_y: i32,
     cw: i32,
     ch: i32,
-) needs { artery.services.ArteryPwSys } {
-    let .Some((cx, cy, pos_visible)) = stream_cursor_update_for(
-        rt.dbus_state, state, st.node_id, origin_x, origin_y, cw, ch,
-    ) else { return }
-    let visible = if is_locked_any(rt, state) { 0i32 } else { pos_visible }
-    let empty_px: [u8; 0] = []
-    artery.services.ArteryPwSys.pw_video_set_cursor(
-        st.handle,
-        cx,
-        cy,
-        rt.cursor_hot_x,
-        rt.cursor_hot_y,
+    frame_redacted: bool,
+) -> Option<StreamCursorPayload> {
+    let .Some(mode) = stream_cursor_mode(rt.dbus_state, node_id) else {
+        return .None
+    }
+    if mode != artery.services.CURSOR_MODE_EMBEDDED && mode != artery.services.CURSOR_MODE_METADATA {
+        return .None
+    }
+    let (cx, cy, pos_visible) = stream_cursor_position(state, origin_x, origin_y, cw, ch)
+    let visible = pos_visible == 1i32
+        && !frame_redacted
+        && !is_locked_any(rt, state)
+        && !state.lock_power.outputs_blanked
+    let bitmap: Vec<u8> = []
+    let bitmap_w: u32 = 0u32
+    let bitmap_h: u32 = 0u32
+    let format: u32 = 0u32
+    let hot_x_rt = rt.cursor_hot_x
+    let hot_y_rt = rt.cursor_hot_y
+    let hot_x: i32 = hot_x_rt
+    let hot_y: i32 = hot_y_rt
+    if rt.resolve_cursor_sprite(state) is .Some(sprite) {
+        hot_x = sprite.hot_x
+        hot_y = sprite.hot_y
+        format = sprite.format
+        if visible {
+            bitmap = sprite.pixels.clone()
+            bitmap_w = sprite.width
+            bitmap_h = sprite.height
+        }
+    }
+    .Some(StreamCursorPayload {
+        mode,
+        x: cx,
+        y: cy,
+        hot_x,
+        hot_y,
         visible,
-        empty_px,
-        0u32,
-        0u32,
+        bitmap,
+        bitmap_w,
+        bitmap_h,
+        format,
+    })
+}
+
+/// Bake the resolved visible cursor into a captured BGRA frame exactly once.
+/// Only embedded-mode payloads draw; metadata/hidden/redacted payloads never touch pixels.
+pub fn StreamCursorPayload.overlay_embedded(
+    p: StreamCursorPayload,
+    mut pixels: Vec<u8>,
+    cw: i32,
+    ch: i32,
+) -> bool needs { artery.sys.ArterySys } {
+    if p.mode != artery.services.CURSOR_MODE_EMBEDDED || !p.visible
+        || p.bitmap_w == 0u32 || p.bitmap_h == 0u32 || p.bitmap.is_empty()
+    {
+        return false
+    }
+    if cw <= 0i32 || ch <= 0i32 || pixels.len() < cw.to_u64() * ch.to_u64() * 4u64 {
+        return false
+    }
+    let dst_x = clamp_i64_to_i32(p.x.to_i64() - p.hot_x.to_i64())
+    let dst_y = clamp_i64_to_i32(p.y.to_i64() - p.hot_y.to_i64())
+    artery.runtime_lock_clip.blend_surface_onto(
+        mut pixels,
+        cw,
+        ch,
+        p.bitmap.view_of(),
+        p.bitmap_w.to_i32(),
+        p.bitmap_h.to_i32(),
+        p.bitmap_w * 4u32,
+        p.format,
+        dst_x,
+        dst_y,
+        0i32,
+        0i32,
     )
+    true
+}
+
+/// Push cursor metadata (shape bitmap, hotspot, stream-relative position, and
+/// effective visibility) to the stream's SPA_META_Cursor. Hidden or unavailable
+/// cursors are sent as visible=0 with an empty bitmap so no cursor is retained.
+fn push_stream_cursor_payload(
+    st: artery.services.ScreencastStream,
+    p: StreamCursorPayload,
+) needs { artery.services.ArteryPwSys } {
+    if p.mode != artery.services.CURSOR_MODE_METADATA {
+        return
+    }
+    let bitmap_ok = p.bitmap_w > 0u32 && p.bitmap_h > 0u32
+        && p.bitmap_w <= artery.services.PW_MAX_CURSOR_DIM
+        && p.bitmap_h <= artery.services.PW_MAX_CURSOR_DIM
+        && p.bitmap.len() >= p.bitmap_w.to_u64() * p.bitmap_h.to_u64() * 4u64
+    if p.visible && bitmap_ok {
+        artery.services.pw_video_set_cursor_checked(
+            st.handle,
+            p.x,
+            p.y,
+            p.hot_x,
+            p.hot_y,
+            1i32,
+            p.bitmap.view_of(),
+            p.bitmap_w,
+            p.bitmap_h,
+        )
+    } else {
+        let empty: Vec<u8> = []
+        artery.services.pw_video_set_cursor_checked(
+            st.handle,
+            p.x,
+            p.y,
+            p.hot_x,
+            p.hot_y,
+            0i32,
+            empty.view_of(),
+            0u32,
+            0u32,
+        )
+    }
 }
 
 /// Clamp an `i64` value into the `i32` domain without wrapping.
@@ -8950,8 +9083,10 @@ priv fn push_screencast_window_stream(
     }
     let cw = fr.width.to_i32()
     let ch = fr.height.to_i32()
-    if !(fr.path is .Redacted) || is_locked_any(rt, state) {
-        push_stream_cursor(rt, state, st, fr.origin_x, fr.origin_y, cw, ch)
+    let frame_redacted = fr.path is .Redacted
+    if stream_cursor_payload_for(rt, state, st.node_id, fr.origin_x, fr.origin_y, cw, ch, frame_redacted) is .Some(payload) {
+        push_stream_cursor_payload(st, payload)
+        let _ = payload.overlay_embedded(mut fr.pixels, cw, ch)
     }
     let eff = artery.services.ScreencastStream {
         handle: st.handle,
@@ -9163,15 +9298,22 @@ pub fn capture_screencast_fallback_frame(
         cy_i,
     )
     // Redact private (!capture_allowed) windows, their subsurfaces, and their popups in the shared region.
+    let frame_redacted = is_locked_any(rt, state) || state.lock_power.outputs_blanked
     if screencast_target_window_private(state, st) {
         artery.runtime_lock_clip.fill_rect_alpha(
             mut rt.dbus_state.cast_buf, copy_w_i, copy_h_i,
             0i32, 0i32, copy_w_i, copy_h_i,
             0u8, 0u8, 0u8, 255u8,
         )
+        frame_redacted = true
     } else {
         redact_private_regions_into_cast_buf(mut rt, state, cx_i, cy_i, copy_w_i, copy_h_i)
-        push_stream_cursor(rt, state, st, cx_i, cy_i, copy_w_i, copy_h_i)
+    }
+    if stream_cursor_payload_for(
+        rt, state, st.node_id, cx_i, cy_i, copy_w_i, copy_h_i, frame_redacted,
+    ) is .Some(payload) {
+        push_stream_cursor_payload(st, payload)
+        let _ = payload.overlay_embedded(mut rt.dbus_state.cast_buf, copy_w_i, copy_h_i)
     }
     .Some(ScreencastFrameCapture {
         width: copy_w,
@@ -9267,7 +9409,9 @@ pub fn push_screencast_frames(
                     }
                     let rc = vk.read_pixels_bgra_into(target_id, lx, ly, cw, ch, mut rt.dbus_state.cast_buf.slice_mut(0u64, need_b))
                     if rc >= 0i32 {
-                        if screencast_target_window_private(state, st) {
+                        let target_private = screencast_target_window_private(state, st)
+                        let frame_redacted = target_private || is_locked_any(rt, state) || state.lock_power.outputs_blanked
+                        if target_private {
                             // Single-window stream of a private window: paint the whole frame black so
                             // neither window content nor previously streamed pixels remain visible.
                             artery.runtime_lock_clip.fill_rect_alpha(
@@ -9277,7 +9421,12 @@ pub fn push_screencast_frames(
                             )
                         } else {
                             redact_private_regions_into_cast_buf(mut rt, state, origin_x, origin_y, cw, ch)
-                            push_stream_cursor(rt, state, st, origin_x, origin_y, cw, ch)
+                        }
+                        if stream_cursor_payload_for(
+                            rt, state, st.node_id, origin_x, origin_y, cw, ch, frame_redacted,
+                        ) is .Some(payload) {
+                            push_stream_cursor_payload(st, payload)
+                            let _ = payload.overlay_embedded(mut rt.dbus_state.cast_buf, cw, ch)
                         }
                         let eff = artery.services.ScreencastStream {
                             handle: st.handle,

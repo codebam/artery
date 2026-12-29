@@ -384,6 +384,11 @@ void artery_pw_video_set_cursor(
     v->cursor_hot_x = hot_x;
     v->cursor_hot_y = hot_y;
     v->cursor_visible = visible ? 1 : 0;
+    if (!v->cursor_visible) {
+        /* Hidden cursors must not retain a stale cached bitmap. */
+        v->cursor_w = 0;
+        v->cursor_h = 0;
+    }
     if (bgra && cw > 0 && ch > 0 && cw <= ARTERY_PW_MAX_CURSOR_DIM && ch <= ARTERY_PW_MAX_CURSOR_DIM) {
         size_t bytes = (size_t)cw * (size_t)ch * 4u;
         if (bytes > v->cursor_bgra_cap) {
@@ -496,10 +501,10 @@ static void attach_video_meta(
                 cur->id = 0;
                 cur->bitmap_offset = 0;
             } else {
-                cur->id = 1;
                 size_t px_bytes = (size_t)v->cursor_w * (size_t)v->cursor_h * 4u;
                 size_t needed = sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + px_bytes;
                 if (v->cursor_bgra && v->cursor_w > 0 && v->cursor_h > 0 && cur_meta->size >= needed) {
+                    cur->id = 1;
                     cur->bitmap_offset = (uint32_t)sizeof(struct spa_meta_cursor);
                     struct spa_meta_bitmap *bm = (struct spa_meta_bitmap *)((uint8_t *)cur + cur->bitmap_offset);
                     bm->format = SPA_VIDEO_FORMAT_BGRA;
@@ -510,6 +515,7 @@ static void attach_video_meta(
                     uint8_t *dst_px = (uint8_t *)bm + bm->offset;
                     memcpy(dst_px, v->cursor_bgra, px_bytes);
                 } else {
+                    cur->id = 0;
                     cur->bitmap_offset = 0;
                 }
             }

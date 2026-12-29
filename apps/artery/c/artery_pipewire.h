@@ -60,7 +60,8 @@ void artery_pw_video_set_crop(ArteryPwVideo *v, int32_t x, int32_t y, int32_t w,
 
 // Update cursor metadata attached via SPA_META_Cursor on queued frames.
 // When bgra is non-NULL with cw/ch > 0, caches the cursor bitmap (BGRA8888, up to 128x128).
-// Passing bgra=NULL updates position/hotspot/visibility while preserving the cached bitmap.
+// Passing bgra=NULL with visible!=0 updates position/hotspot while preserving the cached bitmap.
+// Passing visible=0 clears the cached bitmap so hidden cursors cannot be retained.
 void artery_pw_video_set_cursor(
     ArteryPwVideo *v,
     int32_t x,
