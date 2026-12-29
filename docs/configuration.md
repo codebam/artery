@@ -254,8 +254,9 @@ typo there should be a message rather than a session on the wrong card.
 change the
 compositor's copy of the configuration and re-announce it, without touching
 any file. That is the tier a wallpaper cycler runs on, and the tier a custom
-shell's controls run on: a value applies the moment it is set and is gone at
-the next restart, which is exactly what "let me try this" means — unless
+shell's controls can use where the compositor implements the setter: a value
+applies the moment it is set and is gone at the next restart, which is exactly
+what "let me try this" means — unless
 `config.save` is sent, which writes the effective value (including the whole
 `extensions` policy) into the overlay below. `docs/ipc.md`
 has the shape of each message; which keys still lack a setter is tracked in
@@ -289,9 +290,11 @@ deliberate thing there is.
 
 ### Runtime settings
 
-The built-in settings panel is no longer shipped. Every runtime setter above
-remains available on the control socket for `artery msg` to send, and
-`config.save` writes the effective runtime values into `settings.json`.
+The built-in settings panel is no longer shipped, and `Mod4+Shift+comma` is
+unbound. Not every runtime setter name listed above is implemented yet: a
+request the compositor does not support is refused as unsupported rather than
+silently ignored. `config.save` writes the effective runtime values into
+`settings.json`.
 
 Neither deadline fires while something is holding the screen awake, and
 holding it is not only Wayland's `idle-inhibit`: `org.freedesktop.ScreenSaver`
@@ -709,6 +712,11 @@ empty, which on an OLED panel is two fewer things sitting in fixed pixels.
 | `Mod4+Shift+h j k l`, arrows | move window, carrying it to the next monitor at the edge |
 | `Mod4+1‑9` / `+Shift` | switch / move to workspace |
 | `Mod4+r` | resize mode; then `hjkl`, `Escape` to leave (scrolling and canvas bind it to something of their own; solar leaves it unbound) |
+
+The settings panel, the overview, the on-screen keyboard and the Wi-Fi and
+Bluetooth pickers have been removed: `Mod4+Shift+comma`, `Mod4+o`,
+`Mod4+Shift+n` and `Mod4+Shift+t` are unbound. `Mod4+Shift+k` remains
+`window.move up`.
 
 The chords each layout adds to these are listed with the layout below. The
 drags are not bindings at all: `Mod4` with the left button held moves the
@@ -1207,20 +1215,12 @@ namespace, over D-Bus through xdg-desktop-portal — and with nothing answering
 they all default to light.
 
 `"dark_mode": false` is what the session starts on; absent is dark, which is
-what the shell is drawn for. `Mod4+Shift+d` flips it at runtime, and a custom
-shell can set it over the socket as `config.dark_mode`, which names the state
-rather than flipping it, because a control pressed twice has to end up where it
-says it is:
-
-```sh
-viewport msg -t config.dark_mode --enabled false
-viewport msg -t config.dark_mode              # absent toggles
-```
-
-All of them end in the same call, and the portal signals the change every time,
-so applications already running follow it. It changes nothing the shell draws:
-the desktop's own palette is dark, and this is the answer given to Firefox,
-GTK and Qt.
+what the shell is drawn for. `Mod4+Shift+d` flips it at runtime, and the portal
+signals the change every time, so applications already running follow it. The
+`config.dark_mode` request name is reserved but not implemented on the control
+socket yet: `artery msg -t config.dark_mode --enabled false` is refused as
+unsupported. It changes nothing the shell draws: the desktop's own palette is
+dark, and this is the answer given to Firefox, GTK and Qt.
 
 `game_mode` is one toggle for gaming: it strips the shell's animations, hides
 the bar and pauses the wallpaper drift, cutting compositing overhead and
@@ -1759,19 +1759,9 @@ root rather than from `windows`; absent is a fifth of a second, and
 "motion": { "fade_dim": { "duration": 250 }, "fade_popups": { "duration": 150 } }
 ```
 
-**At runtime.** `config.motion` on the control socket sets the block
-without touching the file — a wallpaper cycler's cousin for animation, or a
-custom shell's controls:
-
-```sh
-viewport msg -t config.motion --duration 120 --ease linear
-```
-
-Each field is optional; only the ones given change, and the tree's leaves are
-the file's — the runtime message names the block's own pace and curve only. A
-negative or non-finite duration or slow is refused whole. The shell reapplies
-the block from the re-announced config, so a changed pace takes effect on the
-next transition rather than at the next restart.
+**At runtime.** The `config.motion` request name is reserved but not
+implemented on the control socket yet: `artery msg -t config.motion` is
+refused as unsupported. Use the config file's `motion` block.
 
 ## A window that stops responding
 
@@ -2587,16 +2577,20 @@ viewport msg -t config.clipboard_history --limit 50
 
 ## Wi-Fi and Bluetooth
 
-The reference shell no longer ships the Wi-Fi or Bluetooth pickers, and binds
-no default chord to either one. NetworkManager and BlueZ support remains in the
-compositor, with the `network.*` and `bluetooth.*` IPC available to a custom
-shell.
+The reference shell no longer ships the Wi-Fi or Bluetooth pickers, and
+`Mod4+Shift+n` / `Mod4+Shift+t` are unbound. NetworkManager and BlueZ support
+remains in the compositor, with the implemented `network.scan`,
+`network.connect`, `bluetooth.scan` and `bluetooth.device` requests available
+to a custom shell; `network.disconnect`, `network.radio` and `bluetooth.power`
+are reserved names on this branch and are not implemented yet.
 
 ## The on-screen keyboard
 
 The reference shell no longer ships an on-screen keyboard, and no default chord
-raises one. The compositor's `config.osk` setter and `osk.key` IPC remain for a
-custom shell; see [ipc.md](ipc.md).
+raises one. The `osk` config key and the `config.osk`, `osk.key` and
+`osk.wanted` names are reserved only on this branch: there is no OSK policy
+parser yet, `config.osk` is refused as unsupported, `osk.key` does not inject a
+key, and nothing emits `osk.wanted`.
 
 ## Layer-surface rules
 
