@@ -3304,13 +3304,23 @@ The `outputs` block is keyed by connector name — `DP-1`, `HDMI-A-1`, what
 
 | Key | Meaning |
 | --- | --- |
-| `mode` | `"WIDTHxHEIGHT"` or `"WIDTHxHEIGHT@RATE"`. A string, always: `"mode": 5` reads back as absent rather than being rounded into something |
-| `max_refresh` | The fastest mode at the largest size the display offers |
-| `enabled` | `false` leaves the screen off. Absent leaves it as it is, which is what every block written before this key existed means. The last output on cannot be turned off — a session with every screen dark is not one you can point at anything to fix |
-| `scale`, `transform`, `hdr`, `x`, `y` | As the same names elsewhere |
+| `mode` | `"WIDTHxHEIGHT"` or `"WIDTHxHEIGHT@RATE"`. A string, always: `"mode": 5` reads back as absent rather than being rounded into something. An explicit `mode` with a rate wins over `max_refresh`, even when one comes from `"*"` and the other from the connector entry |
+| `max_refresh` | `true` picks the fastest refresh rate at the display's preferred resolution (not the largest resolution, and not a faster mode at a smaller size); an explicit `mode` wins over it. `false` or absent keeps the preferred-resolution default |
+| `enabled` | `false` leaves the screen off on boot and replug. Absent leaves it as it is, which is what every block written before this key existed means. The last output on cannot be turned off — a session with every screen dark is not one you can point at anything to fix — so when every head would be disabled the first stays enabled and the refusal is logged |
+| `scale`, `transform`, `hdr`, `x`, `y` | As the same names elsewhere; resolved against the connector's real modes on boot and replug. `x`/`y` place the logical output, and absent values keep the existing position or append after the current logical extents |
 | `mirror` | Source connector to scan out. Sink remains a physical head but owns no workspace/input rectangle. Same GPU, transformed mode and scale required in the first implementation; no self mirrors, missing source, chains or cycles |
 | `vrr` | `off`, `always`, `fullscreen`, or `game-or-video`, per physical output. `game-or-video` follows committed `wp_content_type_v1` Game/Video and stays off when unavailable |
 | `icc` | Path to an ICC profile to read this monitor's colour from. A relative path is beside the config file. Two things are read: the `vcgt` tag — the table a profiler stored for the video card — applied as a gamma ramp under whatever a night-light client asks for, and the display's colour transform: sRGB in, what this monitor needs out, baked into a cube. A matrix-and-curve profile (`rXYZ`/`gXYZ`/`bXYZ` plus `rTRC`/`gTRC`/`bTRC`) is read backwards; a LUT profile is read forwards through its PCS-to-device tag — `B2D1` (v4 float) first, then `B2A1`, then `B2A0` — of the `mft1`, `mft2`, `mBA ` or `mpet` type, and a LUT profile that carries only device-to-PCS tables (`A2B1`/`A2B0`/`A2B2`, `D2B1`, of the `mft1`, `mft2`, `mAB ` or `mpet` type) is inverted at bake time instead, a PCS that falls outside the device gamut clamped to its boundary. Both `XYZ ` and `Lab ` PCS are read, at 8-bit v2, 16-bit v2 and v4, and in `mpet`'s float. The matrix description wins when a profile carries both. The cube is uploaded and sampled by the Vulkan renderer after the parametric conversion, so the output is drawn in the panel's own space; on GLES and for YCbCr video the parametric conversion is used instead. A profile that cannot be read whole or inverted — a non-RGB device space, a corrupt tag, a non-invertible curve, matrix or CLUT — is not transformed at all, and the log names the rule that refused it |
+
+Fields named by a connector entry override `"*"` field-by-field, whichever
+order the two appear in; a field in neither leaves the remembered value (or
+the display default for a new head). `"DP-2": { "scale": 1.5 }` therefore
+changes only `scale` for that connector and inherits everything else from
+`"*"`. Profiles are resolved against the connector's actual mode list both on
+initial discovery and on replug. Mode precedence is: explicit `mode` (a rate
+beats `max_refresh`) over `max_refresh` over the remembered mode on replug,
+with the display's preferred resolution at its highest refresh as the
+no-config fallback. Unaffected heads keep their live state on replug.
 
 The older global `adaptive_sync` boolean remains supported. `false` is the
 default `off`, `true` is `always`, and an output's `vrr` overrides that default.
@@ -3405,12 +3415,16 @@ is only as stable as the order the seat enumerates cards in. Where that matters,
 advertises 120Hz as preferred, and a compositor that takes the display's word
 for it runs at half the rate the monitor was bought for — which is what this
 one did until these keys were honoured. `"max_refresh": true` is the short way
-to say "as fast as it goes"; `mode` with a rate is the exact way.
+to say "as fast as it goes at the preferred size"; `mode` with a rate is the
+exact way, and wins over `max_refresh` when both name the output.
 
 The rate is matched to the nearest whole hertz, because the kernel reports
 239765 millihertz where a person writes 240. A size that exists at no such rate
 uses the fastest mode of that size and says so in the log — the resolution is
-the part you can see.
+the part you can see. A size the connector does not advertise at all falls back
+to the preferred mode and logs which requested mode was unavailable. Replugging
+resolves the same profile again, so a monitor that comes back gets the same
+chosen mode, scale, rotation and placement.
 
 **A monitor that comes back goes back where it was.** A connector reappearing —
 a display waking from its own standby, a cable replugged, a KVM switching over —

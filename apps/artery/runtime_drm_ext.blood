@@ -112,6 +112,9 @@ pub struct DrmHotplugPlan {
     pub fb_width: u32 = 0u32
     pub fb_height: u32 = 0u32
     pub primary_refresh: i32 = 60000i32
+    pub explicit_x_names: Vec<str> = []
+    pub explicit_y_names: Vec<str> = []
+    pub diagnostics: Vec<str> = []
 }
 
 /// Outcome of the first DRM submission gate for a newly planned/rebound head.
@@ -315,31 +318,30 @@ pub fn plan_drm_hotplug(
                 }
                 continue
             }
-            let chosen_opt = find_drm_mode_index(modes.view_of(), eff_w.to_i32(), eff_h.to_i32(), eff_r.to_i32())
-            let mode_pick: Option<(u64, u32, u32, u32)> = match chosen_opt {
-                .Some(mi) => {
-                    let m = modes[mi]
-                    let rm = if m.refresh_mhz > 0u32 { m.refresh_mhz } else { 60000u32 }
-                    .Some((mi, m.width, m.height, rm))
-                }
-                .None => artery.runtime.pick_drm_preferred_mode(modes.view_of())
+            let prof = artery.state.outputs.resolve_output_profile(
+                state.config.outputs,
+                info.name,
+                modes.view_of(),
+                .Some(old_info.clone()),
+            )
+            if prof.diagnostic is .Some(msg) {
+                plan.diagnostics.push(msg.clone())
             }
-            if mode_pick is .Some((mi, mw, mh, mr)) {
-                if artery.runtime.pick_drm_output_crtc(crtcs, planes, used_crtcs.view_of(), c.crtc_id) is .Some(crtc) {
-                    used_crtcs.push(crtc)
-                    info.width = mw
-                    info.height = mh
-                    info.refresh_mhz = mr
-                    eff_w = mw
-                    eff_h = mh
-                    eff_r = mr
-                    rebind_meta = .Some((mi, crtc))
-                } else {
-                    if !plan.removed_names.contains(old_info.name) {
-                        plan.removed_names.push(old_info.name.clone())
-                    }
-                    continue
-                }
+            info.width = prof.width
+            info.height = prof.height
+            info.refresh_mhz = prof.refresh_mhz
+            info.scale = prof.scale
+            info.transform = prof.transform.clone()
+            info.enabled = prof.enabled
+            info.power = prof.enabled
+            if prof.x is .Some(px) { info.x = px }
+            if prof.y is .Some(py) { info.y = py }
+            if artery.runtime.pick_drm_output_crtc(crtcs, planes, used_crtcs.view_of(), c.crtc_id) is .Some(crtc) {
+                used_crtcs.push(crtc)
+                eff_w = prof.width
+                eff_h = prof.height
+                eff_r = prof.refresh_mhz
+                rebind_meta = .Some((prof.mode_idx, crtc))
             } else {
                 if !plan.removed_names.contains(old_info.name) {
                     plan.removed_names.push(old_info.name.clone())
@@ -371,6 +373,8 @@ pub fn plan_drm_hotplug(
         so.transform = out_tr
         so.scale = int_sc
         so.fractional_scale_120 = std.num.max(120u32, (out_scale * 120.0).round().to_u32())
+        so.enabled = info.enabled
+        so.power_on = info.power
         so.physical_w_mm = phys_w
         so.physical_h_mm = phys_h
         let mode_list = build_space_modes(modes.view_of(), eff_w, eff_h, eff_r)
@@ -397,7 +401,7 @@ pub fn plan_drm_hotplug(
                     refresh_mhz: eff_r.to_i32(),
                     name: info.name.clone(),
                     dirty: true,
-                    dpms_on: true,
+                    dpms_on: info.enabled && info.power,
                     hdr_capable: c.has_hdr_metadata,
                     vrr_capable: c.vrr_capable,
                     output_id: so.id,
@@ -415,6 +419,7 @@ pub fn plan_drm_hotplug(
                     height: eff_h,
                     refresh_mhz: eff_r.to_i32(),
                     name: info.name.clone(),
+                    dpms_on: info.enabled && info.power,
                     output_id: so.id,
                 },
             },
@@ -442,67 +447,97 @@ pub fn plan_drm_hotplug(
             plan.rejected_names.push(oname)
             continue
         }
-        if artery.runtime.pick_drm_preferred_mode(modes.view_of()) is .Some((mode_idx, mw, mh, mr)) {
-            if artery.runtime.pick_drm_output_crtc(crtcs, planes, used_crtcs.view_of(), c.crtc_id) is .Some(crtc) {
-                max_oid += 1u64
-                let oid = max_oid
-                used_crtcs.push(crtc)
-                let phys_w = if c.physical_w_mm > 0u32 { c.physical_w_mm.to_i32() } else { 597i32 }
-                let phys_h = if c.physical_h_mm > 0u32 { c.physical_h_mm.to_i32() } else { 336i32 }
-                let info = artery.state.outputs.OutputInfo {
-                    name: oname.clone(),
-                    width: mw,
-                    height: mh,
-                    refresh_mhz: mr,
-                    x: next_x,
-                    y: 0i32,
-                    active: plan.next_infos.is_empty(),
-                    primary: plan.next_infos.is_empty(),
-                    hdr_capable: c.has_hdr_metadata,
-                    vrr_capable: c.vrr_capable,
+        let prof = artery.state.outputs.resolve_output_profile(
+            state.config.outputs,
+            oname,
+            modes.view_of(),
+            .None,
+        )
+        if prof.diagnostic is .Some(msg) {
+            plan.diagnostics.push(msg.clone())
+        }
+        if artery.runtime.pick_drm_output_crtc(crtcs, planes, used_crtcs.view_of(), c.crtc_id) is .Some(crtc) {
+            max_oid += 1u64
+            let oid = max_oid
+            used_crtcs.push(crtc)
+            let phys_w = if c.physical_w_mm > 0u32 { c.physical_w_mm.to_i32() } else { 597i32 }
+            let phys_h = if c.physical_h_mm > 0u32 { c.physical_h_mm.to_i32() } else { 336i32 }
+            let pos_x: i32 = match prof.x {
+                .Some(v) => {
+                    plan.explicit_x_names.push(oname.clone())
+                    v
                 }
-                let (lw, _lh) = output_logical_size(mw.to_i32(), mh.to_i32(), 1.0, 0i32)
-                next_x += std.num.max(1i32, lw)
-                let mode_list = build_space_modes(modes.view_of(), mw, mh, mr)
-                let cm = match space_current_mode_index(mode_list.view_of(), mw, mh, mr) {
-                    .Some(i) => i,
-                    .None => 0u64,
-                }
-                let so = vein.desktop.Output.new(
-                    oid, oname, "Artery", oname, "",
-                    phys_w, phys_h, mw.to_i32(), mh.to_i32(), mr.to_i32()
-                )
-                so.x = info.x
-                so.y = 0i32
-                so.scale = 1i32
-                so.fractional_scale_120 = 120u32
-                so.transform = 0u32
-                so.modes = move mode_list
-                so.current_mode = cm
-                so.usable_rect = so.logical_rect()
-                let slot = artery.runtime.DrmOutputSlot {
-                    connector_id: c.connector_id,
-                    crtc_id: crtc,
-                    mode_idx: mode_idx.to_u32(),
-                    x: std.num.max(info.x, 0i32).to_u32(),
-                    y: 0u32,
-                    width: mw,
-                    height: mh,
-                    refresh_mhz: mr.to_i32(),
-                    name: oname.clone(),
-                    dirty: true,
-                    dpms_on: true,
-                    hdr_capable: c.has_hdr_metadata,
-                    vrr_capable: c.vrr_capable,
-                    output_id: oid,
-                }
-                plan.added_names.push(oname.clone())
-                plan.next_infos.push(move info)
-                plan.next_space.push(move so)
-                plan.next_slots.push(move slot)
-            } else {
-                plan.rejected_names.push(oname)
+                .None => next_x,
             }
+            let pos_y: i32 = match prof.y {
+                .Some(v) => {
+                    plan.explicit_y_names.push(oname.clone())
+                    v
+                }
+                .None => 0i32,
+            }
+            let tr_code = artery.state.outputs.output_transform_code(prof.transform)
+            let info = artery.state.outputs.OutputInfo {
+                name: oname.clone(),
+                width: prof.width,
+                height: prof.height,
+                refresh_mhz: prof.refresh_mhz,
+                scale: prof.scale,
+                transform: prof.transform.clone(),
+                x: pos_x,
+                y: pos_y,
+                enabled: prof.enabled,
+                power: prof.enabled,
+                active: plan.next_infos.is_empty(),
+                primary: plan.next_infos.is_empty(),
+                hdr_capable: c.has_hdr_metadata,
+                vrr_capable: c.vrr_capable,
+            }
+            let (lw, _lh) = output_logical_size(prof.width.to_i32(), prof.height.to_i32(), prof.scale, tr_code)
+            let right = pos_x + std.num.max(lw, 1i32)
+            if right > next_x {
+                next_x = right
+            }
+            let mode_list = build_space_modes(modes.view_of(), prof.width, prof.height, prof.refresh_mhz)
+            let cm = match space_current_mode_index(mode_list.view_of(), prof.width, prof.height, prof.refresh_mhz) {
+                .Some(i) => i,
+                .None => 0u64,
+            }
+            let int_sc = std.num.max(1i32, prof.scale.round().to_i32())
+            let so = vein.desktop.Output.new(
+                oid, oname, "Artery", oname, "",
+                phys_w, phys_h, prof.width.to_i32(), prof.height.to_i32(), prof.refresh_mhz.to_i32()
+            )
+            so.x = info.x
+            so.y = info.y
+            so.scale = int_sc
+            so.fractional_scale_120 = std.num.max(120u32, (prof.scale * 120.0).round().to_u32())
+            so.transform = tr_code.to_u32()
+            so.enabled = prof.enabled
+            so.power_on = prof.enabled
+            so.modes = move mode_list
+            so.current_mode = cm
+            so.usable_rect = so.logical_rect()
+            let slot = artery.runtime.DrmOutputSlot {
+                connector_id: c.connector_id,
+                crtc_id: crtc,
+                mode_idx: prof.mode_idx.to_u32(),
+                x: std.num.max(info.x, 0i32).to_u32(),
+                y: std.num.max(info.y, 0i32).to_u32(),
+                width: prof.width,
+                height: prof.height,
+                refresh_mhz: prof.refresh_mhz.to_i32(),
+                name: oname.clone(),
+                dirty: true,
+                dpms_on: prof.enabled,
+                hdr_capable: c.has_hdr_metadata,
+                vrr_capable: c.vrr_capable,
+                output_id: oid,
+            }
+            plan.added_names.push(oname.clone())
+            plan.next_infos.push(move info)
+            plan.next_space.push(move so)
+            plan.next_slots.push(move slot)
         } else {
             plan.rejected_names.push(oname)
         }
@@ -524,31 +559,8 @@ pub fn plan_drm_hotplug(
             plan.removed_names.push(nm.clone())
         }
     }
-    // Guarantee active/primary output selection on the next topology.
-    if !plan.next_infos.is_empty() {
-        let has_primary = false
-        let has_active = false
-        let first_primary_idx: u64 = 0u64
-        let first_active_idx: u64 = 0u64
-        for i in 0..plan.next_infos.len() {
-            if plan.next_infos[i].primary {
-                if !has_primary { first_primary_idx = i }
-                has_primary = true
-            }
-            if plan.next_infos[i].active {
-                if !has_active { first_active_idx = i }
-                has_active = true
-            }
-        }
-        if !has_primary {
-            let pi = if has_active { first_active_idx } else { 0u64 }
-            plan.next_infos[pi].primary = true
-        }
-        if !has_active {
-            let ai = if has_primary { first_primary_idx } else { 0u64 }
-            plan.next_infos[ai].active = true
-        }
-    }
+    // Guarantee active/primary output selection and a non-dark layout.
+    ensure_plan_active_primary(mut plan)
     let (fb_w, fb_h) = artery.state.outputs.outputs_desktop_bounds(plan.next_infos.view_of())
     plan.fb_width = fb_w
     plan.fb_height = fb_h
@@ -780,6 +792,9 @@ pub fn apply_drm_hotplug_plan(
     mut state: artery.state.ArteryState,
     plan: DrmHotplugPlan,
 ) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    for di in 0..plan.diagnostics.len() {
+        artery.sys.log_err("drm hotplug: ${plan.diagnostics[di]}")
+    }
     if !plan.changed {
         return false
     }
@@ -1014,6 +1029,13 @@ pub fn apply_drm_hotplug_plan(
         for i in 0..plan.removed_names.len() {
             artery.sys.log_err("drm hotplug: disconnected ${plan.removed_names[i]}")
         }
+        for i in 0..plan.next_infos.len() {
+            let inf = plan.next_infos[i]
+            if drm_str_list_contains(plan.added_names.view_of(), inf.name)
+                || drm_str_list_contains(plan.replaced_names.view_of(), inf.name) {
+                artery.sys.log_err("drm hotplug: ${inf.name} profile mode=${inf.width}x${inf.height}@${inf.refresh_mhz}mHz scale=${inf.scale} transform=${inf.transform} at ${inf.x},${inf.y} enabled=${inf.enabled}")
+            }
+        }
         artery.sys.log_err("drm hotplug: +${plan.added_names.len()} ~${plan.replaced_names.len()} -${plan.removed_names.len()} outputs (total=${state.outputs.list.len()})")
     }
     true
@@ -1029,29 +1051,60 @@ priv fn gate_outcome_index(xs: [DrmGateOutcome], name: str) -> Option<u64> {
 }
 
 priv fn ensure_plan_active_primary(mut plan: DrmHotplugPlan) {
-    if !plan.next_infos.is_empty() {
-        let has_primary = false
-        let has_active = false
-        let first_primary_idx: u64 = 0u64
-        let first_active_idx: u64 = 0u64
-        for i in 0..plan.next_infos.len() {
-            if plan.next_infos[i].primary {
-                if !has_primary { first_primary_idx = i }
-                has_primary = true
+    if plan.next_infos.is_empty() {
+        return
+    }
+    // Disabled heads never own active/primary, and the last-head guard keeps at
+    // least the first head enabled so a configured layout can never go all-dark.
+    let first_enabled: Option<u64> = .None
+    for i in 0..plan.next_infos.len() {
+        if plan.next_infos[i].enabled {
+            if first_enabled is .None {
+                first_enabled = .Some(i)
             }
-            if plan.next_infos[i].active {
-                if !has_active { first_active_idx = i }
-                has_active = true
+        } else {
+            plan.next_infos[i].active = false
+            plan.next_infos[i].primary = false
+        }
+    }
+    let enabled_idx: u64 = match first_enabled {
+        .Some(i) => i,
+        .None => {
+            let forced_name = plan.next_infos[0].name.clone()
+            plan.next_infos[0].enabled = true
+            plan.next_infos[0].power = true
+            if !plan.next_space.is_empty() {
+                plan.next_space[0].enabled = true
+                plan.next_space[0].power_on = true
             }
+            if !plan.next_slots.is_empty() {
+                plan.next_slots[0].dpms_on = true
+            }
+            plan.diagnostics.push("output profile disables every output; keeping $forced_name enabled")
+            0u64
         }
-        if !has_primary {
-            let pi = if has_active { first_active_idx } else { 0u64 }
-            plan.next_infos[pi].primary = true
+    }
+    let has_primary = false
+    let has_active = false
+    let first_primary_idx: u64 = enabled_idx
+    let first_active_idx: u64 = enabled_idx
+    for i in 0..plan.next_infos.len() {
+        if plan.next_infos[i].primary {
+            if !has_primary { first_primary_idx = i }
+            has_primary = true
         }
-        if !has_active {
-            let ai = if has_primary { first_primary_idx } else { 0u64 }
-            plan.next_infos[ai].active = true
+        if plan.next_infos[i].active {
+            if !has_active { first_active_idx = i }
+            has_active = true
         }
+    }
+    if !has_primary {
+        let pi = if has_active { first_active_idx } else { enabled_idx }
+        plan.next_infos[pi].primary = true
+    }
+    if !has_active {
+        let ai = if has_primary { first_primary_idx } else { enabled_idx }
+        plan.next_infos[ai].active = true
     }
 }
 
@@ -1216,6 +1269,9 @@ pub fn reconcile_drm_hotplug(
     while attempt < max_attempts {
         let plan = plan_drm_hotplug(rt, state, probes, crtcs, planes, failed.view_of())
         if !plan.changed {
+            for di in 0..plan.diagnostics.len() {
+                artery.sys.log_err("drm hotplug: ${plan.diagnostics[di]}")
+            }
             for ri in 0..plan.rejected_names.len() {
                 artery.sys.log_err("drm hotplug: connected ${plan.rejected_names[ri]} not advertised (no modes or compatible CRTC)")
             }
@@ -1276,6 +1332,18 @@ pub fn reconcile_drm_hotplug(
             }
             let slot0 = attempt_plan.next_slots[oi].clone()
             let is_replaced = drm_str_list_contains(attempt_plan.replaced_names.view_of(), nm)
+            if !slot0.dpms_on {
+                // Configured-off head stays dark: publish it without lighting
+                // the CRTC or submitting a first frame.
+                outcomes.push(DrmGateOutcome {
+                    name: nm.clone(),
+                    is_replaced,
+                    status: .Ready,
+                    slot: slot0.clone(),
+                    rc: 0i32,
+                })
+                continue
+            }
             let res = try_submit_drm_first_frame(
                 mut rt, state, d, slot0, attempt_plan.next_slots.len(),
                 attempt_plan.fb_width, attempt_plan.fb_height
@@ -1326,37 +1394,51 @@ pub fn reconcile_drm_hotplug(
             }
             let outcome = outcomes[oidx].clone()
             if is_added {
+                let pinned_x = drm_str_list_contains(attempt_plan.explicit_x_names.view_of(), nm)
+                let pinned_y = drm_str_list_contains(attempt_plan.explicit_y_names.view_of(), nm)
+                let final_x = if pinned_x { info0.x } else { next_x }
+                let final_y = if pinned_y { info0.y } else { 0i32 }
                 match outcome.status {
                     .Ready => {
+                        let right = final_x + lw0
+                        if pinned_x {
+                            if right > next_x { next_x = right }
+                        } else {
+                            next_x = right
+                        }
                         let info = info0.clone()
-                        info.x = next_x
-                        info.y = 0i32
+                        info.x = final_x
+                        info.y = final_y
                         let so = space0.clone()
-                        so.x = next_x
-                        so.y = 0i32
+                        so.x = final_x
+                        so.y = final_y
                         so.usable_rect = so.logical_rect()
                         let slot = outcome.slot.clone()
-                        slot.x = std.num.max(next_x, 0i32).to_u32()
-                        slot.y = 0u32
-                        next_x += lw0
+                        slot.x = std.num.max(final_x, 0i32).to_u32()
+                        slot.y = std.num.max(final_y, 0i32).to_u32()
                         next_infos.push(move info)
                         next_space.push(move so)
                         next_slots.push(move slot)
                         kept_added.push(nm.clone())
                     }
                     .Busy => {
+                        let right = final_x + lw0
+                        if pinned_x {
+                            if right > next_x { next_x = right }
+                        } else {
+                            next_x = right
+                        }
                         let info = info0.clone()
-                        info.x = next_x
-                        info.y = 0i32
+                        info.x = final_x
+                        info.y = final_y
                         let so = space0.clone()
-                        so.x = next_x
-                        so.y = 0i32
+                        so.x = final_x
+                        so.y = final_y
                         so.usable_rect = so.logical_rect()
                         let slot = outcome.slot.clone()
-                        slot.x = std.num.max(next_x, 0i32).to_u32()
-                        slot.y = 0u32
+                        slot.x = std.num.max(final_x, 0i32).to_u32()
+                        slot.y = std.num.max(final_y, 0i32).to_u32()
                         slot.dirty = true
-                        next_x += lw0
                         artery.sys.log_err("drm hotplug: connected ${nm} first submission busy; holding pending")
                         pending_new.push(artery.runtime.PendingDrmOutput {
                             slot: move slot,
