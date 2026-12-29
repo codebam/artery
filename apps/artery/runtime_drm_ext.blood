@@ -82,6 +82,754 @@ pub fn find_drm_mode_index(modes: [vein.backend.DrmMode], width: i32, height: i3
     best
 }
 
+/// Deterministic connector + mode snapshot consumed by hotplug planning.
+pub struct DrmHotplugConnector {
+    pub connector_id: u32
+    pub connector_type: u32
+    pub connector_type_id: u32
+    pub connected: bool
+    pub non_desktop: bool
+    pub crtc_id: u32
+    pub physical_w_mm: u32
+    pub physical_h_mm: u32
+    pub has_hdr_metadata: bool
+    pub vrr_capable: bool
+    pub modes: Vec<vein.backend.DrmMode>
+}
+
+/// Pure reconciliation plan for `rt.drm_outputs`, `state.outputs.list`, and
+/// `rt.space.outputs`. Added slots carry CRTC/mode/geometry but no scanout
+/// resources yet; `prepare_drm_output_slot_scanout` fills those before apply.
+pub struct DrmHotplugPlan {
+    pub changed: bool = false
+    pub next_infos: Vec<artery.state.outputs.OutputInfo> = []
+    pub next_space: Vec<vein.desktop.Output> = []
+    pub next_slots: Vec<artery.runtime.DrmOutputSlot> = []
+    pub added_names: Vec<str> = []
+    pub removed_names: Vec<str> = []
+    pub rejected_names: Vec<str> = []
+    pub fb_width: u32 = 0u32
+    pub fb_height: u32 = 0u32
+    pub primary_refresh: i32 = 60000i32
+}
+
+priv fn drm_str_list_contains(xs: [str], v: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_space_output_in_list(list: [vein.desktop.Output], name: str) -> Option<vein.desktop.Output> {
+    for i in 0..list.len() {
+        if list[i].name == name {
+            return .Some(list[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_slot_by_name(slots: [artery.runtime.DrmOutputSlot], name: str) -> Option<artery.runtime.DrmOutputSlot> {
+    for i in 0..slots.len() {
+        if slots[i].name == name {
+            return .Some(slots[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn build_space_modes(modes: [vein.backend.DrmMode], eff_w: u32, eff_h: u32, eff_r: u32) -> Vec<vein.desktop.Mode> {
+    let out: Vec<vein.desktop.Mode> = []
+    for i in 0..modes.len() {
+        let m = modes[i]
+        let mr = if m.refresh_mhz > 0u32 { m.refresh_mhz.to_i32() } else { 60000i32 }
+        out.push(vein.desktop.Mode.new(m.width.to_i32(), m.height.to_i32(), mr, m.preferred))
+    }
+    let cw = std.num.max(eff_w.to_i32(), 1i32)
+    let ch = std.num.max(eff_h.to_i32(), 1i32)
+    let cr = if eff_r > 0u32 { eff_r.to_i32() } else { 60000i32 }
+    let has_chosen = for i in 0..out.len() {
+        let m = out[i]
+        if m.width == cw && m.height == ch && m.refresh_mhz == cr {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_chosen {
+        out.push(vein.desktop.Mode.new(cw, ch, cr, true))
+    }
+    out
+}
+
+priv fn space_current_mode_index(modes: [vein.desktop.Mode], w: u32, h: u32, r: u32) -> Option<u64> {
+    let cw = w.to_i32()
+    let ch = h.to_i32()
+    let cr = if r > 0u32 { r.to_i32() } else { 60000i32 }
+    for i in 0..modes.len() {
+        let m = modes[i]
+        if m.width == cw && m.height == ch && m.refresh_mhz == cr {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Pure hotplug reconciliation: dedupe connector notices, preserve surviving
+/// outputs/slots/modes/geometry, allocate a free compatible CRTC and preferred
+/// mode for each new head, and compute updated desktop bounds. `rejected` names
+/// (e.g. failed scanout allocation on a retry) are skipped without advertising.
+pub fn plan_drm_hotplug(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    conns: [DrmHotplugConnector],
+    crtcs: [vein.backend.RawDrmCrtcInfo],
+    planes: [vein.backend.RawDrmPlaneInfo],
+    rejected: [str],
+) -> DrmHotplugPlan {
+    let plan = DrmHotplugPlan {}
+    // Dedupe duplicate connector notices by connector_id; first notice wins.
+    let seen_conn_ids: Vec<u32> = []
+    let probe_idx: Vec<u64> = []
+    for i in 0..conns.len() {
+        let c = conns[i]
+        if !c.connected || c.non_desktop {
+            continue
+        }
+        if seen_conn_ids.contains(c.connector_id) {
+            continue
+        }
+        seen_conn_ids.push(c.connector_id)
+        probe_idx.push(i)
+    }
+    let probe_by_name: Map<str, u64> = Map.new()
+    for pi in 0..probe_idx.len() {
+        let idx = probe_idx[pi]
+        let c = conns[idx]
+        let nm = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
+        if !probe_by_name.contains(nm) {
+            probe_by_name.insert(move nm, move idx)
+        }
+    }
+    // Existing slots on still-connected connectors keep their CRTC busy.
+    let used_crtcs: Vec<u32> = []
+    for oi in 0..rt.drm_outputs.len() {
+        let sname = rt.drm_outputs[oi].name
+        if probe_by_name.contains(sname) {
+            let cid = rt.drm_outputs[oi].crtc_id
+            if cid != 0u32 && !used_crtcs.contains(cid) {
+                used_crtcs.push(cid)
+            }
+        }
+    }
+    // CRTCs leased to non-desktop heads are unavailable to desktop outputs.
+    for li in 0..rt.active_lease_crtcs.len() {
+        let cid = rt.active_lease_crtcs[li].1
+        if cid != 0u32 && !used_crtcs.contains(cid) {
+            used_crtcs.push(cid)
+        }
+    }
+    let max_oid: u64 = 0u64
+    for i in 0..rt.space.outputs.len() {
+        if rt.space.outputs[i].id > max_oid { max_oid = rt.space.outputs[i].id }
+    }
+    for i in 0..rt.drm_outputs.len() {
+        if rt.drm_outputs[i].output_id > max_oid { max_oid = rt.drm_outputs[i].output_id }
+    }
+    for i in 0..rt.wl_output_globals.len() {
+        if rt.wl_output_globals[i].0 > max_oid { max_oid = rt.wl_output_globals[i].0 }
+    }
+    let retained_names: Vec<str> = []
+    // Retain connected existing outputs in their current order.
+    for si in 0..state.outputs.list.len() {
+        let old_info = state.outputs.list[si].clone()
+        if !probe_by_name.contains(old_info.name) {
+            if !plan.removed_names.contains(old_info.name) {
+                plan.removed_names.push(old_info.name.clone())
+            }
+            continue
+        }
+        let pi = probe_by_name.get_cloned(old_info.name) ?? 0u64
+        let c = conns[pi]
+        let modes = c.modes.clone()
+        let info = old_info.clone()
+        info.hdr_capable = c.has_hdr_metadata
+        info.vrr_capable = c.vrr_capable
+        let eff_w = info.width
+        let eff_h = info.height
+        let eff_r = info.refresh_mhz
+        let out_scale = if info.scale > 0.0 && !info.scale.is_nan() && !info.scale.is_infinite() { info.scale } else { 1.0 }
+        let out_tr = transform_str_to_u32(info.transform)
+        let int_sc = std.num.max(1i32, out_scale.round().to_i32())
+        let phys_w = if c.physical_w_mm > 0u32 { c.physical_w_mm.to_i32() } else { 597i32 }
+        let phys_h = if c.physical_h_mm > 0u32 { c.physical_h_mm.to_i32() } else { 336i32 }
+        let so_opt = find_space_output_in_list(rt.space.outputs.view_of(), info.name)
+        let so = match so_opt {
+            .Some(existing) => existing,
+            .None => {
+                let sid = match find_slot_by_name(rt.drm_outputs.view_of(), info.name) {
+                    .Some(sl) => sl.output_id,
+                    .None => 0u64,
+                }
+                vein.desktop.Output.new(
+                    sid, info.name, "Artery", info.name, "",
+                    phys_w, phys_h, eff_w.to_i32(), eff_h.to_i32(), eff_r.to_i32()
+                )
+            }
+        }
+        so.x = info.x
+        so.y = info.y
+        so.transform = out_tr
+        so.scale = int_sc
+        so.fractional_scale_120 = std.num.max(120u32, (out_scale * 120.0).round().to_u32())
+        so.physical_w_mm = phys_w
+        so.physical_h_mm = phys_h
+        let mode_list = build_space_modes(modes.view_of(), eff_w, eff_h, eff_r)
+        let cm = match space_current_mode_index(mode_list.view_of(), eff_w, eff_h, eff_r) {
+            .Some(i) => i,
+            .None => 0u64,
+        }
+        so.modes = move mode_list
+        so.current_mode = cm
+        so.usable_rect = so.logical_rect()
+        let slot_opt = find_slot_by_name(rt.drm_outputs.view_of(), info.name)
+        let slot = match slot_opt {
+            .Some(existing) => existing,
+            .None => artery.runtime.DrmOutputSlot {
+                connector_id: c.connector_id,
+                crtc_id: 0u32,
+                mode_idx: 0u32,
+                x: std.num.max(info.x, 0i32).to_u32(),
+                y: std.num.max(info.y, 0i32).to_u32(),
+                width: eff_w,
+                height: eff_h,
+                refresh_mhz: eff_r.to_i32(),
+                name: info.name.clone(),
+                output_id: so.id,
+            },
+        }
+        retained_names.push(info.name.clone())
+        plan.next_infos.push(info)
+        plan.next_space.push(move so)
+        plan.next_slots.push(move slot)
+    }
+    // New heads are appended after retained outputs, using the live logical bounds.
+    let next_x = artery.state.outputs.outputs_next_x(plan.next_infos.view_of())
+    for pi in 0..probe_idx.len() {
+        let idx = probe_idx[pi]
+        let c = conns[idx]
+        let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
+        if drm_str_list_contains(retained_names.view_of(), oname) {
+            continue
+        }
+        if drm_str_list_contains(rejected, oname) {
+            continue
+        }
+        let modes = c.modes.clone()
+        if modes.is_empty() {
+            plan.rejected_names.push(oname)
+            continue
+        }
+        if artery.runtime.pick_drm_preferred_mode(modes.view_of()) is .Some((mode_idx, mw, mh, mr)) {
+            if artery.runtime.pick_drm_output_crtc(crtcs, planes, used_crtcs.view_of(), c.crtc_id) is .Some(crtc) {
+                max_oid += 1u64
+                let oid = max_oid
+                used_crtcs.push(crtc)
+                let phys_w = if c.physical_w_mm > 0u32 { c.physical_w_mm.to_i32() } else { 597i32 }
+                let phys_h = if c.physical_h_mm > 0u32 { c.physical_h_mm.to_i32() } else { 336i32 }
+                let info = artery.state.outputs.OutputInfo {
+                    name: oname.clone(),
+                    width: mw,
+                    height: mh,
+                    refresh_mhz: mr,
+                    x: next_x,
+                    y: 0i32,
+                    active: plan.next_infos.is_empty(),
+                    primary: plan.next_infos.is_empty(),
+                    hdr_capable: c.has_hdr_metadata,
+                    vrr_capable: c.vrr_capable,
+                }
+                let (lw, _lh) = output_logical_size(mw.to_i32(), mh.to_i32(), 1.0, 0i32)
+                next_x += std.num.max(1i32, lw)
+                let mode_list = build_space_modes(modes.view_of(), mw, mh, mr)
+                let cm = match space_current_mode_index(mode_list.view_of(), mw, mh, mr) {
+                    .Some(i) => i,
+                    .None => 0u64,
+                }
+                let so = vein.desktop.Output.new(
+                    oid, oname, "Artery", oname, "",
+                    phys_w, phys_h, mw.to_i32(), mh.to_i32(), mr.to_i32()
+                )
+                so.x = info.x
+                so.y = 0i32
+                so.scale = 1i32
+                so.fractional_scale_120 = 120u32
+                so.transform = 0u32
+                so.modes = move mode_list
+                so.current_mode = cm
+                so.usable_rect = so.logical_rect()
+                let slot = artery.runtime.DrmOutputSlot {
+                    connector_id: c.connector_id,
+                    crtc_id: crtc,
+                    mode_idx: mode_idx.to_u32(),
+                    x: std.num.max(info.x, 0i32).to_u32(),
+                    y: 0u32,
+                    width: mw,
+                    height: mh,
+                    refresh_mhz: mr.to_i32(),
+                    name: oname.clone(),
+                    dirty: true,
+                    dpms_on: true,
+                    hdr_capable: c.has_hdr_metadata,
+                    vrr_capable: c.vrr_capable,
+                    output_id: oid,
+                }
+                plan.added_names.push(oname.clone())
+                plan.next_infos.push(move info)
+                plan.next_space.push(move so)
+                plan.next_slots.push(move slot)
+            } else {
+                plan.rejected_names.push(oname)
+            }
+        } else {
+            plan.rejected_names.push(oname)
+        }
+    }
+    // Removed outputs also include stale space outputs or slots with no logical info.
+    for oi in 0..rt.space.outputs.len() {
+        let nm = rt.space.outputs[oi].name
+        if !drm_str_list_contains(retained_names.view_of(), nm)
+            && !drm_str_list_contains(plan.added_names.view_of(), nm)
+            && !plan.removed_names.contains(nm) {
+            plan.removed_names.push(nm.clone())
+        }
+    }
+    for oi in 0..rt.drm_outputs.len() {
+        let nm = rt.drm_outputs[oi].name
+        if !drm_str_list_contains(retained_names.view_of(), nm)
+            && !drm_str_list_contains(plan.added_names.view_of(), nm)
+            && !plan.removed_names.contains(nm) {
+            plan.removed_names.push(nm.clone())
+        }
+    }
+    // Guarantee active/primary output selection on the next topology.
+    if !plan.next_infos.is_empty() {
+        let has_primary = false
+        let has_active = false
+        let first_primary_idx: u64 = 0u64
+        let first_active_idx: u64 = 0u64
+        for i in 0..plan.next_infos.len() {
+            if plan.next_infos[i].primary {
+                if !has_primary { first_primary_idx = i }
+                has_primary = true
+            }
+            if plan.next_infos[i].active {
+                if !has_active { first_active_idx = i }
+                has_active = true
+            }
+        }
+        if !has_primary {
+            let pi = if has_active { first_active_idx } else { 0u64 }
+            plan.next_infos[pi].primary = true
+        }
+        if !has_active {
+            let ai = if has_primary { first_primary_idx } else { 0u64 }
+            plan.next_infos[ai].active = true
+        }
+    }
+    let (fb_w, fb_h) = artery.state.outputs.outputs_desktop_bounds(plan.next_infos.view_of())
+    plan.fb_width = fb_w
+    plan.fb_height = fb_h
+    plan.primary_refresh = artery.state.outputs.outputs_primary_refresh(plan.next_infos.view_of())
+    plan.changed = plan.added_names.len() > 0u64 || plan.removed_names.len() > 0u64
+    plan
+}
+
+/// Allocate scanout resources for a newly planned slot using the active renderer.
+/// Returns the ready slot, or `.None` when allocation failed (partial allocations
+/// are rolled back by the shared allocator). In dumb-buffer software mode the C
+/// presenter allocates buffers lazily on first present, so the slot is ready.
+pub fn prepare_drm_output_slot_scanout(
+    rt: artery.runtime.ArteryRuntime,
+    d: vein.backend.DrmDevice,
+    slot: artery.runtime.DrmOutputSlot,
+) -> Option<artery.runtime.DrmOutputSlot> needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    let out = slot.clone()
+    if rt.vk is .Some(vk) {
+        let dev_fd = match rt.drm_dev_handle {
+            .Some(dev) => dev.fd,
+            .None => d.fd,
+        }
+        if artery.runtime.allocate_drm_vk_scanout(vk, d, dev_fd, out.width, out.height, rt.pixel_format) is .Some((t0, t1, fb0, fb1)) {
+            out.vk_target_0 = t0
+            out.vk_target_1 = t1
+            out.gpu_fb_0 = fb0
+            out.gpu_fb_1 = fb1
+            out.gpu_front = 0u32
+            return .Some(out)
+        }
+        .None
+    } else if rt.gles is .Some(gles) {
+        if artery.runtime.allocate_drm_gles_scanout(gles, d, out.width, out.height) is .Some((f0, f1, fb0, fb1)) {
+            out.gpu_fbo_0 = f0
+            out.gpu_fbo_1 = f1
+            out.gpu_fb_0 = fb0
+            out.gpu_fb_1 = fb1
+            out.gpu_front = 0u32
+            return .Some(out)
+        }
+        .None
+    } else {
+        .Some(out)
+    }
+}
+
+/// Reset DRM modeset state on hotplug so overnight DPMS/HPD cycles perform a fresh
+/// full atomic modeset, and re-arm deferred hardware reapply.
+pub fn reset_drm_hotplug_modeset(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    d: vein.backend.DrmDevice,
+) needs { vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let hnow_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+    for out in mut rt.drm_outputs {
+        out.tearing_fail_strikes = 0u32
+        out.tearing_disabled = false
+        if out.dpms_on {
+            let dpms_rc = d.set_dpms(out.connector_id, out.crtc_id, true)
+            if dpms_rc != 0i32 {
+                artery.sys.log_err("drm hotplug: ${out.name} set_dpms on failed (rc=$dpms_rc)")
+            }
+            out.active_direct_fb = 0u32
+            out.pending_direct_fb = 0u32
+            if out.hdr_active {
+                out.hdr_active = false
+                state.queue_drm_hdr(out.name.clone(), true)
+            }
+            if out.vrr_active {
+                out.vrr_active = false
+                state.queue_drm_vrr(out.name.clone(), true)
+            }
+        }
+    }
+    rt.last_applied_dim = -1.0
+    rt.gamma_reapply_after_wake = true
+    rt.drm_wake_retry_until_ms = hnow_ms + 10_000u64
+    rt.last_drm_wake_retry_ms = 0u64
+    rt.drm_present_err_logged = false
+    state.auto_hdr_pending = true
+    state.vrr_sync_pending = true
+    rt.mark_all_outputs_dirty()
+    state.needs_render = true
+}
+
+/// Commit a planned hotplug topology: stage/advertise new wl_output globals only
+/// after scanout setup succeeded, retire removed slot/global/lock resources, update
+/// outputs/bounds/default output/lock surfaces, and redraw.
+pub fn apply_drm_hotplug_plan(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    plan: DrmHotplugPlan,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    if !plan.changed {
+        return false
+    }
+    // Stage wl_output globals for newly added outputs first; any failure leaves the
+    // previous topology intact (no state mutation, allocated scanout rolled back).
+    let staged_globals: Vec<(u64, u32)> = []
+    let global_failed = for ni in 0..plan.next_infos.len() {
+        let info = plan.next_infos[ni]
+        if state.outputs.find_index(info.name) is .Some(_) {
+            continue
+        }
+        let so_opt = find_space_output_in_list(plan.next_space.view_of(), info.name)
+        let so = match so_opt {
+            .Some(s) => s,
+            .None => { break true }
+        }
+        let already = for gi in 0..rt.wl_output_globals.len() {
+            if rt.wl_output_globals[gi].0 == so.id { break true }
+        } else {
+            false
+        }
+        if already {
+            continue
+        }
+        let wl_gid = provide { std.mem.Arena } {
+            let cs_name = std.ffi.CStr.from_str(so.name) catch { std.Malformed { .. } => c"DRM" }
+            let cs_desc = std.ffi.CStr.from_str("Artery ${so.name}") catch { std.Malformed { .. } => c"Artery" }
+            vein.VeinSys.wl_add_output_global(
+                rt.display.handle,
+                so.id,
+                info.x,
+                info.y,
+                info.width.to_i32(),
+                info.height.to_i32(),
+                info.refresh_mhz.to_i32(),
+                so.physical_w_mm,
+                so.physical_h_mm,
+                cs_name,
+                cs_desc
+            )
+        }
+        if wl_gid == 0u64 {
+            break true
+        }
+        staged_globals.push((so.id, wl_gid.to_u32()))
+    } else {
+        false
+    }
+    if global_failed {
+        for i in 0..staged_globals.len() {
+            rt.display.remove_global(staged_globals[i].1)
+        }
+        for i in 0..plan.next_slots.len() {
+            let nm = plan.next_slots[i].name
+            if drm_str_list_contains(plan.added_names.view_of(), nm) {
+                let added_slot = plan.next_slots[i].clone()
+                artery.runtime.free_drm_slot_scanout(rt, added_slot)
+            }
+        }
+        artery.sys.log_err("drm hotplug: wl_output global creation failed; keeping existing outputs")
+        return false
+    }
+    for i in 0..staged_globals.len() {
+        rt.wl_output_globals.push(staged_globals[i])
+    }
+    // Retire removed outputs: fail bound protocol objects, close layer surfaces,
+    // drop globals, retire scanout resources, mark removed lock surfaces stale.
+    for ri in 0..plan.removed_names.len() {
+        let rname = plan.removed_names[ri]
+        let old_oid: u64 = 0u64
+        for oi in 0..rt.space.outputs.len() {
+            if rt.space.outputs[oi].name == rname {
+                old_oid = rt.space.outputs[oi].id
+                break
+            }
+        }
+        if old_oid == 0u64 {
+            for si in 0..rt.drm_outputs.len() {
+                if rt.drm_outputs[si].name == rname {
+                    old_oid = rt.drm_outputs[si].output_id
+                    break
+                }
+            }
+        }
+        if old_oid != 0u64 {
+            rt.handlers.output_mgmt.output_gone(old_oid)
+            rt.handlers.screencopy.notify_output_removed(old_oid)
+            rt.handlers.layer.close_output(old_oid, mut rt.space)
+            let _ = rt.last_synced_output_scales.remove(old_oid)
+            let entered_keys: Vec<u64> = []
+            for entry in rt.surface_entered_outputs.entries() {
+                entered_keys.push(entry.0)
+            }
+            for ski in 0..entered_keys.len() {
+                let sid = entered_keys[ski]
+                let prev_oids = rt.surface_entered_outputs.get_cloned(sid) ?? []
+                if !prev_oids.contains(old_oid) {
+                    continue
+                }
+                let kept_oids: Vec<u64> = []
+                for pi in 0..prev_oids.len() {
+                    if prev_oids[pi] != old_oid {
+                        kept_oids.push(prev_oids[pi])
+                    }
+                }
+                if kept_oids.is_empty() {
+                    let _ = rt.surface_entered_outputs.remove(sid)
+                } else {
+                    rt.surface_entered_outputs.insert(sid, move kept_oids)
+                }
+            }
+            let stale_wl_objs: Vec<u64> = []
+            for wi in 0..rt.wl_outputs.len() {
+                if rt.wl_outputs[wi].1 == old_oid {
+                    stale_wl_objs.push(rt.wl_outputs[wi].0)
+                }
+            }
+            rt.wl_outputs.retain { pair => pair.1 != old_oid }
+            rt.xdg_outputs.retain { pair => pair.1 != old_oid && !stale_wl_objs.contains(pair.1) }
+            let kept_globals: Vec<(u64, u32)> = []
+            for gi in 0..rt.wl_output_globals.len() {
+                let g = rt.wl_output_globals[gi]
+                if g.0 == old_oid {
+                    rt.display.remove_global(g.1)
+                } else {
+                    kept_globals.push(g)
+                }
+            }
+            rt.wl_output_globals = move kept_globals
+            for li in 0..rt.handlers.session_lock.surfaces.len() {
+                if rt.handlers.session_lock.surfaces[li].output_id == old_oid
+                    && !rt.handlers.session_lock.surfaces[li].stale {
+                    rt.handlers.session_lock.surfaces[li].stale = true
+                }
+            }
+            let _ = state.outputs.auto_hdr_tracked.remove(rname)
+            let _ = state.outputs.vrr_applied.remove(rname)
+        }
+        for si in 0..rt.drm_outputs.len() {
+            if rt.drm_outputs[si].name == rname {
+                let old_slot = rt.drm_outputs[si].clone()
+                artery.runtime.free_drm_slot_scanout(rt, old_slot)
+                break
+            }
+        }
+    }
+    // Commit the next topology.
+    state.outputs.list = plan.next_infos.clone()
+    rt.space.outputs = plan.next_space.clone()
+    rt.drm_outputs = plan.next_slots.clone()
+    let active_ids: Vec<u64> = []
+    for soi in 0..rt.space.outputs.len() {
+        active_ids.push(rt.space.outputs[soi].id)
+    }
+    rt.space.layer_maps.retain { lm => active_ids.contains(lm.output_id) }
+    for soi in 0..rt.space.outputs.len() {
+        let oid = rt.space.outputs[soi].id
+        let has_lm = for li in 0..rt.space.layer_maps.len() {
+            if rt.space.layer_maps[li].output_id == oid { break true }
+        } else {
+            false
+        }
+        if !has_lm {
+            rt.space.layer_maps.push(vein.desktop.LayerMap.new(oid))
+        }
+    }
+    rt.space.arrange_layers()
+    for soi in 0..rt.space.outputs.len() {
+        let so = rt.space.outputs[soi].clone()
+        let int_sc = std.num.max(1i32, so.scale)
+        vein.VeinSys.wl_set_output_scale(rt.display.handle, so.id, int_sc)
+        rt.last_synced_output_scales.insert(so.id, int_sc)
+        so.emit_changes()
+        for sli in 0..rt.drm_outputs.len() {
+            if rt.drm_outputs[sli].name == so.name && rt.drm_outputs[sli].crtc_id != 0u32 {
+                if rt.drm is .Some(d) {
+                    let gsz = d.get_gamma_size(rt.drm_outputs[sli].crtc_id)
+                    if gsz > 0i32 {
+                        rt.handlers.output_mgmt.set_output_gamma_size(so.id, gsz.to_u32())
+                    }
+                }
+                break
+            }
+        }
+        let (lw, lh) = so.logical_size()
+        rt.handlers.session_lock.reconfigure_for_output(
+            so.id,
+            std.num.max(lw, 1i32).to_u32(),
+            std.num.max(lh, 1i32).to_u32(),
+        )
+    }
+    rt.handlers.output_mgmt.reconcile_outputs(rt.space)
+    // Recompute desktop bounds/default output from the full logical output list.
+    rt.fb_width = plan.fb_width
+    rt.fb_height = plan.fb_height
+    if rt.vk.is_none() && rt.gles.is_none() {
+        rt.framebuffer = std.Vec.filled(plan.fb_width.to_u64() * plan.fb_height.to_u64() * 4u64, 0u8)
+    }
+    vein.VeinSys.wl_set_default_output(rt.display.handle, rt.fb_width.to_i32(), rt.fb_height.to_i32(), plan.primary_refresh)
+    rt.sync_all_view_outputs(state)
+    artery.apply.output.broadcast_output_layout(mut state)
+    artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
+    if rt.drm is .Some(d_reset) {
+        reset_drm_hotplug_modeset(mut rt, mut state, d_reset)
+    } else {
+        state.auto_hdr_pending = true
+        state.vrr_sync_pending = true
+        rt.mark_all_outputs_dirty()
+        state.needs_render = true
+    }
+    rt.xw.cursor_pos_dirty = true
+    if plan.added_names.len() > 0u64 || plan.removed_names.len() > 0u64 {
+        for i in 0..plan.added_names.len() {
+            artery.sys.log_err("drm hotplug: connected ${plan.added_names[i]}")
+        }
+        for i in 0..plan.removed_names.len() {
+            artery.sys.log_err("drm hotplug: disconnected ${plan.removed_names[i]}")
+        }
+        artery.sys.log_err("drm hotplug: +${plan.added_names.len()} -${plan.removed_names.len()} outputs (total=${state.outputs.list.len()})")
+    }
+    true
+}
+
+/// Plan, allocate scanout resources for new heads, and apply a DRM hotplug
+/// reconciliation. Allocation failures roll back that attempt and re-plan
+/// without the failing heads, so no unlightable output is advertised.
+pub fn reconcile_drm_hotplug(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    probes: [DrmHotplugConnector],
+    crtcs: [vein.backend.RawDrmCrtcInfo],
+    planes: [vein.backend.RawDrmPlaneInfo],
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    let d = match rt.drm {
+        .Some(dd) => dd,
+        .None => return false,
+    }
+    let failed: Vec<str> = []
+    let final_plan: Option<DrmHotplugPlan> = .None
+    let attempt: u64 = 0u64
+    let max_attempts = probes.len() + 2u64
+    while attempt < max_attempts {
+        let plan = plan_drm_hotplug(rt, state, probes, crtcs, planes, failed.view_of())
+        if !plan.changed || plan.added_names.is_empty() {
+            for ri in 0..plan.rejected_names.len() {
+                artery.sys.log_err("drm hotplug: connected ${plan.rejected_names[ri]} not advertised (no modes or compatible CRTC)")
+            }
+            if plan.changed {
+                final_plan = .Some(plan)
+            }
+            break
+        }
+        let attempt_plan = plan
+        let new_failed: Vec<str> = []
+        for oi in 0..attempt_plan.next_slots.len() {
+            let nm = attempt_plan.next_slots[oi].name.clone()
+            if !drm_str_list_contains(attempt_plan.added_names.view_of(), nm) {
+                continue
+            }
+            let current_slot = attempt_plan.next_slots[oi].clone()
+            if prepare_drm_output_slot_scanout(rt, d, current_slot) is .Some(ready_slot) {
+                attempt_plan.next_slots[oi] = ready_slot
+            } else {
+                new_failed.push(nm)
+            }
+        }
+        if new_failed.is_empty() {
+            for ri in 0..attempt_plan.rejected_names.len() {
+                artery.sys.log_err("drm hotplug: connected ${attempt_plan.rejected_names[ri]} not advertised (no modes or compatible CRTC)")
+            }
+            final_plan = .Some(attempt_plan)
+            break
+        }
+        // Roll back allocations from this attempt, then re-plan excluding failed heads.
+        for oi in 0..attempt_plan.next_slots.len() {
+            let nm = attempt_plan.next_slots[oi].name.clone()
+            if drm_str_list_contains(attempt_plan.added_names.view_of(), nm)
+                && !drm_str_list_contains(new_failed.view_of(), nm) {
+                let ready_slot = attempt_plan.next_slots[oi].clone()
+                artery.runtime.free_drm_slot_scanout(rt, ready_slot)
+            }
+        }
+        for fi in 0..new_failed.len() {
+            artery.sys.log_err("drm hotplug: connected ${new_failed[fi]} scanout allocation failed; not advertised")
+            failed.push(new_failed[fi].clone())
+        }
+        attempt += 1u64
+        if attempt >= max_attempts {
+            break
+        }
+    }
+    match final_plan {
+        .Some(plan) => apply_drm_hotplug_plan(mut rt, mut state, plan),
+        .None => false,
+    }
+}
+
 priv fn lease_connector_active(
     om: vein.handlers.OutputMgmtState,
     card_index: u32,
@@ -109,7 +857,7 @@ pub fn poll_drm_hotplug(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
     udev: vein.backend.UdevMonitor,
-) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
     let evs = udev.poll_events()
     let has_drm_hotplug = false
     for i in 0..evs.len() {
@@ -128,225 +876,42 @@ pub fn poll_drm_hotplug(
     }
     if rt.drm is .Some(d) {
         let conns = d.connectors()
-        let next_list: Vec<artery.state.outputs.OutputInfo> = []
-        let next_x: i32 = 0i32
-        for i in 0..state.outputs.list.len() {
-            let lr = state.outputs.list[i].logical_rect()
-            let right = lr.x + lr.width
-            if right > next_x {
-                next_x = right
+        let probes: Vec<DrmHotplugConnector> = []
+        for i in 0..conns.len() {
+            let c = conns[i]
+            let modes: Vec<vein.backend.DrmMode> = if c.connected && !c.non_desktop {
+                d.connector_modes(c.connector_id)
+            } else {
+                []
             }
+            probes.push(DrmHotplugConnector {
+                connector_id: c.connector_id,
+                connector_type: c.connector_type,
+                connector_type_id: c.connector_type_id,
+                connected: c.connected,
+                non_desktop: c.non_desktop,
+                crtc_id: c.crtc_id,
+                physical_w_mm: c.physical_w_mm,
+                physical_h_mm: c.physical_h_mm,
+                has_hdr_metadata: c.has_hdr_metadata,
+                vrr_capable: c.vrr_capable,
+                modes,
+            })
         }
-        let added: u64 = 0u64
-        let removed: u64 = 0u64
-        let max_oid: u64 = 0u64
-        for oi in 0..rt.space.outputs.len() {
-            if rt.space.outputs[oi].id > max_oid {
-                max_oid = rt.space.outputs[oi].id
-            }
-        }
-        let next_space_outputs: Vec<vein.desktop.Output> = []
+        // Advertise/withdraw non-desktop (VR) lease connectors independently of desktop outputs.
         let connected_lease_ids: Vec<u32> = []
-        for ci in 0..conns.len() {
-            let c = conns[ci]
-            if !c.connected {
-                continue
-            }
-            let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
-            if c.non_desktop {
+        for pi in 0..probes.len() {
+            let c = probes[pi]
+            if c.connected && c.non_desktop {
                 if !connected_lease_ids.contains(c.connector_id) {
                     connected_lease_ids.push(c.connector_id)
+                    let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
                     if !lease_connector_active(rt.handlers.output_mgmt, 0u32, c.connector_id) {
                         rt.handlers.output_mgmt.add_lease_connector(0u32, c.connector_id, oname, oname)
                     }
                 }
-                continue
-            }
-            let modes = d.connector_modes(c.connector_id)
-            let width: u32 = 1920u32
-            let height: u32 = 1080u32
-            let refresh_mhz: u32 = 60000u32
-            if !modes.is_empty() {
-                let pref_w = modes[0].width
-                let pref_h = modes[0].height
-                for j in 0..modes.len() {
-                    if modes[j].preferred {
-                        pref_w = modes[j].width
-                        pref_h = modes[j].height
-                        break
-                    }
-                }
-                let best_refresh: u32 = 0u32
-                for j in 0..modes.len() {
-                    if modes[j].width == pref_w && modes[j].height == pref_h && modes[j].refresh_mhz >= best_refresh {
-                        best_refresh = modes[j].refresh_mhz
-                        width = modes[j].width
-                        height = modes[j].height
-                        refresh_mhz = if modes[j].refresh_mhz > 0u32 { modes[j].refresh_mhz } else { 60000u32 }
-                    }
-                }
-            }
-            let out_x: i32 = 0i32
-            let out_y: i32 = 0i32
-            let out_scale: f64 = 1.0
-            let out_tr: u32 = 0u32
-            let eff_w: u32 = width
-            let eff_h: u32 = height
-            let eff_r: u32 = refresh_mhz
-            if state.outputs.find_index(oname) is .Some(existing_idx) {
-                let kept = state.outputs.list[existing_idx].clone()
-                // Preserve user-configured mode (width/height/refresh_mhz) on surviving outputs.
-                kept.hdr_capable = c.has_hdr_metadata
-                kept.vrr_capable = c.vrr_capable
-                out_x = kept.x
-                out_y = kept.y
-                out_scale = kept.scale
-                out_tr = transform_str_to_u32(kept.transform)
-                eff_w = kept.width
-                eff_h = kept.height
-                eff_r = kept.refresh_mhz
-                next_list.push(move kept)
-            } else {
-                added += 1u64
-                artery.sys.log_err("drm hotplug: connected ${oname} (${width}x${height}@${refresh_mhz}mHz)")
-                out_x = next_x
-                let info = artery.state.outputs.OutputInfo {
-                    name: oname.clone(),
-                    width,
-                    height,
-                    refresh_mhz,
-                    x: next_x,
-                    y: 0i32,
-                    active: next_list.is_empty(),
-                    primary: next_list.is_empty(),
-                    hdr_capable: c.has_hdr_metadata,
-                    vrr_capable: c.vrr_capable,
-                }
-                // Advance by logical width (accounting for scale and transform), not physical width.
-                let sc = if out_scale > 0.0 && !out_scale.is_nan() { out_scale } else { 1.0 }
-                let swaps = out_tr == 1u32 || out_tr == 3u32 || out_tr == 5u32 || out_tr == 7u32
-                let raw_lw = if swaps { height } else { width }
-                let logical_w = (raw_lw.to_f64() / sc).round().to_i32()
-                next_x += std.num.max(1i32, logical_w)
-                next_list.push(move info)
-            }
-            let phys_w_mm = if c.physical_w_mm > 0u32 { c.physical_w_mm.to_i32() } else { 597i32 }
-            let phys_h_mm = if c.physical_h_mm > 0u32 { c.physical_h_mm.to_i32() } else { 336i32 }
-            let r_mhz = if eff_r > 0u32 { eff_r.to_i32() } else { 60000i32 }
-            // Preserve the full enumerated mode list rather than collapsing to a single mode.
-            let space_modes: Vec<vein.desktop.Mode> = []
-            for mi in 0..modes.len() {
-                let m = modes[mi]
-                let mr = if m.refresh_mhz > 0u32 { m.refresh_mhz.to_i32() } else { 60000i32 }
-                space_modes.push(vein.desktop.Mode.new(m.width.to_i32(), m.height.to_i32(), mr, m.preferred))
-            }
-            if space_modes.is_empty() {
-                space_modes.push(vein.desktop.Mode.new(eff_w.to_i32(), eff_h.to_i32(), r_mhz, true))
-            }
-            // Keep rt.space.outputs synchronized with hotplugged/updated monitors.
-            let found_sp = for soi in 0..rt.space.outputs.len() {
-                if rt.space.outputs[soi].name == oname {
-                    let so = rt.space.outputs[soi].clone()
-                    so.x = out_x
-                    so.y = out_y
-                    so.transform = out_tr
-                    so.physical_w_mm = phys_w_mm
-                    so.physical_h_mm = phys_h_mm
-                    let int_sc = std.num.max(1i32, out_scale.round().to_i32())
-                    so.scale = int_sc
-                    so.fractional_scale_120 = std.num.max(120u32, (out_scale * 120.0).round().to_u32())
-                    so.modes = space_modes.clone()
-                    so.current_mode = 0u64
-                    for mi in 0..so.modes.len() {
-                        let sm = so.modes[mi]
-                        if sm.width == eff_w.to_i32() && sm.height == eff_h.to_i32() && sm.refresh_mhz == r_mhz {
-                            so.current_mode = mi
-                            break
-                        }
-                    }
-                    so.usable_rect = so.logical_rect()
-                    vein.VeinSys.wl_set_output_scale(rt.display.handle, so.id, int_sc)
-                    if c.crtc_id != 0u32 {
-                        let gsz = d.get_gamma_size(c.crtc_id)
-                        if gsz > 0i32 {
-                            rt.handlers.output_mgmt.set_output_gamma_size(so.id, gsz.to_u32())
-                        }
-                    }
-                    so.emit_changes()
-                    next_space_outputs.push(move so)
-                    break true
-                }
-            } else {
-                false
-            }
-            if !found_sp {
-                max_oid += 1u64
-                let so = vein.desktop.Output.new(
-                    max_oid, oname, "Artery", oname, "",
-                    phys_w_mm, phys_h_mm, eff_w.to_i32(), eff_h.to_i32(), r_mhz
-                )
-                so.x = out_x
-                so.y = out_y
-                so.transform = out_tr
-                so.modes = move space_modes
-                so.current_mode = 0u64
-                for mi in 0..so.modes.len() {
-                    let sm = so.modes[mi]
-                    if sm.width == eff_w.to_i32() && sm.height == eff_h.to_i32() && sm.refresh_mhz == r_mhz {
-                        so.current_mode = mi
-                        break
-                    }
-                }
-                let int_sc = std.num.max(1i32, out_scale.round().to_i32())
-                so.scale = int_sc
-                so.fractional_scale_120 = std.num.max(120u32, (out_scale * 120.0).round().to_u32())
-                so.usable_rect = so.logical_rect()
-                if c.crtc_id != 0u32 {
-                    let gsz = d.get_gamma_size(c.crtc_id)
-                    if gsz > 0i32 {
-                        rt.handlers.output_mgmt.set_output_gamma_size(max_oid, gsz.to_u32())
-                    }
-                }
-                let _ = provide { std.mem.Arena } {
-                    let cs_name = std.ffi.CStr.from_str(oname) catch { std.Malformed { .. } => c"DRM" }
-                    let cs_desc = std.ffi.CStr.from_str("Artery $oname") catch { std.Malformed { .. } => c"Artery" }
-                    vein.VeinSys.wl_add_output_global(
-                        rt.display.handle, max_oid, out_x, out_y,
-                        eff_w.to_i32(), eff_h.to_i32(), r_mhz,
-                        phys_w_mm, phys_h_mm, cs_name, cs_desc
-                    )
-                }
-                vein.VeinSys.wl_set_output_scale(rt.display.handle, max_oid, int_sc)
-                next_space_outputs.push(move so)
             }
         }
-        // Guarantee at least one active and one primary output when any outputs remain,
-        // even if the previously primary/active output was unplugged.
-        if !next_list.is_empty() {
-            let has_primary = false
-            let has_active = false
-            let first_primary_idx: u64 = 0u64
-            let first_active_idx: u64 = 0u64
-            for i in 0..next_list.len() {
-                if next_list[i].primary {
-                    if !has_primary { first_primary_idx = i }
-                    has_primary = true
-                }
-                if next_list[i].active {
-                    if !has_active { first_active_idx = i }
-                    has_active = true
-                }
-            }
-            if !has_primary {
-                let pi = if has_active { first_active_idx } else { 0u64 }
-                next_list[pi].primary = true
-            }
-            if !has_active {
-                let ai = if has_primary { first_primary_idx } else { 0u64 }
-                next_list[ai].active = true
-            }
-        }
-        // Withdraw any non_desktop lease connectors that were unplugged.
         let withdraw_ids: Vec<u32> = []
         for lci in 0..rt.handlers.output_mgmt.lease_cards.len() {
             let lc = rt.handlers.output_mgmt.lease_cards[lci]
@@ -361,119 +926,17 @@ pub fn poll_drm_hotplug(
         for wi in 0..withdraw_ids.len() {
             rt.handlers.output_mgmt.remove_lease_connector(0u32, withdraw_ids[wi])
         }
-        for i in 0..rt.space.outputs.len() {
-            let old_oid = rt.space.outputs[i].id
-            let old_name = rt.space.outputs[i].name
-            let still_connected = for j in 0..next_space_outputs.len() {
-                if next_space_outputs[j].name == old_name {
-                    break true
-                }
-            } else {
-                false
-            }
-            if !still_connected {
-                rt.handlers.output_mgmt.output_gone(old_oid)
-                rt.handlers.screencopy.notify_output_removed(old_oid)
-                rt.handlers.layer.close_output(old_oid, mut rt.space)
-                let _ = rt.last_synced_output_scales.remove(old_oid)
-                let entered_keys: Vec<u64> = []
-                for entry in rt.surface_entered_outputs.entries() {
-                    entered_keys.push(entry.0)
-                }
-                for ski in 0..entered_keys.len() {
-                    let sid = entered_keys[ski]
-                    let prev_oids = rt.surface_entered_outputs.get_cloned(sid) ?? []
-                    if !prev_oids.contains(old_oid) {
-                        continue
-                    }
-                    let kept_oids: Vec<u64> = []
-                    for pi in 0..prev_oids.len() {
-                        if prev_oids[pi] != old_oid {
-                            kept_oids.push(prev_oids[pi])
-                        }
-                    }
-                    if kept_oids.is_empty() {
-                        let _ = rt.surface_entered_outputs.remove(sid)
-                    } else {
-                        rt.surface_entered_outputs.insert(sid, move kept_oids)
-                    }
-                }
-                let stale_wl_objs: Vec<u64> = []
-                for wi in 0..rt.wl_outputs.len() {
-                    if rt.wl_outputs[wi].1 == old_oid {
-                        stale_wl_objs.push(rt.wl_outputs[wi].0)
-                    }
-                }
-                rt.wl_outputs.retain { pair => pair.1 != old_oid }
-                rt.xdg_outputs.retain { pair => pair.1 != old_oid && !stale_wl_objs.contains(pair.1) }
-            }
+        let crtcs = artery.runtime.enum_drm_crtcs_for_lease(d)
+        let planes = artery.runtime.enum_drm_planes_for_lease(d)
+        let applied = reconcile_drm_hotplug(mut rt, mut state, probes.view_of(), crtcs.view_of(), planes.view_of())
+        if !applied {
+            // Preserve modeset/wake reset on hotplug events with no topology change
+            // (duplicate notices, rejected heads, allocation rollback).
+            reset_drm_hotplug_modeset(mut rt, mut state, d)
+            rt.sync_all_view_outputs(state)
+            artery.apply.output.broadcast_output_layout(mut state)
+            artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
         }
-        rt.space.outputs = move next_space_outputs
-        // Preserve layer-shell exclusive zones across hotplug and reconfigure lock surfaces.
-        rt.space.arrange_layers()
-        rt.handlers.output_mgmt.reconcile_outputs(rt.space)
-        for soi in 0..rt.space.outputs.len() {
-            let so = rt.space.outputs[soi]
-            let (lw, lh) = so.logical_size()
-            rt.handlers.session_lock.reconfigure_for_output(
-                so.id,
-                std.num.max(lw, 1i32).to_u32(),
-                std.num.max(lh, 1i32).to_u32(),
-            )
-        }
-        for i in 0..state.outputs.list.len() {
-            let old_name = state.outputs.list[i].name
-            let still_connected = for j in 0..next_list.len() {
-                if next_list[j].name == old_name {
-                    break true
-                }
-            } else {
-                false
-            }
-            if !still_connected {
-                removed += 1u64
-                artery.sys.log_err("drm hotplug: disconnected ${old_name}")
-            }
-        }
-        state.outputs.list = move next_list
-        if added > 0u64 || removed > 0u64 {
-            artery.sys.log_err("drm hotplug: +${added} -${removed} outputs (total=${state.outputs.list.len()})")
-        }
-        // Reset DRM modeset state on hotplug so overnight DP OLED panel-refresh / HPD cycles
-        // perform a fresh full atomic modeset instead of failing a stale page flip.
-        let hnow_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
-        for out in mut rt.drm_outputs {
-            out.tearing_fail_strikes = 0u32
-            out.tearing_disabled = false
-            if out.dpms_on {
-                let dpms_rc = d.set_dpms(out.connector_id, out.crtc_id, true)
-                if dpms_rc != 0i32 {
-                    artery.sys.log_err("drm hotplug: ${out.name} set_dpms on failed (rc=$dpms_rc)")
-                }
-                out.active_direct_fb = 0u32
-                out.pending_direct_fb = 0u32
-                if out.hdr_active {
-                    out.hdr_active = false
-                    state.queue_drm_hdr(out.name.clone(), true)
-                }
-                if out.vrr_active {
-                    out.vrr_active = false
-                    state.queue_drm_vrr(out.name.clone(), true)
-                }
-            }
-        }
-        rt.last_applied_dim = -1.0
-        rt.gamma_reapply_after_wake = true
-        rt.drm_wake_retry_until_ms = hnow_ms + 10_000u64
-        rt.last_drm_wake_retry_ms = 0u64
-        rt.drm_present_err_logged = false
-        rt.sync_all_view_outputs(state)
-        artery.apply.output.broadcast_output_layout(mut state)
-        artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
-        state.auto_hdr_pending = true
-        state.vrr_sync_pending = true
-        rt.mark_all_outputs_dirty()
-        state.needs_render = true
         return true
     }
     false

@@ -310,6 +310,7 @@ pub struct ArteryRuntime {
     pub links: Vec<ViewLink> = []
     pub x11_links: Vec<X11ViewLink> = []
     pub wl_outputs: Vec<(u64, u64)> = []
+    pub wl_output_globals: Vec<(u64, u32)> = []
     pub wl_output_clients: Map<u64, u64> = Map.new()
     pub xdg_outputs: Vec<(u64, u64)> = []
     pub xdg_output_clients: Map<u64, u64> = Map.new()
@@ -3424,6 +3425,256 @@ priv fn crtc_possible_crtcs_ok(planes: [vein.backend.RawDrmPlaneInfo], plane_cou
     !has_primary
 }
 
+/// Pick preferred connector mode: the preferred resolution (or first listed mode)
+/// at the highest refresh rate. Returns `(mode_index, width, height, refresh_mhz)`,
+/// or `.None` when the connector reports no modes.
+pub fn pick_drm_preferred_mode(modes: [vein.backend.DrmMode]) -> Option<(u64, u32, u32, u32)> {
+    if modes.is_empty() {
+        return .None
+    }
+    let pref_w = modes[0].width
+    let pref_h = modes[0].height
+    for j in 0..modes.len() {
+        if modes[j].preferred {
+            pref_w = modes[j].width
+            pref_h = modes[j].height
+            break
+        }
+    }
+    let mi: u64 = 0u64
+    let best_refresh: u32 = 0u32
+    for j in 0..modes.len() {
+        let m = modes[j]
+        if m.width == pref_w && m.height == pref_h && m.refresh_mhz >= best_refresh {
+            best_refresh = m.refresh_mhz
+            mi = j
+        }
+    }
+    let m = modes[mi]
+    let refresh_mhz = if m.refresh_mhz > 0u32 { m.refresh_mhz } else { 60000u32 }
+    .Some((mi, m.width, m.height, refresh_mhz))
+}
+
+/// Pick a free CRTC compatible with a primary plane (`possible_crtcs`) and not listed
+/// in `unavailable_crtcs`. Prefers `preferred_crtc_id` when free and compatible.
+pub fn pick_drm_output_crtc(
+    crtcs: [vein.backend.RawDrmCrtcInfo],
+    planes: [vein.backend.RawDrmPlaneInfo],
+    unavailable_crtcs: [u32],
+    preferred_crtc_id: u32,
+) -> Option<u32> {
+    if preferred_crtc_id != 0u32 {
+        let pref_taken = for ui in 0..unavailable_crtcs.len() {
+            if unavailable_crtcs[ui] == preferred_crtc_id { break true }
+        } else {
+            false
+        }
+        if !pref_taken {
+            for ci in 0..crtcs.len() {
+                if crtcs[ci].crtc_id == preferred_crtc_id
+                    && crtc_possible_crtcs_ok(planes, planes.len(), ci) {
+                    return .Some(preferred_crtc_id)
+                }
+            }
+        }
+    }
+    for ci in 0..crtcs.len() {
+        let cand = crtcs[ci].crtc_id
+        if cand == 0u32 {
+            continue
+        }
+        let in_use = for ui in 0..unavailable_crtcs.len() {
+            if unavailable_crtcs[ui] == cand { break true }
+        } else {
+            false
+        }
+        if in_use {
+            continue
+        }
+        if crtc_possible_crtcs_ok(planes, planes.len(), ci) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Allocate two Vulkan scanout targets plus their DRM framebuffers for a head.
+/// Returns `(vk_target_0, vk_target_1, fb_0, fb_1)` or `.None` after rolling back
+/// any partial allocation. Shared by DRM boot (`init_drm`) and hotplug.
+pub fn allocate_drm_vk_scanout(
+    vk: vein.render.VulkanRenderer,
+    d: vein.backend.DrmDevice,
+    dev_fd: i32,
+    width: u32,
+    height: u32,
+    pixel_format: str,
+) -> Option<(u64, u64, u32, u32)> needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    let cand_fmts: Vec<u32> = if pixel_format == "8" {
+        [vein.render.FOURCC_XRGB8888]
+    } else if pixel_format == "10" {
+        [vein.render.FOURCC_XBGR2101010, vein.render.FOURCC_XRGB2101010]
+    } else {
+        [vein.render.FOURCC_XBGR2101010, vein.render.FOURCC_XRGB2101010, vein.render.FOURCC_XRGB8888]
+    }
+    let ow = width.to_i32()
+    let oh = height.to_i32()
+    for fi in 0..cand_fmts.len() {
+        let scan_fmt = cand_fmts[fi]
+        let t0_opt = try {
+            Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_fd, ow, oh, scan_fmt)?)
+        } catch {
+            _ => Option<vein.render.VkScanoutTarget>.None
+        }
+        let t1_opt = try {
+            Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_fd, ow, oh, scan_fmt)?)
+        } catch {
+            _ => Option<vein.render.VkScanoutTarget>.None
+        }
+        if t0_opt is .Some(t0) && t1_opt is .Some(t1) {
+            let fb0 = d.add_fb_from_dmabuf(width, height, scan_fmt, t0.stride, 0u32, t0.modifier, t0.dmabuf_fd)
+            let fb1 = d.add_fb_from_dmabuf(width, height, scan_fmt, t1.stride, 0u32, t1.modifier, t1.dmabuf_fd)
+            if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
+            if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
+            if fb0 != 0u32 && fb1 != 0u32 {
+                artery.sys.log_err("drm: vulkan scanout ${width}x${height} fmt=$scan_fmt fb0=$fb0 fb1=$fb1")
+                return .Some((t0.target_id, t1.target_id, fb0, fb1))
+            } else {
+                if fb0 != 0u32 { d.rm_fb(fb0) }
+                if fb1 != 0u32 { d.rm_fb(fb1) }
+                vk.destroy_target(t0.target_id)
+                vk.destroy_target(t1.target_id)
+            }
+        } else {
+            if t0_opt is .Some(t0) {
+                if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
+                vk.destroy_target(t0.target_id)
+            }
+            if t1_opt is .Some(t1) {
+                if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
+                vk.destroy_target(t1.target_id)
+            }
+        }
+    }
+    .None
+}
+
+/// Allocate two GLES scanout FBOs plus their DRM framebuffers (XRGB8888) for a head.
+/// Returns `(fbo_0, fbo_1, fb_0, fb_1)` or `.None` after rolling back partial allocation.
+/// Shared by DRM boot (`init_drm`) and hotplug.
+pub fn allocate_drm_gles_scanout(
+    gles: vein.render.GlesRenderer,
+    d: vein.backend.DrmDevice,
+    width: u32,
+    height: u32,
+) -> Option<(u64, u64, u32, u32)> needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } {
+    let ow = width.to_i32()
+    let oh = height.to_i32()
+    let scan_fmt = vein.render.FOURCC_XRGB8888
+    let f0_opt = try {
+        Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, scan_fmt)?)
+    } catch {
+        _ => Option<vein.render.GlesScanoutFbo>.None
+    }
+    let f1_opt = try {
+        Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, scan_fmt)?)
+    } catch {
+        _ => Option<vein.render.GlesScanoutFbo>.None
+    }
+    if f0_opt is .Some(f0) && f1_opt is .Some(f1) {
+        let fb0 = d.add_fb_from_dmabuf(width, height, scan_fmt, f0.stride, 0u32, f0.modifier, f0.dmabuf_fd)
+        let fb1 = d.add_fb_from_dmabuf(width, height, scan_fmt, f1.stride, 0u32, f1.modifier, f1.dmabuf_fd)
+        if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
+        if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
+        if fb0 != 0u32 && fb1 != 0u32 {
+            artery.sys.log_err("drm: gles scanout ${width}x${height} fb0=$fb0 fb1=$fb1")
+            return .Some((f0.fbo_id, f1.fbo_id, fb0, fb1))
+        } else {
+            if fb0 != 0u32 { d.rm_fb(fb0) }
+            if fb1 != 0u32 { d.rm_fb(fb1) }
+            gles.destroy_fbo(f0.fbo_id)
+            gles.destroy_fbo(f1.fbo_id)
+        }
+    } else {
+        if f0_opt is .Some(f0) {
+            if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
+            gles.destroy_fbo(f0.fbo_id)
+        }
+        if f1_opt is .Some(f1) {
+            if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
+            gles.destroy_fbo(f1.fbo_id)
+        }
+    }
+    .None
+}
+
+/// Release a slot's Vulkan scanout targets and DRM framebuffers.
+pub fn free_vk_scanout_resources(
+    vk: vein.render.VulkanRenderer,
+    d: vein.backend.DrmDevice,
+    slot: DrmOutputSlot,
+) needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys } {
+    if slot.gpu_fb_0 != 0u32 { d.rm_fb(slot.gpu_fb_0) }
+    if slot.gpu_fb_1 != 0u32 { d.rm_fb(slot.gpu_fb_1) }
+    if slot.vk_target_0 != 0u64 { vk.destroy_target(slot.vk_target_0) }
+    if slot.vk_target_1 != 0u64 { vk.destroy_target(slot.vk_target_1) }
+}
+
+/// Release a slot's GLES scanout FBOs and DRM framebuffers.
+pub fn free_gles_scanout_resources(
+    gles: vein.render.GlesRenderer,
+    d: vein.backend.DrmDevice,
+    slot: DrmOutputSlot,
+) needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys } {
+    if slot.gpu_fb_0 != 0u32 { d.rm_fb(slot.gpu_fb_0) }
+    if slot.gpu_fb_1 != 0u32 { d.rm_fb(slot.gpu_fb_1) }
+    if slot.gpu_fbo_0 != 0u64 { gles.destroy_fbo(slot.gpu_fbo_0) }
+    if slot.gpu_fbo_1 != 0u64 { gles.destroy_fbo(slot.gpu_fbo_1) }
+}
+
+/// Retire every scanout resource owned by a removed output slot: stop scanout on its
+/// CRTC, drop DRM framebuffers, and destroy renderer targets/FBOs. Direct-scanout
+/// framebuffers are client-cached and intentionally not freed here.
+pub fn free_drm_slot_scanout(
+    rt: ArteryRuntime,
+    slot: DrmOutputSlot,
+) needs { vein.backend.VeinBackendSys, vein.render.VeinRenderSys } {
+    if rt.drm is .Some(d) {
+        if slot.connector_id != 0u32 && slot.crtc_id != 0u32 {
+            let _ = d.set_dpms(slot.connector_id, slot.crtc_id, false)
+        }
+        if rt.vk is .Some(vk) {
+            free_vk_scanout_resources(vk, d, slot)
+        } else if rt.gles is .Some(gles) {
+            free_gles_scanout_resources(gles, d, slot)
+        } else {
+            if slot.gpu_fb_0 != 0u32 { d.rm_fb(slot.gpu_fb_0) }
+            if slot.gpu_fb_1 != 0u32 { d.rm_fb(slot.gpu_fb_1) }
+        }
+    } else {
+        if rt.vk is .Some(vk) {
+            if slot.vk_target_0 != 0u64 { vk.destroy_target(slot.vk_target_0) }
+            if slot.vk_target_1 != 0u64 { vk.destroy_target(slot.vk_target_1) }
+        }
+        if rt.gles is .Some(gles) {
+            if slot.gpu_fbo_0 != 0u64 { gles.destroy_fbo(slot.gpu_fbo_0) }
+            if slot.gpu_fbo_1 != 0u64 { gles.destroy_fbo(slot.gpu_fbo_1) }
+        }
+    }
+}
+
+/// Record a successful DRM page-flip submission for slot `oi` using front buffer `new_front`.
+pub fn ArteryRuntime.mark_drm_slot_presented(mut rt: ArteryRuntime, oi: u64, new_front: u32) {
+    if oi >= rt.drm_outputs.len() {
+        return
+    }
+    rt.drm_recovery_ladder.on_success()
+    rt.drm_outputs[oi].gpu_front = new_front
+    rt.drm_outputs[oi].pending_direct_fb = 0u32
+    rt.drm_outputs[oi].dirty = false
+    rt.drm_outputs[oi].presented_once = true
+    rt.drm_present_err_logged = false
+}
+
 /// Map an evdev modifier keycode to its dedicated bit in `evdev_mod_keys`.
 priv fn evdev_mod_key_bit(code: u32) -> u32 {
     match code {
@@ -3473,8 +3724,6 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     let opened_drm: Option<vein.backend.DrmDevice> = .None
     let drm_outs: Vec<DrmOutputSlot> = []
     let total_w: u32 = 0u32
-    let max_h: u32 = 0u32
-    let primary_refresh: i32 = 60000i32
 
     for pi in 0..card_paths.len() {
         let dev = seat.open_device(card_paths[pi]) catch {
@@ -3485,25 +3734,8 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         }
         let drm_opt = vein.backend.DrmDevice.open_fd(dev.fd)
         if drm_opt is .Some(d) {
-            let cbuf_cap: u64 = 16u64
-            let cbuf: Vec<vein.backend.RawDrmCrtcInfo> = std.Vec.filled(cbuf_cap, vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 })
-            let nc: i32 = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, cbuf_cap), cbuf_cap.to_u32())
-            // drm_enum_crtcs caps its return at max_crtcs, so nc == cap may mean more CRTCs exist.
-            while nc >= 0i32 && nc.to_u64() >= cbuf_cap && cbuf_cap < 4096u64 {
-                cbuf_cap = cbuf_cap * 2u64
-                cbuf = std.Vec.filled(cbuf_cap, vein.backend.RawDrmCrtcInfo { crtc_id: 0u32, active: 0u32, mode_valid: 0u32, width: 0u32, height: 0u32, refresh_mhz: 0u32 })
-                nc = vein.backend.VeinBackendSys.drm_enum_crtcs(d.handle, mut cbuf.slice_mut(0u64, cbuf_cap), cbuf_cap.to_u32())
-            }
-            let crtc_count = if nc > 0i32 { nc.to_u64() } else { 0u64 }
-            let pbuf_cap: u64 = 64u64
-            let pbuf: Vec<vein.backend.RawDrmPlaneInfo> = std.Vec.filled(pbuf_cap, vein.backend.RawDrmPlaneInfo { plane_id: 0u32, possible_crtcs: 0u32, plane_type: 0u32, crtc_id: 0u32 })
-            let np: i32 = vein.backend.VeinBackendSys.drm_enum_planes(d.handle, mut pbuf.slice_mut(0u64, pbuf_cap), pbuf_cap.to_u32())
-            while np >= 0i32 && np.to_u64() >= pbuf_cap && pbuf_cap < 4096u64 {
-                pbuf_cap = pbuf_cap * 2u64
-                pbuf = std.Vec.filled(pbuf_cap, vein.backend.RawDrmPlaneInfo { plane_id: 0u32, possible_crtcs: 0u32, plane_type: 0u32, crtc_id: 0u32 })
-                np = vein.backend.VeinBackendSys.drm_enum_planes(d.handle, mut pbuf.slice_mut(0u64, pbuf_cap), pbuf_cap.to_u32())
-            }
-            let plane_count = if np > 0i32 { np.to_u64() } else { 0u64 }
+            let crtcs = enum_drm_crtcs_for_lease(d)
+            let planes = enum_drm_planes_for_lease(d)
             let used_crtcs: Vec<u32> = []
             let conns = d.connectors()
             for ki in 0..conns.len() {
@@ -3511,69 +3743,33 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 if c.connected && !c.non_desktop && c.mode_count > 0u32 {
                     let modes = d.connector_modes(c.connector_id)
                     if !modes.is_empty() {
-                        let pref_w = modes[0].width
-                        let pref_h = modes[0].height
-                        for j in 0..modes.len() {
-                            if modes[j].preferred {
-                                pref_w = modes[j].width
-                                pref_h = modes[j].height
-                                break
+                        if pick_drm_preferred_mode(modes.view_of()) is .Some((mi, mw, mh, mr)) {
+                            let crtc_opt = pick_drm_output_crtc(
+                                crtcs.view_of(),
+                                planes.view_of(),
+                                used_crtcs.view_of(),
+                                c.crtc_id,
+                            )
+                            if crtc_opt is .Some(crtc) {
+                                used_crtcs.push(crtc)
+                                let r_mhz = if mr > 0u32 { mr.to_i32() } else { 60000i32 }
+                                let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
+                                drm_outs.push(DrmOutputSlot {
+                                    connector_id: c.connector_id,
+                                    crtc_id: crtc,
+                                    mode_idx: mi.to_u32(),
+                                    x: total_w,
+                                    y: 0u32,
+                                    width: mw,
+                                    height: mh,
+                                    refresh_mhz: r_mhz,
+                                    name: oname,
+                                    hdr_capable: c.has_hdr_metadata,
+                                    vrr_capable: c.vrr_capable,
+                                })
+                                artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${mw}x${mh}@${r_mhz}mHz at +${total_w}+0")
+                                total_w += mw
                             }
-                        }
-                        // Pick highest refresh rate at the preferred resolution.
-                        let mi: u32 = 0u32
-                        let best_refresh: u32 = 0u32
-                        for j in 0..modes.len() {
-                            if modes[j].width == pref_w && modes[j].height == pref_h {
-                                if modes[j].refresh_mhz >= best_refresh {
-                                    best_refresh = modes[j].refresh_mhz
-                                    mi = j.to_u32()
-                                }
-                            }
-                        }
-                        let m = modes[mi.to_u64()]
-                        let crtc = c.crtc_id
-                        let crtc_taken = for ui in 0..used_crtcs.len() {
-                            if used_crtcs[ui] == crtc { break true }
-                        } else {
-                            false
-                        }
-                        if crtc == 0u32 || crtc_taken {
-                            crtc = 0u32
-                            for ci in 0..crtc_count {
-                                let cand = cbuf[ci].crtc_id
-                                let in_use = for ui in 0..used_crtcs.len() {
-                                    if used_crtcs[ui] == cand { break true }
-                                } else {
-                                    false
-                                }
-                                if !in_use && cand != 0u32 && crtc_possible_crtcs_ok(pbuf.view_of(), plane_count, ci) {
-                                    crtc = cand
-                                    break
-                                }
-                            }
-                        }
-                        if crtc != 0u32 {
-                            used_crtcs.push(crtc)
-                            let r_mhz = if m.refresh_mhz > 0u32 { m.refresh_mhz.to_i32() } else { 60000i32 }
-                            let oname = vein.backend.drm_connector_name(c.connector_type, c.connector_type_id, c.connector_id)
-                            drm_outs.push(DrmOutputSlot {
-                                connector_id: c.connector_id,
-                                crtc_id: crtc,
-                                mode_idx: mi,
-                                x: total_w,
-                                y: 0u32,
-                                width: m.width,
-                                height: m.height,
-                                refresh_mhz: r_mhz,
-                                name: oname,
-                                hdr_capable: c.has_hdr_metadata,
-                                vrr_capable: c.vrr_capable,
-                            })
-                            artery.sys.log_err("drm: output ${drm_outs.len()} ${card_paths[pi]} connector=${c.connector_id} crtc=$crtc mode=${m.width}x${m.height}@${r_mhz}mHz at +${total_w}+0")
-                            total_w += m.width
-                            if m.height > max_h { max_h = m.height }
-                            if drm_outs.len() == 1u64 { primary_refresh = r_mhz }
                         }
                     }
                 }
@@ -3615,62 +3811,16 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 let vk_scanout_ok = true
                 // Prefer 10-bit scanout formats in `auto` / `10` mode (matching Viewport udev/gpu.rs)
                 // so HDR10 PQ output avoids 8-bit shadow banding, with clean fallback to XRGB8888.
-                let cand_fmts: Vec<u32> = if rt.pixel_format == "8" {
-                    [vein.render.FOURCC_XRGB8888]
-                } else if rt.pixel_format == "10" {
-                    [vein.render.FOURCC_XBGR2101010, vein.render.FOURCC_XRGB2101010]
-                } else {
-                    [vein.render.FOURCC_XBGR2101010, vein.render.FOURCC_XRGB2101010, vein.render.FOURCC_XRGB8888]
-                }
                 for oi in 0..drm_outs.len() {
-                    let ow = drm_outs[oi].width.to_i32()
-                    let oh = drm_outs[oi].height.to_i32()
-                    let out_ok = for fi in 0..cand_fmts.len() {
-                        let scan_fmt = cand_fmts[fi]
-                        let t0_opt = try {
-                            Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, scan_fmt)?)
-                        } catch {
-                            _ => Option<vein.render.VkScanoutTarget>.None
-                        }
-                        let t1_opt = try {
-                            Option<vein.render.VkScanoutTarget>.Some(vk.create_scanout_target(dev_ref.fd, ow, oh, scan_fmt)?)
-                        } catch {
-                            _ => Option<vein.render.VkScanoutTarget>.None
-                        }
-                        if t0_opt is .Some(t0) && t1_opt is .Some(t1) {
-                            let fb0 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, scan_fmt, t0.stride, 0u32, t0.modifier, t0.dmabuf_fd)
-                            let fb1 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, scan_fmt, t1.stride, 0u32, t1.modifier, t1.dmabuf_fd)
-                            if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
-                            if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
-                            if fb0 != 0u32 && fb1 != 0u32 {
-                                drm_outs[oi].vk_target_0 = t0.target_id
-                                drm_outs[oi].vk_target_1 = t1.target_id
-                                drm_outs[oi].gpu_fb_0 = fb0
-                                drm_outs[oi].gpu_fb_1 = fb1
-                                drm_outs[oi].gpu_front = 0u32
-                                let bpc_lbl = if scan_fmt == vein.render.FOURCC_XRGB8888 { "8bpc" } else { "10bpc" }
-                                artery.sys.log_err("drm: vulkan scanout out ${oi} ($bpc_lbl fmt=$scan_fmt) fb0=$fb0 fb1=$fb1 stride=${t0.stride} mod=${t0.modifier}")
-                                break true
-                            } else {
-                                if fb0 != 0u32 { d_ref.rm_fb(fb0) }
-                                if fb1 != 0u32 { d_ref.rm_fb(fb1) }
-                                vk.destroy_target(t0.target_id)
-                                vk.destroy_target(t1.target_id)
-                            }
-                        } else {
-                            if t0_opt is .Some(t0) {
-                                if t0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t0.dmabuf_fd) }
-                                vk.destroy_target(t0.target_id)
-                            }
-                            if t1_opt is .Some(t1) {
-                                if t1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(t1.dmabuf_fd) }
-                                vk.destroy_target(t1.target_id)
-                            }
-                        }
+                    let ow = drm_outs[oi].width
+                    let oh = drm_outs[oi].height
+                    if allocate_drm_vk_scanout(vk, d_ref, dev_ref.fd, ow, oh, rt.pixel_format) is .Some((t0, t1, fb0, fb1)) {
+                        drm_outs[oi].vk_target_0 = t0
+                        drm_outs[oi].vk_target_1 = t1
+                        drm_outs[oi].gpu_fb_0 = fb0
+                        drm_outs[oi].gpu_fb_1 = fb1
+                        drm_outs[oi].gpu_front = 0u32
                     } else {
-                        false
-                    }
-                    if !out_ok {
                         vk_scanout_ok = false
                     }
                 }
@@ -3724,10 +3874,12 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                     vk_opt = .Some(move vk)
                 } else {
                     for oi in 0..drm_outs.len() {
-                        if drm_outs[oi].gpu_fb_0 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_0); drm_outs[oi].gpu_fb_0 = 0u32 }
-                        if drm_outs[oi].gpu_fb_1 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_1); drm_outs[oi].gpu_fb_1 = 0u32 }
-                        if drm_outs[oi].vk_target_0 != 0u64 { vk.destroy_target(drm_outs[oi].vk_target_0); drm_outs[oi].vk_target_0 = 0u64 }
-                        if drm_outs[oi].vk_target_1 != 0u64 { vk.destroy_target(drm_outs[oi].vk_target_1); drm_outs[oi].vk_target_1 = 0u64 }
+                        let old_slot = drm_outs[oi].clone()
+                        free_vk_scanout_resources(vk, d_ref, old_slot)
+                        drm_outs[oi].gpu_fb_0 = 0u32
+                        drm_outs[oi].gpu_fb_1 = 0u32
+                        drm_outs[oi].vk_target_0 = 0u64
+                        drm_outs[oi].vk_target_1 = 0u64
                     }
                     vk.destroy()
                     artery.sys.log_err("drm: Vulkan scanout setup incomplete; falling back to EGL/GBM/GLES3")
@@ -3746,46 +3898,15 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 if opened_drm is .Some(d_ref) {
                     let scanout_ok = true
                     for oi in 0..drm_outs.len() {
-                        let ow = drm_outs[oi].width.to_i32()
-                        let oh = drm_outs[oi].height.to_i32()
-                        let f0_opt = try {
-                            Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, vein.render.FOURCC_XRGB8888)?)
-                        } catch {
-                            _ => Option<vein.render.GlesScanoutFbo>.None
-                        }
-                        let f1_opt = try {
-                            Option<vein.render.GlesScanoutFbo>.Some(gles.create_scanout_fbo(ow, oh, vein.render.FOURCC_XRGB8888)?)
-                        } catch {
-                            _ => Option<vein.render.GlesScanoutFbo>.None
-                        }
-                        if f0_opt is .Some(f0) && f1_opt is .Some(f1) {
-                            let fb0 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, f0.stride, 0u32, f0.modifier, f0.dmabuf_fd)
-                            let fb1 = d_ref.add_fb_from_dmabuf(drm_outs[oi].width, drm_outs[oi].height, vein.render.FOURCC_XRGB8888, f1.stride, 0u32, f1.modifier, f1.dmabuf_fd)
-                            if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
-                            if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
-                            if fb0 != 0u32 && fb1 != 0u32 {
-                                drm_outs[oi].gpu_fbo_0 = f0.fbo_id
-                                drm_outs[oi].gpu_fbo_1 = f1.fbo_id
-                                drm_outs[oi].gpu_fb_0 = fb0
-                                drm_outs[oi].gpu_fb_1 = fb1
-                                drm_outs[oi].gpu_front = 0u32
-                                artery.sys.log_err("drm: gpu scanout out ${oi} fb0=$fb0 fb1=$fb1 stride=${f0.stride} mod=${f0.modifier}")
-                            } else {
-                                if fb0 != 0u32 { d_ref.rm_fb(fb0) }
-                                if fb1 != 0u32 { d_ref.rm_fb(fb1) }
-                                gles.destroy_fbo(f0.fbo_id)
-                                gles.destroy_fbo(f1.fbo_id)
-                                scanout_ok = false
-                            }
+                        let ow = drm_outs[oi].width
+                        let oh = drm_outs[oi].height
+                        if allocate_drm_gles_scanout(gles, d_ref, ow, oh) is .Some((f0, f1, fb0, fb1)) {
+                            drm_outs[oi].gpu_fbo_0 = f0
+                            drm_outs[oi].gpu_fbo_1 = f1
+                            drm_outs[oi].gpu_fb_0 = fb0
+                            drm_outs[oi].gpu_fb_1 = fb1
+                            drm_outs[oi].gpu_front = 0u32
                         } else {
-                            if f0_opt is .Some(f0) {
-                                if f0.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f0.dmabuf_fd) }
-                                gles.destroy_fbo(f0.fbo_id)
-                            }
-                            if f1_opt is .Some(f1) {
-                                if f1.dmabuf_fd >= 0i32 { let _ = artery.sys.ArterySys.fd_close(f1.dmabuf_fd) }
-                                gles.destroy_fbo(f1.fbo_id)
-                            }
                             scanout_ok = false
                         }
                     }
@@ -3844,10 +3965,12 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                         gles_opt = .Some(move gles)
                     } else {
                         for oi in 0..drm_outs.len() {
-                            if drm_outs[oi].gpu_fb_0 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_0); drm_outs[oi].gpu_fb_0 = 0u32 }
-                            if drm_outs[oi].gpu_fb_1 != 0u32 { d_ref.rm_fb(drm_outs[oi].gpu_fb_1); drm_outs[oi].gpu_fb_1 = 0u32 }
-                            if drm_outs[oi].gpu_fbo_0 != 0u64 { gles.destroy_fbo(drm_outs[oi].gpu_fbo_0); drm_outs[oi].gpu_fbo_0 = 0u64 }
-                            if drm_outs[oi].gpu_fbo_1 != 0u64 { gles.destroy_fbo(drm_outs[oi].gpu_fbo_1); drm_outs[oi].gpu_fbo_1 = 0u64 }
+                            let old_slot = drm_outs[oi].clone()
+                            free_gles_scanout_resources(gles, d_ref, old_slot)
+                            drm_outs[oi].gpu_fb_0 = 0u32
+                            drm_outs[oi].gpu_fb_1 = 0u32
+                            drm_outs[oi].gpu_fbo_0 = 0u64
+                            drm_outs[oi].gpu_fbo_1 = 0u64
                         }
                         gles.destroy()
                         artery.sys.log_err("drm: GPU scanout FBO setup incomplete; using dumb-buffer scanout fallback")
@@ -3878,16 +4001,6 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     let li_opt = vein.backend.LibInputContext.create(seat.handle, seat_name)
     let xkb_opt = vein.backend.XkbState.from_config(vein.backend.XkbConfig.default())
 
-    rt.fb_width = total_w
-    rt.fb_height = max_h
-    // Only preallocate the CPU framebuffer when software dumb-buffer scanout is used;
-    // GPU scanout paths lazily allocate it on demand (e.g. grim / all-outputs capture).
-    if rt.vk.is_none() && rt.gles.is_none() {
-        rt.framebuffer = std.Vec.filled(total_w.to_u64() * max_h.to_u64() * 4u64, 0u8)
-    } else {
-        rt.framebuffer = []
-    }
-    vein.VeinSys.wl_set_default_output(rt.display.handle, total_w.to_i32(), max_h.to_i32(), primary_refresh)
     // Replace the single headless wl_output global with one real wl_output global per DRM monitor.
     if rt.default_output_global_id != 0u32 {
         rt.display.remove_global(rt.default_output_global_id)
@@ -3922,7 +4035,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         out.y = o.y.to_i32()
         out.usable_rect = vein.desktop.Rect.new(o.x.to_i32(), o.y.to_i32(), o.width.to_i32(), o.height.to_i32())
         rt.space.add_output(move out)
-        let _ = provide { std.mem.Arena } {
+        let wl_gid = provide { std.mem.Arena } {
             let cs_name = std.ffi.CStr.from_str(o.name) catch { std.Malformed { .. } => c"DRM" }
             let cs_desc = std.ffi.CStr.from_str("Artery ${o.name}") catch { std.Malformed { .. } => c"Artery" }
             vein.VeinSys.wl_add_output_global(
@@ -3938,6 +4051,11 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
                 cs_name,
                 cs_desc
             )
+        }
+        if wl_gid != 0u64 {
+            rt.wl_output_globals.push((oid, wl_gid.to_u32()))
+        } else {
+            artery.sys.log_err("drm: failed to add wl_output global for ${o.name}")
         }
         vein.VeinSys.wl_set_output_scale(rt.display.handle, oid, 1i32)
         rt.last_synced_output_scales.insert(oid, 1i32)
@@ -3961,6 +4079,7 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             height: o.height,
             refresh_mhz: o.refresh_mhz.to_u32(),
             active: oi == 0u64,
+            primary: oi == 0u64,
             hdr_capable: o.hdr_capable,
             hdr: want_hdr,
             vrr: cfg_vrr_mode,
@@ -3973,6 +4092,20 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             state.vrr_sync_pending = true
         }
     }
+    // Share desktop bounds/default-output computation with hotplug; both derive
+    // extents from the logical output list (scale/transform/fractional aware).
+    let (fb_w, fb_h) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+    let primary_refresh = artery.state.outputs.outputs_primary_refresh(state.outputs.list.view_of())
+    rt.fb_width = fb_w
+    rt.fb_height = fb_h
+    // Only preallocate the CPU framebuffer when software dumb-buffer scanout is used;
+    // GPU scanout paths lazily allocate it on demand (e.g. grim / all-outputs capture).
+    if rt.vk.is_none() && rt.gles.is_none() {
+        rt.framebuffer = std.Vec.filled(fb_w.to_u64() * fb_h.to_u64() * 4u64, 0u8)
+    } else {
+        rt.framebuffer = []
+    }
+    vein.VeinSys.wl_set_default_output(rt.display.handle, fb_w.to_i32(), fb_h.to_i32(), primary_refresh)
     // Register wp_drm_lease_device_v1 for this DRM card and advertise all connected non_desktop connectors.
     if opened_drm is .Some(d_lease) {
         if opened_dev is .Some(dev_lease) {
@@ -6985,12 +7118,7 @@ priv fn ArteryRuntime.present_drm_gpu(
         }
         let rc = d.present_fb(o_conn, o_crtc, o_mode, drm_fb)
         if rc == 0i32 {
-            rt.drm_recovery_ladder.on_success()
-            rt.drm_outputs[oi].gpu_front = back_idx
-            rt.drm_outputs[oi].pending_direct_fb = 0u32
-            rt.drm_outputs[oi].dirty = false
-            rt.drm_outputs[oi].presented_once = true
-            rt.drm_present_err_logged = false
+            rt.mark_drm_slot_presented(oi, back_idx)
             flipped_outputs.push((oi, o_crtc))
         } else if rc == 1i32 {
             busy_outputs.push(oi)

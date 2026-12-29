@@ -241,3 +241,490 @@ test "drm_ext apply_wlr_output_configs guards VRR by dpms_on and clamps unsigned
         destroy_drm_ext_test_runtime(move rt)
     }
 }
+
+// ---------------------------------------------------------------------------
+// DRM hotplug lifecycle fixture (A -> A+B -> A -> A+B + duplicate/failure)
+// Scanout allocation is simulated with real GLES FBOs plus synthetic DRM
+// framebuffer IDs because no physical DRM device exists in tests. Planning,
+// state/space slot updates, global lifecycle, retirement, lock marking, and
+// first-frame rendering all run through production code.
+// ---------------------------------------------------------------------------
+
+priv fn hp_mk_rt() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-drm-hotplug-test",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 1280u32,
+        fb_height: 720u32,
+    }
+}
+
+priv fn hp_probe(
+    connector_id: u32,
+    type_id: u32,
+    crtc_id: u32,
+    connected: bool,
+    modes: Vec<vein.backend.DrmMode>,
+) -> artery.runtime_drm_ext.DrmHotplugConnector {
+    artery.runtime_drm_ext.DrmHotplugConnector {
+        connector_id,
+        connector_type: 10u32,
+        connector_type_id: type_id,
+        connected,
+        non_desktop: false,
+        crtc_id,
+        physical_w_mm: 508u32,
+        physical_h_mm: 286u32,
+        has_hdr_metadata: false,
+        vrr_capable: true,
+        modes: modes.clone(),
+    }
+}
+
+priv fn hp_names_contain(xs: [str], v: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn hp_add_square_view(
+    mut state: artery.state.ArteryState,
+    surf: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    out_name: str,
+) -> u32 {
+    let vid = state.views.insert(surf, false, .None)
+    if state.views.find_index(vid) is .Some(idx) {
+        state.views.items[idx].mapped = true
+        state.views.items[idx].placed = true
+        state.views.items[idx].visible = true
+        state.views.items[idx].square = true
+        state.views.items[idx].output_name = out_name.clone()
+        state.views.items[idx].box_rect = artery.state.views.Rect { x, y, width: w, height: h }
+    }
+    state.stack_order.push(vid)
+    vid
+}
+
+priv fn hp_alloc_fbo(gles: vein.render.GlesRenderer, w: u32, h: u32) -> Option<u64> needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    try {
+        Option<u64>.Some(gles.create_fbo(w.to_i32(), h.to_i32(), vein.render.FOURCC_XRGB8888)?)
+    } catch {
+        vein.render.RenderError.TargetFailed { .. } => Option<u64>.None
+        _ => ?
+    }
+}
+
+/// Simulated scanout allocation for the fixture: real GLES FBOs + synthetic DRM FB IDs.
+priv fn hp_sim_slot_scanout(
+    slot: artery.runtime.DrmOutputSlot,
+    gles: vein.render.GlesRenderer,
+) -> Option<artery.runtime.DrmOutputSlot> needs { vein.render.VeinRenderSys } fails { vein.render.RenderError } {
+    let out = slot.clone()
+    let f0_opt = hp_alloc_fbo(gles, out.width, out.height)?
+    let f1_opt = hp_alloc_fbo(gles, out.width, out.height)?
+    if f0_opt is .None || f1_opt is .None {
+        if f0_opt is .Some(f0) { gles.destroy_fbo(f0) }
+        if f1_opt is .Some(f1) { gles.destroy_fbo(f1) }
+        return .None
+    }
+    let f0 = match f0_opt { .Some(v) => v, .None => return .None }
+    let f1 = match f1_opt { .Some(v) => v, .None => return .None }
+    out.gpu_fbo_0 = f0
+    out.gpu_fbo_1 = f1
+    let base = out.output_id.to_u32() * 100u32 + 1u32
+    out.gpu_fb_0 = base
+    out.gpu_fb_1 = base + 1u32
+    out.gpu_front = 0u32
+    .Some(out)
+}
+
+/// Fixture reconcile: production planner + apply with simulated GPU scanout allocation.
+priv fn hp_sim_reconcile(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    probes: [artery.runtime_drm_ext.DrmHotplugConnector],
+    crtcs: [vein.backend.RawDrmCrtcInfo],
+    planes: [vein.backend.RawDrmPlaneInfo],
+    gles: vein.render.GlesRenderer,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys, artery.sys.ArterySys } fails { vein.render.RenderError } {
+    let plan = artery.runtime_drm_ext.plan_drm_hotplug(rt, state, probes, crtcs, planes, [])
+    if !plan.changed {
+        return false
+    }
+    let attempt_plan = plan
+    let failed = false
+    let ready_indices: Vec<u64> = []
+    for oi in 0..attempt_plan.next_slots.len() {
+        let nm = attempt_plan.next_slots[oi].name
+        if !hp_names_contain(attempt_plan.added_names.view_of(), nm) {
+            continue
+        }
+        let slot = attempt_plan.next_slots[oi].clone()
+        if hp_sim_slot_scanout(slot, gles)? is .Some(ready) {
+            attempt_plan.next_slots[oi] = ready
+            ready_indices.push(oi)
+        } else {
+            failed = true
+        }
+    }
+    if failed {
+        for ri in 0..ready_indices.len() {
+            let oi = ready_indices[ri]
+            let slot = attempt_plan.next_slots[oi].clone()
+            artery.runtime.free_drm_slot_scanout(rt, slot)
+        }
+        return false
+    }
+    artery.runtime_drm_ext.apply_drm_hotplug_plan(mut rt, mut state, attempt_plan)
+}
+
+priv fn hp_find_lock(
+    s: vein.handlers.SessionLockState,
+    obj_id: u64,
+) -> Option<vein.handlers.LockSurfaceState> {
+    for i in 0..s.surfaces.len() {
+        if s.surfaces[i].obj_id == obj_id {
+            return .Some(s.surfaces[i])
+        }
+    }
+    .None
+}
+
+priv fn hp_lock_surface(obj_id: u64, client_id: u64, surface_id: u64, output_id: u64, w: u32, h: u32) -> vein.handlers.LockSurfaceState {
+    vein.handlers.LockSurfaceState {
+        obj_id,
+        lock_obj_id: 500u64,
+        client_id,
+        surface_id,
+        output_id,
+        last_serial: 11u32,
+        acked: true,
+        has_buffer: true,
+        width: w,
+        height: h,
+        acked_width: w,
+        acked_height: h,
+        stale: false,
+    }
+}
+
+priv fn hp_back_fbo(slot: artery.runtime.DrmOutputSlot) -> u64 {
+    let back = 1u32 - slot.gpu_front
+    if back == 0u32 { slot.gpu_fbo_0 } else { slot.gpu_fbo_1 }
+}
+
+priv fn hp_byte_near(a: u8, b: u8, tol: i32) -> bool {
+    let d = a.to_i32() - b.to_i32()
+    (if d < 0i32 { 0i32 - d } else { d }) <= tol
+}
+
+priv fn hp_rgba_pixel(buf: [u8], w: i32, x: i32, y: i32) -> (u8, u8, u8, u8) {
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    if off + 3u64 >= buf.len() {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    (buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64])
+}
+
+test "drm_ext hotplug lights new head renders first frame and retires cleanly across A A+B A A+B" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+    } {
+        let rt = hp_mk_rt()?
+        let gles = vein.render.GlesRenderer.create_surfaceless()?
+        rt.gles = .Some(gles)
+        rt.drm = .Some(vein.backend.DrmDevice { handle: 0u64, fd: -1i32 })
+        let state = artery.state.ArteryState.new(1280u32, 720u32)
+        state.corner_radius = 0i32
+        state.outputs.list = []
+
+        // Boot A: 1280x720@60 chosen, primary + active, with a surviving view/lock surface.
+        let slot_a0 = artery.runtime.DrmOutputSlot {
+            connector_id: 10u32,
+            crtc_id: 20u32,
+            mode_idx: 0u32,
+            x: 0u32,
+            y: 0u32,
+            width: 1280u32,
+            height: 720u32,
+            refresh_mhz: 60000i32,
+            name: "DP-1",
+            dirty: false,
+            dpms_on: true,
+            output_id: 1u64,
+            hdr_capable: false,
+            vrr_capable: true,
+        }
+        let slot_a = hp_sim_slot_scanout(slot_a0, gles)? ?? slot_a0
+        assert slot_a.gpu_fbo_0 != 0u64 && slot_a.gpu_fbo_1 != 0u64
+        assert slot_a.gpu_fb_0 != 0u32 && slot_a.gpu_fb_1 != 0u32
+        let a_fbo0 = slot_a.gpu_fbo_0
+        let a_fbo1 = slot_a.gpu_fbo_1
+        let a_fb0 = slot_a.gpu_fb_0
+        let a_fb1 = slot_a.gpu_fb_1
+        rt.drm_outputs.push(move slot_a)
+        let out_a = vein.desktop.Output.new(1u64, "DP-1", "Artery", "Artery DP-1", "", 508i32, 286i32, 1280i32, 720i32, 60000i32)
+        let modes_a_space: Vec<vein.desktop.Mode> = [
+            vein.desktop.Mode.new(1280i32, 720i32, 60000i32, true),
+            vein.desktop.Mode.new(1280i32, 720i32, 144000i32, false),
+        ]
+        out_a.modes = move modes_a_space
+        out_a.current_mode = 0u64
+        out_a.usable_rect = out_a.logical_rect()
+        rt.space.add_output(move out_a)
+        state.outputs.list.push(artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 1280u32, height: 720u32, refresh_mhz: 60000u32,
+            x: 0i32, y: 0i32, active: true, primary: true,
+            hdr_capable: false, vrr_capable: true,
+        })
+        let gid_a = vein.VeinSys.wl_add_output_global(
+            rt.display.handle, 1u64, 0i32, 0i32, 1280i32, 720i32, 60000i32,
+            508i32, 286i32, c"DP-1", c"Artery DP-1",
+        )
+        assert gid_a != 0u64
+        rt.wl_output_globals.push((1u64, gid_a.to_u32()))
+        rt.fb_width = 1280u32
+        rt.fb_height = 720u32
+        rt.handlers.session_lock.surfaces.push(hp_lock_surface(501u64, 900u64, 701u64, 1u64, 1280u32, 720u32))
+        rt.single_pixel_surfaces.insert(10u64, (200u8, 50u8, 10u8, 255u8))
+        let vid_a = hp_add_square_view(mut state, 10u64, 10i32, 10i32, 40i32, 30i32, "DP-1")
+
+        let modes_a: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1280u32, 720u32, 60000u32, true),
+            drm_ext_test_mode(1280u32, 720u32, 144000u32, false),
+        ]
+        let modes_b: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1280u32, 720u32, 60000u32, false),
+            drm_ext_test_mode(1600u32, 900u32, 60000u32, true),
+            drm_ext_test_mode(1600u32, 900u32, 75000u32, false),
+        ]
+        let probe_a = hp_probe(10u32, 1u32, 20u32, true, modes_a)
+        let probe_b_on = hp_probe(11u32, 2u32, 0u32, true, modes_b)
+        let crtcs: Vec<vein.backend.RawDrmCrtcInfo> = [
+            vein.backend.RawDrmCrtcInfo { crtc_id: 20u32, active: 1u32, mode_valid: 1u32, width: 1280u32, height: 720u32, refresh_mhz: 60000u32 },
+            vein.backend.RawDrmCrtcInfo { crtc_id: 21u32, active: 0u32, mode_valid: 1u32, width: 1600u32, height: 900u32, refresh_mhz: 60000u32 },
+        ]
+        let planes: Vec<vein.backend.RawDrmPlaneInfo> = [
+            vein.backend.RawDrmPlaneInfo { plane_id: 1u32, possible_crtcs: 0x3u32, plane_type: 1u32, crtc_id: 0u32 },
+        ]
+        let probes_a: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [probe_a.clone()]
+        let probes_ab: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [probe_a.clone(), probe_b_on.clone()]
+
+        // ---- A -> A+B ----
+        assert hp_sim_reconcile(mut rt, mut state, probes_ab.view_of(), crtcs.view_of(), planes.view_of(), gles)?
+        assert rt.drm_outputs.len() == 2u64
+        // Surviving slot A keeps identity, chosen mode, and scanout buffers.
+        assert rt.drm_outputs[0].name == "DP-1"
+        assert rt.drm_outputs[0].connector_id == 10u32 && rt.drm_outputs[0].crtc_id == 20u32
+        assert rt.drm_outputs[0].mode_idx == 0u32
+        assert rt.drm_outputs[0].width == 1280u32 && rt.drm_outputs[0].height == 720u32
+        assert rt.drm_outputs[0].refresh_mhz == 60000i32
+        assert rt.drm_outputs[0].output_id == 1u64
+        assert rt.drm_outputs[0].gpu_fbo_0 == a_fbo0 && rt.drm_outputs[0].gpu_fbo_1 == a_fbo1
+        assert rt.drm_outputs[0].gpu_fb_0 == a_fb0 && rt.drm_outputs[0].gpu_fb_1 == a_fb1
+        // New slot B: free compatible CRTC 21, preferred mode 1600x900@75, placed right of A.
+        assert rt.drm_outputs[1].name == "DP-2"
+        assert rt.drm_outputs[1].connector_id == 11u32 && rt.drm_outputs[1].crtc_id == 21u32
+        assert rt.drm_outputs[1].mode_idx == 2u32
+        assert rt.drm_outputs[1].width == 1600u32 && rt.drm_outputs[1].height == 900u32
+        assert rt.drm_outputs[1].refresh_mhz == 75000i32
+        assert rt.drm_outputs[1].x == 1280u32 && rt.drm_outputs[1].y == 0u32
+        assert rt.drm_outputs[1].output_id == 2u64
+        assert rt.drm_outputs[1].gpu_fbo_0 != 0u64 && rt.drm_outputs[1].gpu_fbo_1 != 0u64
+        assert rt.drm_outputs[1].gpu_fb_0 != 0u32 && rt.drm_outputs[1].gpu_fb_1 != 0u32
+        assert rt.drm_outputs[1].dirty
+        assert !rt.drm_outputs[1].presented_once
+        assert rt.drm_outputs[1].gpu_front == 0u32
+        // Logical outputs/modes/layout preserve A (including chosen 60Hz mode) and append B.
+        assert state.outputs.list.len() == 2u64
+        assert state.outputs.list[0].name == "DP-1"
+        assert state.outputs.list[0].width == 1280u32 && state.outputs.list[0].height == 720u32
+        assert state.outputs.list[0].refresh_mhz == 60000u32
+        assert state.outputs.list[0].x == 0i32 && state.outputs.list[0].primary && state.outputs.list[0].active
+        assert state.outputs.list[1].name == "DP-2"
+        assert state.outputs.list[1].width == 1600u32 && state.outputs.list[1].height == 900u32
+        assert state.outputs.list[1].refresh_mhz == 75000u32
+        assert state.outputs.list[1].x == 1280i32 && state.outputs.list[1].y == 0i32
+        assert !state.outputs.list[1].primary && !state.outputs.list[1].active
+        assert rt.space.outputs.len() == 2u64
+        assert rt.space.outputs[0].id == 1u64 && rt.space.outputs[0].x == 0i32
+        assert rt.space.outputs[0].modes.len() == 2u64 && rt.space.outputs[0].current_mode == 0u64
+        let a_phys = rt.space.outputs[0].physical_mode()
+        assert a_phys.width == 1280i32 && a_phys.height == 720i32 && a_phys.refresh_mhz == 60000i32
+        assert rt.space.outputs[1].id == 2u64 && rt.space.outputs[1].x == 1280i32
+        assert rt.space.outputs[1].modes.len() == 3u64 && rt.space.outputs[1].current_mode == 2u64
+        assert rt.space.outputs[1].usable_rect.x == 1280i32 && rt.space.outputs[1].usable_rect.width == 1600i32
+        assert rt.space.outputs[1].usable_rect.height == 900i32
+        assert rt.space.layer_maps.len() == 2u64
+        // Desktop bounds/default output cover A+B (not just the old 1280x720 extent).
+        assert rt.fb_width == 2880u32 && rt.fb_height == 900u32
+        // New global added once; A's global untouched.
+        assert rt.wl_output_globals.len() == 2u64
+        assert rt.wl_output_globals[0].0 == 1u64 && rt.wl_output_globals[0].1 == gid_a.to_u32()
+        assert rt.wl_output_globals[1].0 == 2u64
+        let gid_b = rt.wl_output_globals[1].1
+        assert gid_b != 0u32 && gid_b != gid_a.to_u32()
+        // Surviving view and lock surface stay intact; add a B view for the first-frame test.
+        assert state.views.find_index(vid_a) is .Some(_)
+        let ia = state.views.find_index(vid_a) ?? 0u64
+        assert state.views.items[ia].box_rect.x == 10i32 && state.views.items[ia].box_rect.y == 10i32
+        assert state.views.items[ia].output_name == "DP-1" && state.views.items[ia].mapped
+        assert state.stack_order[0] == vid_a
+        let lock_a = hp_find_lock(rt.handlers.session_lock, 501u64) ?? hp_lock_surface(0u64, 0u64, 0u64, 0u64, 0u32, 0u32)
+        assert lock_a.obj_id == 501u64 && !lock_a.stale && lock_a.last_serial == 11u32
+        rt.handlers.session_lock.surfaces.push(hp_lock_surface(502u64, 901u64, 702u64, 2u64, 1600u32, 900u32))
+        rt.single_pixel_surfaces.insert(11u64, (10u8, 200u8, 50u8, 255u8))
+        let vid_b = hp_add_square_view(mut state, 11u64, 1290i32, 10i32, 40i32, 30i32, "DP-2")
+
+        // First frame to B: present_drm renders each dirty slot into its back buffer.
+        let _ = rt.present_drm(state)
+        let b_back = 1u32 - rt.drm_outputs[1].gpu_front
+        assert b_back == 1u32
+        let b_fbo = hp_back_fbo(rt.drm_outputs[1])
+        let b_pixels = gles.read_pixels(b_fbo, 0i32, 0i32, 1600i32, 900i32)?
+        let (br, bg, bb, _ba) = hp_rgba_pixel(b_pixels.view_of(), 1600i32, 10i32, 10i32)
+        assert hp_byte_near(br, 10u8, 4i32)
+        assert hp_byte_near(bg, 200u8, 4i32)
+        assert hp_byte_near(bb, 50u8, 4i32)
+        let (bgr, bgg, bgb, _) = hp_rgba_pixel(b_pixels.view_of(), 1600i32, 100i32, 100i32)
+        assert bgr < 40u8 && bgg < 40u8 && bgb < 60u8
+        // Surviving A also re-rendered its own view in the same frame.
+        let a_pixels = gles.read_pixels(hp_back_fbo(rt.drm_outputs[0]), 0i32, 0i32, 1280i32, 720i32)?
+        let (ar, ag, ab, _) = hp_rgba_pixel(a_pixels.view_of(), 1280i32, 10i32, 10i32)
+        assert hp_byte_near(ar, 200u8, 4i32)
+        assert hp_byte_near(ag, 50u8, 4i32)
+        assert hp_byte_near(ab, 10u8, 4i32)
+        // Simulated successful submission of B's first back buffer.
+        rt.mark_drm_slot_presented(1u64, b_back)
+        assert !rt.drm_outputs[1].dirty
+        assert rt.drm_outputs[1].presented_once
+        assert rt.drm_outputs[1].gpu_front == b_back
+        assert rt.drm_outputs[1].pending_direct_fb == 0u32
+
+        // Duplicate hotplug notices (including duplicate connector entries) are no-ops.
+        let probes_dup: Vec<artery.runtime_drm_ext.DrmHotplugConnector> = [
+            probe_a.clone(), probe_a.clone(), probe_b_on.clone(), probe_b_on.clone(),
+        ]
+        assert !hp_sim_reconcile(mut rt, mut state, probes_dup.view_of(), crtcs.view_of(), planes.view_of(), gles)?
+        assert rt.drm_outputs.len() == 2u64
+        assert rt.drm_outputs[1].output_id == 2u64 && rt.drm_outputs[1].gpu_fbo_0 != 0u64
+        assert rt.drm_outputs[1].gpu_fbo_0 != a_fbo0 && rt.drm_outputs[1].gpu_fbo_1 != a_fbo1
+        assert rt.wl_output_globals.len() == 2u64 && rt.wl_output_globals[1].1 == gid_b
+        assert rt.fb_width == 2880u32 && rt.fb_height == 900u32
+        assert state.outputs.list.len() == 2u64 && rt.space.outputs.len() == 2u64
+        assert !rt.drm_outputs[1].dirty && rt.drm_outputs[1].gpu_front == b_back
+
+        // ---- A+B -> A: disconnect B, retire B only, keep A's mode/view/resources/lock ----
+        assert hp_sim_reconcile(mut rt, mut state, probes_a.view_of(), crtcs.view_of(), planes.view_of(), gles)?
+        assert rt.drm_outputs.len() == 1u64
+        assert rt.drm_outputs[0].name == "DP-1" && rt.drm_outputs[0].output_id == 1u64
+        assert rt.drm_outputs[0].connector_id == 10u32 && rt.drm_outputs[0].crtc_id == 20u32
+        assert rt.drm_outputs[0].mode_idx == 0u32
+        assert rt.drm_outputs[0].width == 1280u32 && rt.drm_outputs[0].height == 720u32
+        assert rt.drm_outputs[0].gpu_fbo_0 == a_fbo0 && rt.drm_outputs[0].gpu_fbo_1 == a_fbo1
+        assert rt.drm_outputs[0].gpu_fb_0 == a_fb0 && rt.drm_outputs[0].gpu_fb_1 == a_fb1
+        assert state.outputs.list.len() == 1u64 && state.outputs.list[0].name == "DP-1"
+        assert state.outputs.list[0].width == 1280u32 && state.outputs.list[0].primary && state.outputs.list[0].active
+        assert rt.space.outputs.len() == 1u64 && rt.space.outputs[0].id == 1u64
+        assert rt.space.outputs[0].modes.len() == 2u64 && rt.space.outputs[0].current_mode == 0u64
+        assert rt.space.layer_maps.len() == 1u64 && rt.space.layer_maps[0].output_id == 1u64
+        assert rt.wl_output_globals.len() == 1u64
+        assert rt.wl_output_globals[0].0 == 1u64 && rt.wl_output_globals[0].1 == gid_a.to_u32()
+        assert rt.fb_width == 1280u32 && rt.fb_height == 720u32
+        assert state.views.find_index(vid_a) is .Some(_)
+        assert state.views.find_index(vid_b) is .Some(_)
+        let lock_a2 = hp_find_lock(rt.handlers.session_lock, 501u64) ?? hp_lock_surface(0u64, 0u64, 0u64, 0u64, 0u32, 0u32)
+        assert lock_a2.obj_id == 501u64 && !lock_a2.stale && lock_a2.width == 1280u32 && lock_a2.last_serial == 11u32
+        let lock_b_stale = hp_find_lock(rt.handlers.session_lock, 502u64) ?? hp_lock_surface(0u64, 0u64, 0u64, 0u64, 0u32, 0u32)
+        assert lock_b_stale.obj_id == 502u64 && lock_b_stale.stale
+        // A still renders its surviving view after B is gone.
+        let _ = rt.present_drm(state)
+        let a_only_fbo = hp_back_fbo(rt.drm_outputs[0])
+        let a_only_px = gles.read_pixels(a_only_fbo, 0i32, 0i32, 1280i32, 720i32)?
+        let (rr, rg, rb, _) = hp_rgba_pixel(a_only_px.view_of(), 1280i32, 10i32, 10i32)
+        assert hp_byte_near(rr, 200u8, 4i32) && hp_byte_near(rg, 50u8, 4i32) && hp_byte_near(rb, 10u8, 4i32)
+        let a_back_now = 1u32 - rt.drm_outputs[0].gpu_front
+        rt.mark_drm_slot_presented(0u64, a_back_now)
+        assert !rt.drm_outputs[0].dirty
+
+        // ---- Failure rollback: no compatible free CRTC and allocation failure ----
+        let crtcs_busy: Vec<vein.backend.RawDrmCrtcInfo> = [crtcs[0]]
+        assert !artery.runtime_drm_ext.reconcile_drm_hotplug(mut rt, mut state, probes_ab.view_of(), crtcs_busy.view_of(), planes.view_of())
+        assert rt.drm_outputs.len() == 1u64 && state.outputs.list.len() == 1u64 && rt.space.outputs.len() == 1u64
+        assert rt.wl_output_globals.len() == 1u64 && rt.wl_output_globals[0].1 == gid_a.to_u32()
+        assert rt.fb_width == 1280u32 && rt.fb_height == 720u32
+        assert rt.drm_outputs[0].gpu_fbo_0 == a_fbo0 && !rt.drm_outputs[0].dirty
+        // Allocation failure with compatible CRTC 21: production reconcile rolls back and
+        // does not advertise DP-2 (fake DrmDevice rejects add_fb).
+        assert !artery.runtime_drm_ext.reconcile_drm_hotplug(mut rt, mut state, probes_ab.view_of(), crtcs.view_of(), planes.view_of())
+        assert rt.drm_outputs.len() == 1u64 && state.outputs.list.len() == 1u64 && rt.space.outputs.len() == 1u64
+        assert rt.wl_output_globals.len() == 1u64 && rt.wl_output_globals[0].1 == gid_a.to_u32()
+        assert rt.fb_width == 1280u32 && rt.fb_height == 720u32
+        assert rt.drm_outputs[0].output_id == 1u64 && rt.drm_outputs[0].gpu_fbo_0 == a_fbo0
+        assert !rt.drm_outputs[0].dirty
+        assert state.views.find_index(vid_a) is .Some(_)
+
+        // ---- A -> A+B again: same slot/global identity, fresh scanout buffers, first frame again ----
+        assert hp_sim_reconcile(mut rt, mut state, probes_ab.view_of(), crtcs.view_of(), planes.view_of(), gles)?
+        assert rt.drm_outputs.len() == 2u64
+        assert rt.drm_outputs[0].gpu_fbo_0 == a_fbo0 && rt.drm_outputs[0].gpu_fbo_1 == a_fbo1
+        assert rt.drm_outputs[0].output_id == 1u64 && rt.drm_outputs[0].mode_idx == 0u32
+        assert rt.drm_outputs[1].name == "DP-2" && rt.drm_outputs[1].crtc_id == 21u32
+        assert rt.drm_outputs[1].mode_idx == 2u32 && rt.drm_outputs[1].output_id == 2u64
+        assert rt.drm_outputs[1].x == 1280u32 && rt.drm_outputs[1].width == 1600u32 && rt.drm_outputs[1].height == 900u32
+        assert rt.drm_outputs[1].gpu_fbo_0 != 0u64 && rt.drm_outputs[1].gpu_fbo_1 != 0u64 && rt.drm_outputs[1].dirty
+        assert !rt.drm_outputs[1].presented_once && rt.drm_outputs[1].gpu_front == 0u32
+        assert rt.wl_output_globals.len() == 2u64 && rt.wl_output_globals[0].1 == gid_a.to_u32()
+        assert rt.wl_output_globals[1].0 == 2u64 && rt.wl_output_globals[1].1 != 0u32
+        let gid_b2 = rt.wl_output_globals[1].1
+        assert rt.fb_width == 2880u32 && rt.fb_height == 900u32
+        assert state.outputs.list.len() == 2u64 && state.outputs.list[1].refresh_mhz == 75000u32
+        assert rt.space.outputs.len() == 2u64 && rt.space.outputs[1].current_mode == 2u64
+        let ia2 = state.views.find_index(vid_a) ?? 0u64
+        assert state.views.items[ia2].box_rect.x == 10i32 && state.views.items[ia2].output_name == "DP-1"
+        let lock_a3 = hp_find_lock(rt.handlers.session_lock, 501u64) ?? hp_lock_surface(0u64, 0u64, 0u64, 0u64, 0u32, 0u32)
+        assert lock_a3.obj_id == 501u64 && !lock_a3.stale
+        let lock_b2 = hp_find_lock(rt.handlers.session_lock, 502u64) ?? hp_lock_surface(0u64, 0u64, 0u64, 0u64, 0u32, 0u32)
+        assert lock_b2.obj_id == 502u64 && lock_b2.stale
+        rt.handlers.session_lock.surfaces.push(hp_lock_surface(503u64, 902u64, 703u64, 2u64, 1600u32, 900u32))
+        // Duplicate notice after reconnect keeps the new global and slot identity.
+        assert !hp_sim_reconcile(mut rt, mut state, probes_dup.view_of(), crtcs.view_of(), planes.view_of(), gles)?
+        assert rt.wl_output_globals.len() == 2u64 && rt.wl_output_globals[1].1 == gid_b2
+        assert rt.drm_outputs[1].gpu_front == 0u32 && rt.drm_outputs[1].dirty
+        // Second first-frame render for reconnected B.
+        let _ = rt.present_drm(state)
+        let b2_back = 1u32 - rt.drm_outputs[1].gpu_front
+        let b2_pixels = gles.read_pixels(hp_back_fbo(rt.drm_outputs[1]), 0i32, 0i32, 1600i32, 900i32)?
+        let (r2, g2, b2, _) = hp_rgba_pixel(b2_pixels.view_of(), 1600i32, 10i32, 10i32)
+        assert hp_byte_near(r2, 10u8, 4i32) && hp_byte_near(g2, 200u8, 4i32) && hp_byte_near(b2, 50u8, 4i32)
+        rt.mark_drm_slot_presented(1u64, b2_back)
+        assert !rt.drm_outputs[1].dirty && rt.drm_outputs[1].presented_once && rt.drm_outputs[1].gpu_front == b2_back
+
+        // Cleanup scanout resources and runtime.
+        for si in 0..rt.drm_outputs.len() {
+            let slot = rt.drm_outputs[si].clone()
+            artery.runtime.free_drm_slot_scanout(rt, slot)
+        }
+        rt.gles = .None
+        gles.destroy()
+        destroy_drm_ext_test_runtime(move rt)
+    }
+}
