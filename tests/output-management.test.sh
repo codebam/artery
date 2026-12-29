@@ -6,17 +6,23 @@
 # client builds a configuration against that serial. This is the whole
 # conversation, checked end to end over the real socket:
 #
-#   - the manager must publish a head and finish with done(serial);
-#   - create_configuration(serial) -> enable_head(head) -> apply must answer
-#     succeeded (not failed, not cancelled);
-#   - the same again with test must also succeed — a test applies nothing but
-#     still exercises the same request path.
+#   - the manager must publish the heads and finish with done(serial);
+#   - a changed `test` must answer succeeded without mutating state or serial;
+#   - `apply` must answer succeeded only after the backend committed it, and
+#     publish refreshed head state plus a new done(serial);
+#   - a stale serial must answer cancelled exactly once with no layout change;
+#   - an unresolvable mode and a two-head request whose second head fails must
+#     answer failed exactly once and preserve the prior layout (no partial
+#     state);
+#   - a client that disconnects with an apply in flight must not take down the
+#     compositor: a fresh smoke client still sees every head and a serial.
 set -uo pipefail
 
 VIEWPORT=${1:?usage: output-management.test.sh VIEWPORT OM_CLIENT}
 OM_CLIENT=${2:?}
 
 WORK=$(mktemp -d)
+RUNTIME_DIR=
 LOG="$WORK/viewport.log"
 COMPOSITOR_PID=
 
@@ -30,17 +36,26 @@ cleanup() {
     kill -KILL "$COMPOSITOR_PID" 2>/dev/null
   fi
   rm -rf "$WORK"
+  [ -n "$RUNTIME_DIR" ] && rm -rf "$RUNTIME_DIR"
 }
 trap cleanup EXIT
 
 # Off whatever session is already running: this starts its own compositor and
 # must not join, or be joined to, the one the developer is sitting in.
 unset WAYLAND_DISPLAY
-mkdir -p "$WORK/runtime"
-chmod 700 "$WORK/runtime"
-export XDG_RUNTIME_DIR="$WORK/runtime"
+RUNTIME_DIR="$WORK/runtime"
+# Unix socket paths are limited to ~108 bytes; fall back to a short /tmp dir
+# when TMPDIR is deeply nested (dev shells, CI sandboxes).
+if [ "${#RUNTIME_DIR}" -gt 70 ]; then
+  RUNTIME_DIR=$(mktemp -d /tmp/artery-om-runtime.XXXXXX)
+fi
+mkdir -p "$RUNTIME_DIR"
+chmod 700 "$RUNTIME_DIR"
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
 
-"$VIEWPORT" --headless --timeout 1 >"$LOG" 2>&1 &
+# Two synthetic heads let the client exercise whole-request validation and a
+# second-head failure with no partial layout.
+VIEWPORT_HEADLESS_OUTPUTS=2 "$VIEWPORT" --headless --timeout 10 >"$LOG" 2>&1 &
 COMPOSITOR_PID=$!
 
 # libwayland picks the socket name and it is printed at startup; there is no
@@ -62,13 +77,22 @@ fi
 export WAYLAND_DISPLAY
 echo "ok   the compositor is up on $WAYLAND_DISPLAY"
 
-if "$OM_CLIENT" >"$WORK/om.log" 2>&1; then
-  echo "ok   the output-management client configured the head"
+status=0
+if "$OM_CLIENT" --expect-heads 2 >"$WORK/om.log" 2>&1; then
+  echo "ok   the output-management client passed every configuration scenario"
   cat "$WORK/om.log" | sed 's/^/     /'
-  status=0
 else
   echo "FAIL the output-management client"
   cat "$WORK/om.log" | sed 's/^/     /'
+  tail -20 "$LOG"
+  status=1
+fi
+
+if [ "$status" -eq 0 ] && "$OM_CLIENT" --expect-heads 2 --smoke >"$WORK/smoke.log" 2>&1; then
+  cat "$WORK/smoke.log" | sed 's/^/     /'
+else
+  echo "FAIL compositor did not survive the disappearing client"
+  cat "$WORK/smoke.log" 2>/dev/null | sed 's/^/     /'
   tail -20 "$LOG"
   status=1
 fi

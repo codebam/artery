@@ -43,6 +43,21 @@ pub struct PendingOutputConfig {
     pub adaptive_sync: Option<bool>
 }
 
+/// One queued `zwlr_output_configuration_v1.apply`/`test` request. The
+/// protocol result is delivered only after the runtime validates and applies
+/// every head (or rejects the whole request without mutating the layout).
+/// `resolved` marks a no-op apply that was validated and finished inline.
+pub struct PendingOutputRequest {
+    pub config_obj_id: u64
+    pub mgr_obj_id: u64
+    pub client_id: u64
+    pub serial: u32
+    pub prev_serial: u32
+    pub apply: bool
+    pub resolved: bool
+    pub heads: Vec<PendingOutputConfig>
+}
+
 @derive(Copy)
 pub struct OutputHeadRecord {
     pub head_obj_id: u64
@@ -178,6 +193,10 @@ pub struct RevokedLease {
 @derive(std.Default)
 pub struct OutputMgmtState {
     pub config_serial: u32 = 1u32
+    /// Last configuration serial actually committed/published to clients.
+    /// `config_serial` may be provisionally ahead while a backend apply is
+    /// queued; failures and disconnects roll it back to this value.
+    pub committed_serial: u32 = 1u32
     pub headless: bool
     pub session_locked: bool
     pub gamma_size: u32 = 256u32
@@ -203,6 +222,7 @@ pub struct OutputMgmtState {
     pub pending_gamma_resets: Vec<u64>
     pub pending_power_modes: Vec<(u64, bool)>
     pub pending_output_configs: Vec<PendingOutputConfig>
+    pub pending_output_requests: Vec<PendingOutputRequest>
 }
 
 pub fn OutputMgmtState.new(headless: bool) -> OutputMgmtState {
@@ -217,6 +237,213 @@ priv fn om_bump_serial(mut s: OutputMgmtState) -> u32 {
         s.config_serial = 1u32
     }
     s.config_serial
+}
+
+priv fn om_scale_almost_equal(a: f64, b: f64) -> bool {
+    let d = a - b
+    d <= 0.0001 && d >= -0.0001
+}
+
+/// A request whose complete desired state already matches the live outputs
+/// needs no backend work and can be validated and finished inline.
+priv fn om_is_noop_config(cfg: OutputConfigRecord, space: vein.desktop.Space) -> bool {
+    if space.outputs.is_empty() || cfg.heads.is_empty() {
+        return false
+    }
+    for hi in 0..cfg.heads.len() {
+        let p = cfg.heads[hi].pending
+        let found = false
+        let same = false
+        for o in space.outputs {
+            if o.id == p.output_id {
+                found = true
+                let m = o.physical_mode()
+                let cur_scale = if o.fractional_scale_120 > 0u32 {
+                    o.fractional_scale_120.to_f64() / 120.0
+                } else {
+                    o.scale.to_f64()
+                }
+                let mode_same = if p.width <= 0i32 && p.height <= 0i32 {
+                    true
+                } else {
+                    p.width == m.width && p.height == m.height && (p.refresh_mhz <= 0i32 || p.refresh_mhz == m.refresh_mhz)
+                }
+                let as_same = if p.adaptive_sync is .Some(v) { v == o.vrr_enabled } else { true }
+                same = p.enabled == o.enabled && p.enabled == o.power_on
+                    && p.x == o.x && p.y == o.y
+                    && om_scale_almost_equal(p.scale, cur_scale)
+                    && p.transform == o.transform.to_i32()
+                    && as_same && mode_same
+                break
+            }
+        }
+        if !found || !same {
+            return false
+        }
+    }
+    true
+}
+
+/// Rebuild the flat pending-config view from queued apply requests so callers
+/// that drain `pending_output_configs` keep seeing the same heads.
+priv fn om_rebuild_pending_output_configs(mut s: OutputMgmtState) {
+    let flat: Vec<PendingOutputConfig> = []
+    for ri in 0..s.pending_output_requests.len() {
+        if s.pending_output_requests[ri].apply {
+            for hi in 0..s.pending_output_requests[ri].heads.len() {
+                flat.push(s.pending_output_requests[ri].heads[hi])
+            }
+        }
+    }
+    s.pending_output_configs = move flat
+}
+
+/// Recompute the visible serial after queued request removal/disconnect:
+/// provisional apply bumps collapse back to the last committed serial unless
+/// another unresolved apply still reserves a newer one.
+priv fn om_recompute_config_serial(mut s: OutputMgmtState) {
+    let max_serial: u32 = s.committed_serial
+    for req in s.pending_output_requests {
+        if !req.resolved && req.apply && req.serial > max_serial {
+            max_serial = req.serial
+        }
+    }
+    s.config_serial = max_serial
+    om_rebuild_pending_output_configs(mut s)
+}
+
+priv fn om_config_live(s: OutputMgmtState, config_obj_id: u64, client_id: u64) -> bool needs { vein.VeinSys } {
+    let exists = for c in s.configs {
+        if c.obj_id == config_obj_id && c.client_id == client_id {
+            break true
+        }
+    } else {
+        false
+    }
+    if !exists {
+        return false
+    }
+    let live = vein.VeinSys.wl_obj_client(config_obj_id)
+    live != 0u64 && live == client_id
+}
+
+priv fn om_emit_config_result(s: OutputMgmtState, config_obj_id: u64, client_id: u64, event_opcode: u32) needs { vein.VeinSys } {
+    if om_config_live(s, config_obj_id, client_id) {
+        vein.wl.post_event(config_obj_id, event_opcode, [], [])
+    }
+}
+
+priv fn om_find_output(space: vein.desktop.Space, output_id: u64) -> Option<vein.desktop.Output> {
+    for o in space.outputs {
+        if o.id == output_id {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+priv fn om_current_mode_obj(s: OutputMgmtState, mgr_obj: u64, o: vein.desktop.Output) -> u64 {
+    let pm = o.physical_mode()
+    for m in s.modes {
+        if m.mgr_obj_id == mgr_obj && m.output_id == o.id
+            && m.width == pm.width && m.height == pm.height && m.refresh_mhz == pm.refresh_mhz {
+            return m.mode_obj_id
+        }
+    }
+    0u64
+}
+
+/// Re-emit mutable head properties on the live head objects so a client that
+/// keeps its head objects across apply sees the new state atomically at done.
+priv fn om_reemit_head_state(s: OutputMgmtState, h: OutputHeadRecord, o: vein.desktop.Output, mgr_obj: u64) needs { vein.VeinSys } {
+    let live = vein.VeinSys.wl_obj_client(h.head_obj_id)
+    if live == 0u64 || live != h.client_id {
+        return
+    }
+    vein.wl.post_event(
+        h.head_obj_id,
+        vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_ENABLED,
+        [vein.wl.RawArg.int(if o.enabled { 1i32 } else { 0i32 })],
+        [],
+    )
+    if !o.enabled {
+        return
+    }
+    let mode_obj = om_current_mode_obj(s, mgr_obj, o)
+    if mode_obj != 0u64 {
+        vein.wl.post_event(h.head_obj_id, vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_CURRENT_MODE, [vein.wl.RawArg.obj(mode_obj)], [])
+    }
+    vein.wl.post_event(
+        h.head_obj_id,
+        vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_POSITION,
+        [vein.wl.RawArg.int(o.x), vein.wl.RawArg.int(o.y)],
+        [],
+    )
+    vein.wl.post_event(
+        h.head_obj_id,
+        vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_TRANSFORM,
+        [vein.wl.RawArg.int(o.transform.to_i32())],
+        [],
+    )
+    let scale_fixed = if o.fractional_scale_120 > 0u32 {
+        ((o.fractional_scale_120.to_f64() / 120.0) * 256.0).round().to_i32()
+    } else {
+        o.scale * 256i32
+    }
+    vein.wl.post_event(
+        h.head_obj_id,
+        vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_SCALE,
+        [vein.wl.RawArg.fixed_raw(scale_fixed)],
+        [],
+    )
+    if h.version >= 4u32 {
+        let vrr_val = if o.vrr_enabled {
+            vein.proto.ENUM_ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED
+        } else {
+            vein.proto.ENUM_ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_DISABLED
+        }
+        vein.wl.post_event(
+            h.head_obj_id,
+            vein.proto.EV_ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC,
+            [vein.wl.RawArg.uint(vrr_val)],
+            [],
+        )
+    }
+}
+
+priv fn om_refresh_current_heads(mut s: OutputMgmtState, space: vein.desktop.Space, serial: u32) needs { vein.VeinSys } {
+    let mgrs = s.manager_records.clone()
+    for mgr in mgrs {
+        for hi in 0..s.heads.len() {
+            let h = s.heads[hi]
+            if h.mgr_obj_id != mgr.obj_id {
+                continue
+            }
+            if om_find_output(space, h.output_id) is .Some(o) {
+                om_reemit_head_state(s, h, o, mgr.obj_id)
+            }
+        }
+        let live = vein.VeinSys.wl_obj_client(mgr.obj_id)
+        if live != 0u64 && live == mgr.client_id {
+            vein.wl.post_event(mgr.obj_id, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_DONE, [vein.wl.RawArg.uint(serial)], [])
+        }
+    }
+}
+
+priv fn om_cancel_stale_requests(mut s: OutputMgmtState, keep_obj_id: u64) needs { vein.VeinSys } {
+    let old = std.mem.take(mut s.pending_output_requests)
+    let keep: Vec<PendingOutputRequest> = []
+    for req in move old {
+        let keep_req = req.config_obj_id == keep_obj_id
+            || (!req.resolved && req.serial == s.config_serial)
+        if keep_req {
+            keep.push(move req)
+        } else {
+            om_emit_config_result(s, req.config_obj_id, req.client_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED)
+        }
+    }
+    s.pending_output_requests = move keep
+    om_rebuild_pending_output_configs(mut s)
 }
 
 priv fn om_resolve_output_id(space: vein.desktop.Space, out_obj_id: u64, allow_single_default: bool) -> u64 needs { vein.VeinSys } {
@@ -503,6 +730,10 @@ pub fn OutputMgmtState.take_revoked_lessees(mut s: OutputMgmtState) -> Vec<Revok
 
 pub fn OutputMgmtState.take_pending_output_configs(mut s: OutputMgmtState) -> Vec<PendingOutputConfig> {
     std.mem.take(mut s.pending_output_configs)
+}
+
+pub fn OutputMgmtState.take_pending_output_requests(mut s: OutputMgmtState) -> Vec<PendingOutputRequest> {
+    std.mem.take(mut s.pending_output_requests)
 }
 
 /// Notify external DPMS/idle power changes to any live `zwlr_output_power_v1` watcher.
@@ -961,12 +1192,110 @@ pub fn OutputMgmtState.reconcile_outputs(
     mut s: OutputMgmtState,
     space: vein.desktop.Space,
 ) needs { vein.VeinSys } {
-    let _ = om_bump_serial(mut s)
+    let new_serial = om_bump_serial(mut s)
+    s.committed_serial = new_serial
+    om_cancel_stale_requests(mut s, 0u64)
     let mgrs = s.manager_records.clone()
     for mgr in mgrs {
         om_finish_manager_objects(mut s, mgr.obj_id)
         om_advertise_heads_versioned(mut s, mgr.obj_id, mgr.client_id, mgr.version, space)
     }
+}
+
+/// Complete an applied configuration after backend validation succeeded:
+/// publish one success result with the reserved serial, cancel stale queued
+/// configurations, and atomically update the existing head objects at done.
+pub fn OutputMgmtState.complete_output_config_apply(
+    mut s: OutputMgmtState,
+    config_obj_id: u64,
+    client_id: u64,
+    space: vein.desktop.Space,
+    serial: u32,
+) needs { vein.VeinSys } {
+    if serial > s.committed_serial {
+        s.committed_serial = serial
+    }
+    if s.config_serial < serial {
+        s.config_serial = serial
+    }
+    om_emit_config_result(s, config_obj_id, client_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED)
+    om_cancel_stale_requests(mut s, config_obj_id)
+    om_refresh_current_heads(mut s, space, serial)
+}
+
+/// Roll back a provisionally reserved apply serial after backend/runtime
+/// rejection. Cancels later requests built on the failed serial and drops the
+/// flat pending view so no stale configuration can survive.
+pub fn OutputMgmtState.fail_output_config_apply(
+    mut s: OutputMgmtState,
+    config_obj_id: u64,
+    client_id: u64,
+    req_serial: u32,
+) needs { vein.VeinSys } {
+    om_emit_config_result(s, config_obj_id, client_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED)
+    let old = std.mem.take(mut s.pending_output_requests)
+    let keep: Vec<PendingOutputRequest> = []
+    let later: Vec<(u64, u64)> = []
+    for req in move old {
+        if req.config_obj_id == config_obj_id {
+            continue
+        }
+        if !req.resolved && req.serial > req_serial {
+            later.push((req.config_obj_id, req.client_id))
+        } else {
+            keep.push(move req)
+        }
+    }
+    s.pending_output_requests = move keep
+    for li in 0..later.len() {
+        om_emit_config_result(s, later[li].0, later[li].1, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED)
+    }
+    s.config_serial = s.committed_serial
+    om_rebuild_pending_output_configs(mut s)
+}
+
+/// Complete a validated `test` request without changing serial, layout or heads.
+pub fn OutputMgmtState.complete_output_config_test(
+    s: OutputMgmtState,
+    config_obj_id: u64,
+    client_id: u64,
+) needs { vein.VeinSys } {
+    om_emit_config_result(s, config_obj_id, client_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED)
+}
+
+pub fn OutputMgmtState.fail_output_config(
+    s: OutputMgmtState,
+    config_obj_id: u64,
+    client_id: u64,
+) needs { vein.VeinSys } {
+    om_emit_config_result(s, config_obj_id, client_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED)
+}
+
+pub fn OutputMgmtState.cancel_output_config(
+    s: OutputMgmtState,
+    config_obj_id: u64,
+    client_id: u64,
+) needs { vein.VeinSys } {
+    om_emit_config_result(s, config_obj_id, client_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED)
+}
+
+/// Cancel a queued request that went stale before the runtime could resolve
+/// it, rolling back its provisional serial bump if it had one.
+pub fn OutputMgmtState.cancel_output_config_stale(
+    mut s: OutputMgmtState,
+    config_obj_id: u64,
+    client_id: u64,
+) needs { vein.VeinSys } {
+    om_emit_config_result(s, config_obj_id, client_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED)
+    let old = std.mem.take(mut s.pending_output_requests)
+    let keep: Vec<PendingOutputRequest> = []
+    for req in move old {
+        if req.config_obj_id != config_obj_id {
+            keep.push(move req)
+        }
+    }
+    s.pending_output_requests = move keep
+    om_recompute_config_serial(mut s)
 }
 
 priv fn om_cleanup_client(mut s: OutputMgmtState, client_id: u64, mut space: vein.desktop.Space) needs { vein.VeinSys } {
@@ -998,6 +1327,11 @@ priv fn om_cleanup_client(mut s: OutputMgmtState, client_id: u64, mut space: vei
     s.heads.retain { h => h.client_id != client_id }
     s.modes.retain { m => m.client_id != client_id }
     s.configs.retain { c => c.client_id != client_id }
+    let had_req = !s.pending_output_requests.is_empty()
+    s.pending_output_requests.retain { r => r.client_id != client_id }
+    if had_req {
+        om_recompute_config_serial(mut s)
+    }
 
     // power controls cleanup
     s.powers.retain { p => p.client_id != client_id }
@@ -1062,6 +1396,11 @@ priv fn om_cleanup_obj(mut s: OutputMgmtState, obj_id: u64, mut space: vein.desk
     s.heads.retain { h => h.head_obj_id != obj_id }
     s.modes.retain { m => m.mode_obj_id != obj_id }
     s.configs.retain { c => c.obj_id != obj_id }
+    let had_req = !s.pending_output_requests.is_empty()
+    s.pending_output_requests.retain { r => r.config_obj_id != obj_id && r.mgr_obj_id != obj_id }
+    if had_req {
+        om_recompute_config_serial(mut s)
+    }
 
     // power
     s.powers.retain { p => p.obj_id != obj_id }
@@ -1422,25 +1761,51 @@ pub fn OutputMgmtState.handle_event(
                         vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED, [], [])
                         return true
                     }
-                    if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY {
+                    let is_apply = r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY
+                    let prev_serial = s.config_serial
+                    let req_serial = if is_apply {
                         if s.pending_output_configs.len() + s.configs[i].heads.len() > OM_MAX_PENDING_OUTPUT_CONFIGS {
                             vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED, [], [])
                             return true
                         }
-                        for hi in 0..s.configs[i].heads.len() {
-                            let p = s.configs[i].heads[hi].pending
-                            s.pending_output_configs.push(p)
-                        }
-                        let new_serial = om_bump_serial(mut s)
-                        vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED, [], [])
-                        for m in s.managers {
-                            vein.wl.post_event(m, vein.proto.EV_ZWLR_OUTPUT_MANAGER_V1_DONE, [vein.wl.RawArg.uint(new_serial)], [])
-                        }
+                        om_bump_serial(mut s)
                     } else {
-                        vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED, [], [])
+                        prev_serial
+                    }
+                    let req_heads: Vec<PendingOutputConfig> = []
+                    for hi in 0..s.configs[i].heads.len() {
+                        req_heads.push(s.configs[i].heads[hi].pending)
+                    }
+                    let cfg_id = r.obj_id
+                    let mgr_id = s.configs[i].mgr_obj_id
+                    let cid = r.client_id
+                    let noop_fast = is_apply && s.pending_output_requests.is_empty() && om_is_noop_config(s.configs[i], space)
+                    s.pending_output_requests.push(PendingOutputRequest {
+                        config_obj_id: cfg_id,
+                        mgr_obj_id: mgr_id,
+                        client_id: cid,
+                        serial: req_serial,
+                        prev_serial: prev_serial,
+                        apply: is_apply,
+                        resolved: noop_fast,
+                        heads: move req_heads,
+                    })
+                    if is_apply {
+                        om_rebuild_pending_output_configs(mut s)
+                    }
+                    if noop_fast {
+                        // Current state already matches the request: validate it and
+                        // finish inline without any backend work.
+                        s.committed_serial = req_serial
+                        s.complete_output_config_apply(cfg_id, cid, space, req_serial)
                     }
                 } else if r.opcode == vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_DESTROY {
                     s.configs.retain { c => c.obj_id != r.obj_id }
+                    let had_req = !s.pending_output_requests.is_empty()
+                    s.pending_output_requests.retain { req => req.config_obj_id != r.obj_id }
+                    if had_req {
+                        om_recompute_config_serial(mut s)
+                    }
                     vein.wl.destroy_resource(r.obj_id)
                 }
                 return true
@@ -2440,6 +2805,8 @@ test "output config head lock, immediate validation errors, unconfigured head, a
         )
         assert om.config_serial == 2u32
         assert om.pending_output_configs.len() == 2u64
+        assert om.pending_output_requests.len() == 1u64
+        assert om.pending_output_requests[0].apply
 
         // Used configurations reject later head mutations and expose pending drain.
         let _ = om.handle_event(

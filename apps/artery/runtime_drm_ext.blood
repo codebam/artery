@@ -1748,143 +1748,305 @@ pub fn poll_drm_flips(
     0u64
 }
 
-/// Drain pending `zwlr_output_management_v1` apply requests, update matching
-/// `rt.space.outputs`, `rt.drm_outputs`, and `state.outputs.list` entries,
-/// queue guarded DRM VRR/power changes, broadcast `output.layout`, and
-/// schedule a redraw.
-pub fn apply_wlr_output_configs(
+priv fn find_output_index_by_id(rt: artery.runtime.ArteryRuntime, output_id: u64) -> Option<u64> {
+    for oi in 0..rt.space.outputs.len() {
+        if rt.space.outputs[oi].id == output_id {
+            return .Some(oi)
+        }
+    }
+    .None
+}
+
+priv fn find_drm_slot_index(rt: artery.runtime.ArteryRuntime, output_id: u64, name: str) -> Option<u64> {
+    for di in 0..rt.drm_outputs.len() {
+        let name_match = !name.is_empty() && rt.drm_outputs[di].name == name
+        let id_match = rt.drm_outputs[di].output_id == output_id
+        if name_match || id_match {
+            return .Some(di)
+        }
+    }
+    .None
+}
+
+/// Logical output mode resolver with the same exact-then-fallback precedence
+/// as `find_drm_mode_index`. Never invents a mode: unresolved resolutions fail.
+priv fn find_output_mode_index(modes: [vein.desktop.Mode], width: i32, height: i32, refresh_mhz: i32) -> Option<u64> {
+    if width <= 0i32 || height <= 0i32 {
+        return .None
+    }
+    if refresh_mhz > 0i32 {
+        for i in 0..modes.len() {
+            let m = modes[i]
+            if m.width == width && m.height == height && m.refresh_mhz == refresh_mhz {
+                return .Some(i)
+            }
+        }
+    }
+    let best: Option<u64> = .None
+    let best_r: i32 = -1i32
+    for i in 0..modes.len() {
+        let m = modes[i]
+        if m.width == width && m.height == height && m.refresh_mhz >= best_r {
+            best = .Some(i)
+            best_r = m.refresh_mhz
+        }
+    }
+    best
+}
+
+priv fn pending_output_values_ok(cfg: vein.handlers.PendingOutputConfig) -> bool {
+    if cfg.scale.is_nan() || cfg.scale.is_infinite() || cfg.scale <= 0.0 || cfg.scale > vein.handlers.OM_MAX_OUTPUT_SCALE {
+        return false
+    }
+    if cfg.transform < 0i32 || cfg.transform > 7i32 {
+        return false
+    }
+    if cfg.x < -vein.handlers.OM_MAX_LAYOUT_COORD || cfg.x > vein.handlers.OM_MAX_LAYOUT_COORD {
+        return false
+    }
+    if cfg.y < -vein.handlers.OM_MAX_LAYOUT_COORD || cfg.y > vein.handlers.OM_MAX_LAYOUT_COORD {
+        return false
+    }
+    if cfg.custom_mode {
+        if cfg.width <= 0i32 || cfg.height <= 0i32
+            || cfg.width > vein.handlers.OM_MAX_MODE_DIM || cfg.height > vein.handlers.OM_MAX_MODE_DIM {
+            return false
+        }
+        if cfg.width.to_i64() * cfg.height.to_i64() > vein.handlers.OM_MAX_MODE_PIXELS {
+            return false
+        }
+        if cfg.refresh_mhz < 0i32 || cfg.refresh_mhz > vein.handlers.OM_MAX_CUSTOM_REFRESH {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate one pending head against the live logical outputs and, when DRM is
+/// active, the connector's real mode list. Purely read-only so callers can
+/// validate the whole request before publishing any change.
+priv fn validate_pending_output_head(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    cfg: vein.handlers.PendingOutputConfig,
+) -> bool needs { vein.backend.VeinBackendSys } {
+    if cfg.output_id == 0u64 || !pending_output_values_ok(cfg) {
+        return false
+    }
+    let oi = match find_output_index_by_id(rt, cfg.output_id) {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let oi_name = rt.space.outputs[oi].name.clone()
+    if state.outputs.find_index(oi_name) is .None {
+        return false
+    }
+    if cfg.enabled && (cfg.width <= 0i32 || cfg.height <= 0i32) {
+        return false
+    }
+    if cfg.width > 0i32 || cfg.height > 0i32 {
+        if cfg.width <= 0i32 || cfg.height <= 0i32 {
+            return false
+        }
+        if find_output_mode_index(rt.space.outputs[oi].modes.view_of(), cfg.width, cfg.height, cfg.refresh_mhz) is .None {
+            return false
+        }
+    } else if cfg.enabled {
+        return false
+    }
+    if rt.drm is .Some(d) {
+        let di = match find_drm_slot_index(rt, cfg.output_id, oi_name) {
+            .Some(i) => i,
+            .None => return false,
+        }
+        if cfg.width > 0i32 && cfg.height > 0i32 {
+            let conn_id = rt.drm_outputs[di].connector_id
+            if conn_id == 0u32 {
+                return false
+            }
+            let hw_modes = rt.drm_connector_modes(d, conn_id)
+            if find_drm_mode_index(hw_modes.view_of(), cfg.width, cfg.height, cfg.refresh_mhz) is .None {
+                return false
+            }
+        }
+    }
+    if rt.drm_sim.enabled {
+        for fi in 0..rt.drm_sim.output_config_fail_output_ids.len() {
+            if rt.drm_sim.output_config_fail_output_ids[fi] == cfg.output_id {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validate every head in a request together (duplicates, per-head resolution
+/// and the all-disabled guard) without mutating runtime or state.
+priv fn validate_pending_output_batch(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    configs: [vein.handlers.PendingOutputConfig],
+) -> bool needs { vein.backend.VeinBackendSys } {
+    for i in 0..configs.len() {
+        if !validate_pending_output_head(rt, state, configs[i]) {
+            return false
+        }
+        for j in i + 1u64..configs.len() {
+            if configs[i].output_id == configs[j].output_id {
+                return false
+            }
+        }
+    }
+    if !rt.space.outputs.is_empty() {
+        let enabled_count: u64 = 0u64
+        for oi in 0..rt.space.outputs.len() {
+            let oid = rt.space.outputs[oi].id
+            let mut_on = rt.space.outputs[oi].enabled
+            for ci in 0..configs.len() {
+                if configs[ci].output_id == oid {
+                    mut_on = configs[ci].enabled
+                    break
+                }
+            }
+            if mut_on {
+                enabled_count += 1u64
+            }
+        }
+        if enabled_count == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Commit one validated head. Callers must run full validation first.
+priv fn apply_pending_output_head(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
+    cfg: vein.handlers.PendingOutputConfig,
 ) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
-    if rt.handlers.output_mgmt.pending_output_configs.is_empty() {
-        return
-    }
-    let pending = std.mem.take(mut rt.handlers.output_mgmt.pending_output_configs)
-    for i in 0..pending.len() {
-        let cfg = pending[i]
-        let matched_name: str = ""
-        for oi in 0..rt.space.outputs.len() {
-            if rt.space.outputs[oi].id == cfg.output_id {
-                matched_name = rt.space.outputs[oi].name.clone()
-                rt.space.outputs[oi].enabled = cfg.enabled
-                rt.space.outputs[oi].power_on = cfg.enabled
-                rt.space.outputs[oi].x = cfg.x
-                rt.space.outputs[oi].y = cfg.y
-                if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
-                    let int_sc = std.num.max(1i32, cfg.scale.round().to_i32())
-                    rt.space.outputs[oi].scale = int_sc
-                    rt.space.outputs[oi].fractional_scale_120 = std.num.max(120u32, (cfg.scale * 120.0).round().to_u32())
-                    vein.VeinSys.wl_set_output_scale(rt.display.handle, cfg.output_id, int_sc)
-                    rt.last_synced_output_scales.insert(cfg.output_id, int_sc)
-                }
-                if cfg.transform >= 0i32 && cfg.transform <= 7i32 {
-                    rt.space.outputs[oi].transform = cfg.transform.to_u32()
-                }
-                if cfg.adaptive_sync is .Some(as_on) {
-                    rt.space.outputs[oi].vrr_enabled = as_on
-                }
-                if cfg.width > 0i32 && cfg.height > 0i32 {
-                    let found_mode = for mi in 0..rt.space.outputs[oi].modes.len() {
-                        let m = rt.space.outputs[oi].modes[mi]
-                        if m.width == cfg.width && m.height == cfg.height && (cfg.refresh_mhz <= 0i32 || m.refresh_mhz == cfg.refresh_mhz) {
-                            rt.space.outputs[oi].current_mode = mi
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    if !found_mode {
-                        let r_mhz = if cfg.refresh_mhz > 0i32 { cfg.refresh_mhz } else { 60000i32 }
-                        rt.space.outputs[oi].modes.push(vein.desktop.Mode.new(cfg.width, cfg.height, r_mhz, false))
-                        rt.space.outputs[oi].current_mode = rt.space.outputs[oi].modes.len() - 1u64
-                    }
-                }
-                // Preserve layer-shell exclusive zones by recomputing layout instead of resetting usable_rect.
-                // Lock surfaces use the fractional-scale and transform-aware logical size.
-                let pm = rt.space.outputs[oi].physical_mode()
-                let eff_scale = if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
-                    cfg.scale
-                } else {
-                    rt.space.outputs[oi].fractional_scale_120.to_f64() / 120.0
-                }
-                let (lw, lh) = output_logical_size(pm.width, pm.height, eff_scale, rt.space.outputs[oi].transform.to_i32())
-                rt.space.outputs[oi].emit_changes()
-                rt.handlers.session_lock.reconfigure_for_output(
-                    cfg.output_id,
-                    std.num.max(lw, 1i32).to_u32(),
-                    std.num.max(lh, 1i32).to_u32(),
-                )
-                break
+    let oi_opt = find_output_index_by_id(rt, cfg.output_id)
+    let matched_name: str = ""
+    let matched_mode: Option<vein.desktop.Mode> = .None
+    let matched_mode_idx: u64 = 0u64
+    if oi_opt is .Some(oi) {
+        matched_name = rt.space.outputs[oi].name.clone()
+        if cfg.width > 0i32 && cfg.height > 0i32 {
+            let modes_view = rt.space.outputs[oi].modes.view_of()
+            if find_output_mode_index(modes_view, cfg.width, cfg.height, cfg.refresh_mhz) is .Some(mi) {
+                matched_mode_idx = mi
+                matched_mode = .Some(rt.space.outputs[oi].modes[mi])
             }
         }
-        for doi in 0..rt.drm_outputs.len() {
-            if (!matched_name.is_empty() && rt.drm_outputs[doi].name == matched_name)
-                || rt.drm_outputs[doi].output_id == cfg.output_id
-            {
-                rt.drm_outputs[doi].tearing_fail_strikes = 0u32
-                rt.drm_outputs[doi].tearing_disabled = false
-                if rt.drm_outputs[doi].output_id == 0u64 {
-                    rt.drm_outputs[doi].output_id = cfg.output_id
-                }
-                // DrmOutputSlot x/y are unsigned scanout coordinates; clamp negative logical positions.
-                let nx = std.num.max(cfg.x, 0i32).to_u32()
-                let ny = std.num.max(cfg.y, 0i32).to_u32()
-                if rt.drm_outputs[doi].x != nx || rt.drm_outputs[doi].y != ny {
-                    rt.drm_outputs[doi].x = nx
-                    rt.drm_outputs[doi].y = ny
-                    rt.drm_outputs[doi].dirty = true
-                }
-                if cfg.width > 0i32 && cfg.height > 0i32 {
-                    if rt.drm is .Some(d) {
-                        // mode_idx indexes the kernel connector mode list used by present_fb/dumb modesets.
-                        let hw_modes = d.connector_modes(rt.drm_outputs[doi].connector_id)
-                        if find_drm_mode_index(hw_modes.view_of(), cfg.width, cfg.height, cfg.refresh_mhz) is .Some(mi) {
-                            let hm = hw_modes[mi]
-                            let r_mhz = if hm.refresh_mhz > 0u32 { hm.refresh_mhz.to_i32() } else { 60000i32 }
-                            let mode_idx_u = mi.to_u32()
-                            if rt.drm_outputs[doi].mode_idx != mode_idx_u
-                                || rt.drm_outputs[doi].width != hm.width
-                                || rt.drm_outputs[doi].height != hm.height
-                                || rt.drm_outputs[doi].refresh_mhz != r_mhz
-                            {
-                                rt.drm_outputs[doi].mode_idx = mode_idx_u
-                                rt.drm_outputs[doi].width = hm.width
-                                rt.drm_outputs[doi].height = hm.height
-                                rt.drm_outputs[doi].refresh_mhz = r_mhz
-                                rt.drm_outputs[doi].dirty = true
-                                rt.drm_outputs[doi].active_direct_fb = 0u32
-                                rt.drm_outputs[doi].pending_direct_fb = 0u32
-                                if rt.drm_outputs[doi].dpms_on && rt.drm_outputs[doi].hdr_active {
-                                    state.queue_drm_hdr(rt.drm_outputs[doi].name.clone(), true)
-                                }
-                            }
-                        }
-                    } else {
-                        // Without an open DRM fd (headless/tests), mirror requested geometry onto the slot.
-                        let w = cfg.width.to_u32()
-                        let h = cfg.height.to_u32()
-                        let r_mhz = if cfg.refresh_mhz > 0i32 { cfg.refresh_mhz } else { rt.drm_outputs[doi].refresh_mhz }
-                        if rt.drm_outputs[doi].width != w || rt.drm_outputs[doi].height != h || rt.drm_outputs[doi].refresh_mhz != r_mhz {
-                            rt.drm_outputs[doi].width = w
-                            rt.drm_outputs[doi].height = h
+        rt.space.outputs[oi].enabled = cfg.enabled
+        rt.space.outputs[oi].power_on = cfg.enabled
+        rt.space.outputs[oi].x = cfg.x
+        rt.space.outputs[oi].y = cfg.y
+        if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
+            let int_sc = std.num.max(1i32, cfg.scale.round().to_i32())
+            rt.space.outputs[oi].scale = int_sc
+            rt.space.outputs[oi].fractional_scale_120 = std.num.max(120u32, (cfg.scale * 120.0).round().to_u32())
+            vein.VeinSys.wl_set_output_scale(rt.display.handle, cfg.output_id, int_sc)
+            rt.last_synced_output_scales.insert(cfg.output_id, int_sc)
+        }
+        if cfg.transform >= 0i32 && cfg.transform <= 7i32 {
+            rt.space.outputs[oi].transform = cfg.transform.to_u32()
+        }
+        if cfg.adaptive_sync is .Some(as_on) {
+            rt.space.outputs[oi].vrr_enabled = as_on
+        }
+        if matched_mode is .Some(_) {
+            rt.space.outputs[oi].current_mode = matched_mode_idx
+        }
+        // Preserve layer-shell exclusive zones by recomputing layout instead of resetting usable_rect.
+        // Lock surfaces use the fractional-scale and transform-aware logical size.
+        let pm = rt.space.outputs[oi].physical_mode()
+        let eff_scale = if cfg.scale > 0.0 && !cfg.scale.is_nan() && !cfg.scale.is_infinite() {
+            cfg.scale
+        } else {
+            rt.space.outputs[oi].fractional_scale_120.to_f64() / 120.0
+        }
+        let (lw, lh) = output_logical_size(pm.width, pm.height, eff_scale, rt.space.outputs[oi].transform.to_i32())
+        rt.space.outputs[oi].emit_changes()
+        rt.handlers.session_lock.reconfigure_for_output(
+            cfg.output_id,
+            std.num.max(lw, 1i32).to_u32(),
+            std.num.max(lh, 1i32).to_u32(),
+        )
+    }
+    for doi in 0..rt.drm_outputs.len() {
+        let name_match = !matched_name.is_empty() && rt.drm_outputs[doi].name == matched_name
+        let id_match = rt.drm_outputs[doi].output_id == cfg.output_id
+        if name_match || id_match {
+            let slot_name = rt.drm_outputs[doi].name.clone()
+            rt.drm_outputs[doi].tearing_fail_strikes = 0u32
+            rt.drm_outputs[doi].tearing_disabled = false
+            if rt.drm_outputs[doi].output_id == 0u64 {
+                rt.drm_outputs[doi].output_id = cfg.output_id
+            }
+            // DrmOutputSlot x/y are unsigned scanout coordinates; clamp negative logical positions.
+            let nx = std.num.max(cfg.x, 0i32).to_u32()
+            let ny = std.num.max(cfg.y, 0i32).to_u32()
+            if rt.drm_outputs[doi].x != nx || rt.drm_outputs[doi].y != ny {
+                rt.drm_outputs[doi].x = nx
+                rt.drm_outputs[doi].y = ny
+                rt.drm_outputs[doi].dirty = true
+            }
+            if cfg.width > 0i32 && cfg.height > 0i32 {
+                if rt.drm is .Some(d) {
+                    // mode_idx indexes the kernel connector mode list used by present_fb/dumb modesets.
+                    let hw_modes = rt.drm_connector_modes(d, rt.drm_outputs[doi].connector_id)
+                    if find_drm_mode_index(hw_modes.view_of(), cfg.width, cfg.height, cfg.refresh_mhz) is .Some(mi) {
+                        let hm_w = hw_modes[mi].width
+                        let hm_h = hw_modes[mi].height
+                        let hm_r = hw_modes[mi].refresh_mhz
+                        let r_mhz = if hm_r > 0u32 { hm_r.to_i32() } else { 60000i32 }
+                        let mode_idx_u = mi.to_u32()
+                        if rt.drm_outputs[doi].mode_idx != mode_idx_u
+                            || rt.drm_outputs[doi].width != hm_w
+                            || rt.drm_outputs[doi].height != hm_h
+                            || rt.drm_outputs[doi].refresh_mhz != r_mhz
+                        {
+                            rt.drm_outputs[doi].mode_idx = mode_idx_u
+                            rt.drm_outputs[doi].width = hm_w
+                            rt.drm_outputs[doi].height = hm_h
                             rt.drm_outputs[doi].refresh_mhz = r_mhz
                             rt.drm_outputs[doi].dirty = true
+                            rt.drm_outputs[doi].active_direct_fb = 0u32
+                            rt.drm_outputs[doi].pending_direct_fb = 0u32
+                            if rt.drm_outputs[doi].dpms_on && rt.drm_outputs[doi].hdr_active {
+                                state.queue_drm_hdr(slot_name.clone(), true)
+                            }
                         }
                     }
-                }
-                // VRR/HDR hardware queues must not run while the connector is DPMS off;
-                // DPMS-on / power-on reapply handles deferred hardware state.
-                if rt.drm_outputs[doi].dpms_on && cfg.adaptive_sync is .Some(as_on) {
-                    state.queue_drm_vrr(rt.drm_outputs[doi].name.clone(), as_on)
+                } else {
+                    // Without an open DRM fd (headless/tests), mirror the resolved mode onto the slot.
+                    let w = if matched_mode is .Some(mm) { mm.width.to_u32() } else { cfg.width.to_u32() }
+                    let h = if matched_mode is .Some(mm) { mm.height.to_u32() } else { cfg.height.to_u32() }
+                    let r_mhz = if matched_mode is .Some(mm) {
+                        if mm.refresh_mhz > 0i32 { mm.refresh_mhz } else { 60000i32 }
+                    } else if cfg.refresh_mhz > 0i32 {
+                        cfg.refresh_mhz
+                    } else {
+                        rt.drm_outputs[doi].refresh_mhz
+                    }
+                    if rt.drm_outputs[doi].width != w || rt.drm_outputs[doi].height != h || rt.drm_outputs[doi].refresh_mhz != r_mhz {
+                        rt.drm_outputs[doi].width = w
+                        rt.drm_outputs[doi].height = h
+                        rt.drm_outputs[doi].refresh_mhz = r_mhz
+                        rt.drm_outputs[doi].dirty = true
+                    }
                 }
             }
+            // VRR/HDR hardware queues must not run while the connector is DPMS off;
+            // DPMS-on / power-on reapply handles deferred hardware state.
+            if rt.drm_outputs[doi].dpms_on && cfg.adaptive_sync is .Some(as_on) {
+                state.queue_drm_vrr(slot_name, as_on)
+            }
         }
-        let state_idx: Option<u64> = if !matched_name.is_empty() {
-            state.outputs.find_index(matched_name)
-        } else {
-            .None
-        }
-        if state_idx is .Some(idx) {
+    }
+    if !matched_name.is_empty() {
+        if state.outputs.find_index(matched_name) is .Some(idx) {
             let was_enabled = state.outputs.list[idx].enabled
             state.outputs.list[idx].enabled = cfg.enabled
             state.outputs.list[idx].power = cfg.enabled
@@ -1900,29 +2062,104 @@ pub fn apply_wlr_output_configs(
                 state.outputs.list[idx].vrr = if as_on { .Always } else { .Off }
                 state.vrr_sync_pending = true
             }
-            if cfg.width > 0i32 {
-                state.outputs.list[idx].width = cfg.width.to_u32()
-            }
-            if cfg.height > 0i32 {
-                state.outputs.list[idx].height = cfg.height.to_u32()
-            }
-            if cfg.refresh_mhz > 0i32 {
-                state.outputs.list[idx].refresh_mhz = cfg.refresh_mhz.to_u32()
+            if matched_mode is .Some(mm) {
+                state.outputs.list[idx].width = std.num.max(mm.width, 1i32).to_u32()
+                state.outputs.list[idx].height = std.num.max(mm.height, 1i32).to_u32()
+                state.outputs.list[idx].refresh_mhz = if mm.refresh_mhz > 0i32 { mm.refresh_mhz.to_u32() } else { 60000u32 }
+            } else {
+                if cfg.width > 0i32 {
+                    state.outputs.list[idx].width = cfg.width.to_u32()
+                }
+                if cfg.height > 0i32 {
+                    state.outputs.list[idx].height = cfg.height.to_u32()
+                }
+                if cfg.refresh_mhz > 0i32 {
+                    state.outputs.list[idx].refresh_mhz = cfg.refresh_mhz.to_u32()
+                }
             }
             if was_enabled != cfg.enabled {
-                state.queue_drm_power(state.outputs.list[idx].name, cfg.enabled)
+                state.queue_drm_power(state.outputs.list[idx].name.clone(), cfg.enabled)
                 rt.handlers.output_mgmt.notify_output_power_changed(cfg.output_id, cfg.enabled)
             }
         }
     }
+}
+
+priv fn finish_wlr_output_apply(mut rt: artery.runtime.ArteryRuntime, mut state: artery.state.ArteryState) needs { vein.VeinSys, artery.sys.ArterySys } {
     rt.space.arrange_layers()
-    rt.handlers.output_mgmt.reconcile_outputs(rt.space)
     rt.sync_all_view_outputs(state)
     artery.apply.output.broadcast_output_layout(mut state)
     artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
     state.auto_hdr_pending = true
     rt.mark_all_outputs_dirty()
     state.needs_render = true
+}
+
+/// Drain pending `zwlr_output_management_v1` requests, validate each whole
+/// request against the live outputs/backend modes before touching anything,
+/// apply all heads atomically, and deliver exactly one protocol result per
+/// request. Unresolved modes or simulated backend failures leave the prior
+/// layout intact and notify the client with failed (or cancelled when stale).
+pub fn apply_wlr_output_configs(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let pending = rt.handlers.output_mgmt.take_pending_output_configs()
+    let requests = rt.handlers.output_mgmt.take_pending_output_requests()
+    if pending.is_empty() && requests.is_empty() {
+        return
+    }
+    if requests.is_empty() {
+        if pending.is_empty() {
+            return
+        }
+        if validate_pending_output_batch(rt, state, pending.view_of()) {
+            for i in 0..pending.len() {
+                apply_pending_output_head(mut rt, mut state, pending[i])
+            }
+            rt.handlers.output_mgmt.reconcile_outputs(rt.space)
+            finish_wlr_output_apply(mut rt, mut state)
+        } else {
+            artery.sys.log_err("wlr-output-management: rejected unresolved output configuration")
+        }
+        return
+    }
+    for ri in 0..requests.len() {
+        if requests[ri].resolved {
+            continue
+        }
+        let cfg_id = requests[ri].config_obj_id
+        let cid = requests[ri].client_id
+        let is_apply = requests[ri].apply
+        let request_valid = if is_apply {
+            requests[ri].prev_serial == rt.handlers.output_mgmt.committed_serial
+        } else {
+            requests[ri].serial == rt.handlers.output_mgmt.committed_serial
+        }
+        if !request_valid {
+            rt.handlers.output_mgmt.cancel_output_config_stale(cfg_id, cid)
+            continue
+        }
+        let heads_view = requests[ri].heads.view_of()
+        if !validate_pending_output_batch(rt, state, heads_view) {
+            if is_apply {
+                rt.handlers.output_mgmt.fail_output_config_apply(cfg_id, cid, requests[ri].serial)
+            } else {
+                rt.handlers.output_mgmt.fail_output_config(cfg_id, cid)
+            }
+            continue
+        }
+        if !is_apply {
+            rt.handlers.output_mgmt.complete_output_config_test(cfg_id, cid)
+            continue
+        }
+        for hi in 0..requests[ri].heads.len() {
+            let hcfg = requests[ri].heads[hi]
+            apply_pending_output_head(mut rt, mut state, hcfg)
+        }
+        rt.handlers.output_mgmt.complete_output_config_apply(cfg_id, cid, rt.space, requests[ri].serial)
+        finish_wlr_output_apply(mut rt, mut state)
+    }
 }
 
 /// Find the first connected `non_desktop` DRM connector (e.g. VR headset)

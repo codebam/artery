@@ -2,22 +2,22 @@
  *
  * Drive wlr-output-management-v1 the way wlr-randr and kanshi do.
  *
- * wlr-output-management-v1 is the protocol monitor-configuration tools speak.
- * The compositor advertises every head and mode as its own object and stamps
- * the set with a serial; a client builds a configuration against that serial
- * and asks to test or apply it.
+ * This client exercises the full monitor-change conversation over the real
+ * Wayland socket:
  *
- *   output-management-client   advertise, configure, apply, test; pass
- *
- * This client:
- *
- *   - binds zwlr_output_manager_v1 v4 and waits for a `head` and the
- *     `done(serial)` that ends the advertisement — the serial a
- *     configuration must be built against;
- *   - create_configuration(serial) -> enable_head(head) -> apply, and
- *     requires `succeeded` (not failed or cancelled);
- *   - does the same again with `test`, which must also `succeed` — a test
- *     applies nothing but still validates the request path end to end.
+ *   - wait for every advertised head/mode/property and done(serial);
+ *   - `test` a changed configuration: it must succeed and mutate nothing
+ *     (no head events, no serial bump, no done);
+ *   - `apply` a valid position change: it must report succeeded only after
+ *     the backend resolved and committed it, then publish head updates and
+ *     a new done(serial);
+ *   - apply with a stale serial: exactly one cancelled, no mutation;
+ *   - apply an unadvertised custom mode: exactly one failed, no mutation;
+ *   - apply a two-head configuration where head #2 cannot be resolved:
+ *     exactly one failed and head #1 keeps its prior layout (no partial
+ *     state);
+ *   - apply a change and disconnect immediately (disappearing client), then
+ *     run a fresh smoke client to prove the compositor stayed healthy.
  *
  * Exits 0 on success, 2 if the compositor does not offer the global, 1 on
  * any protocol failure.
@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,14 +38,55 @@
 
 #include "wlr-output-management-unstable-v1-client-protocol.h"
 
+struct mode_info {
+	struct zwlr_output_mode_v1 *mode;
+	struct mode_info *next;
+	int32_t width;
+	int32_t height;
+	int32_t refresh;
+	bool preferred;
+};
+
+struct head_info {
+	struct zwlr_output_head_v1 *head;
+	char name[64];
+	bool name_seen;
+	bool enabled;
+	struct mode_info *modes;
+	struct mode_info *current_mode;
+	int32_t x;
+	int32_t y;
+	double scale;
+	uint32_t transform;
+	uint32_t adaptive_sync;
+	bool finished;
+};
+
 struct state {
 	struct zwlr_output_manager_v1 *manager;
-	struct zwlr_output_head_v1 *head;
-	bool head_seen;
+	struct head_info *heads;
+	int head_count;
+	int head_cap;
 	uint32_t serial;
 	bool done;
+
 	bool config_done;
 	uint32_t config_result; /* 0 none, 1 succeeded, 2 failed, 3 cancelled */
+	int result_count;       /* every result callback seen for current config */
+	int done_count;         /* manager done callbacks seen for current step */
+};
+
+struct head_snap {
+	char name[64];
+	bool enabled;
+	int32_t x;
+	int32_t y;
+	int32_t width;
+	int32_t height;
+	int32_t refresh;
+	double scale;
+	uint32_t transform;
+	uint32_t adaptive_sync;
 };
 
 /* Dispatch until `flag` is set, with a deadline so a compositor that never
@@ -57,7 +99,6 @@ static int dispatch_until(struct wl_display *display, bool *flag, int timeout_ms
 	struct timespec start;
 	clock_gettime(CLOCK_MONOTONIC, &start);
 
-	/* Events may already be queued from the last read. */
 	if (wl_display_dispatch_pending(display) < 0) {
 		return -1;
 	}
@@ -107,6 +148,271 @@ static int dispatch_until(struct wl_display *display, bool *flag, int timeout_ms
 	return 0;
 }
 
+/* Pump the socket for `ms` milliseconds, ignoring timeout, to catch duplicate
+ * result callbacks or unexpected head/done events after an answer. */
+static int drain_for(struct wl_display *display, int ms)
+{
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+
+	if (wl_display_dispatch_pending(display) < 0) {
+		return -1;
+	}
+	if (wl_display_flush(display) < 0 && errno != EAGAIN) {
+		return -1;
+	}
+	for (;;) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000
+			+ (now.tv_nsec - start.tv_nsec) / 1000000;
+		long remain = ms - elapsed_ms;
+		if (remain <= 0) {
+			return 0;
+		}
+		if (wl_display_prepare_read(display) != 0) {
+			if (wl_display_dispatch_pending(display) < 0) {
+				return -1;
+			}
+			continue;
+		}
+		struct pollfd pfd = {
+			.fd = wl_display_get_fd(display),
+			.events = POLLIN,
+		};
+		int ready = poll(&pfd, 1, (int)remain);
+		if (ready < 0) {
+			wl_display_cancel_read(display);
+			if (errno == EINTR) {
+				continue;
+			}
+			return -1;
+		}
+		if (ready == 0) {
+			wl_display_cancel_read(display);
+			return 0;
+		}
+		if (wl_display_read_events(display) < 0) {
+			return -1;
+		}
+		if (wl_display_dispatch_pending(display) < 0) {
+			return -1;
+		}
+	}
+}
+
+static void handle_mode_size(void *data, struct zwlr_output_mode_v1 *mode,
+	int32_t width, int32_t height)
+{
+	struct mode_info *mi = data;
+	(void)mode;
+	mi->width = width;
+	mi->height = height;
+}
+
+static void handle_mode_refresh(void *data, struct zwlr_output_mode_v1 *mode,
+	int32_t refresh)
+{
+	struct mode_info *mi = data;
+	(void)mode;
+	mi->refresh = refresh;
+}
+
+static void handle_mode_preferred(void *data, struct zwlr_output_mode_v1 *mode)
+{
+	struct mode_info *mi = data;
+	(void)mode;
+	mi->preferred = true;
+}
+
+static void handle_mode_finished(void *data, struct zwlr_output_mode_v1 *mode)
+{
+	struct mode_info *mi = data;
+	(void)mode;
+	(void)mi;
+}
+
+static const struct zwlr_output_mode_v1_listener mode_listener = {
+	.size = handle_mode_size,
+	.refresh = handle_mode_refresh,
+	.preferred = handle_mode_preferred,
+	.finished = handle_mode_finished,
+};
+
+static struct head_info *find_head_by_obj(struct state *state,
+	struct zwlr_output_head_v1 *head)
+{
+	for (int i = 0; i < state->head_count; i++) {
+		if (state->heads[i].head == head) {
+			return &state->heads[i];
+		}
+	}
+	return NULL;
+}
+
+static void handle_head_name(void *data, struct zwlr_output_head_v1 *head,
+	const char *name)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi == NULL) {
+		return;
+	}
+	snprintf(hi->name, sizeof(hi->name), "%s", name);
+	hi->name_seen = true;
+}
+
+static void handle_head_description(void *data,
+	struct zwlr_output_head_v1 *head, const char *description)
+{
+	(void)data;
+	(void)head;
+	(void)description;
+}
+
+static void handle_head_physical_size(void *data,
+	struct zwlr_output_head_v1 *head, int32_t width, int32_t height)
+{
+	(void)data;
+	(void)head;
+	(void)width;
+	(void)height;
+}
+
+static void handle_head_mode(void *data, struct zwlr_output_head_v1 *head,
+	struct zwlr_output_mode_v1 *mode)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	struct mode_info *mi = calloc(1, sizeof(*mi));
+	if (hi == NULL || mi == NULL) {
+		return;
+	}
+	mi->mode = mode;
+	mi->next = hi->modes;
+	hi->modes = mi;
+	zwlr_output_mode_v1_add_listener(mode, &mode_listener, mi);
+}
+
+static void handle_head_enabled(void *data, struct zwlr_output_head_v1 *head,
+	int32_t enabled)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi != NULL) {
+		hi->enabled = enabled != 0;
+	}
+}
+
+static void handle_head_current_mode(void *data,
+	struct zwlr_output_head_v1 *head, struct zwlr_output_mode_v1 *mode)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi == NULL) {
+		return;
+	}
+	hi->current_mode = NULL;
+	for (struct mode_info *mi = hi->modes; mi != NULL; mi = mi->next) {
+		if (mi->mode == mode) {
+			hi->current_mode = mi;
+			break;
+		}
+	}
+}
+
+static void handle_head_position(void *data, struct zwlr_output_head_v1 *head,
+	int32_t x, int32_t y)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi != NULL) {
+		hi->x = x;
+		hi->y = y;
+	}
+}
+
+static void handle_head_transform(void *data,
+	struct zwlr_output_head_v1 *head, int32_t transform)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi != NULL) {
+		hi->transform = (uint32_t)transform;
+	}
+}
+
+static void handle_head_scale(void *data, struct zwlr_output_head_v1 *head,
+	wl_fixed_t scale)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi != NULL) {
+		hi->scale = wl_fixed_to_double(scale);
+	}
+}
+
+static void handle_head_adaptive_sync(void *data,
+	struct zwlr_output_head_v1 *head, uint32_t state_val)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi != NULL) {
+		hi->adaptive_sync = state_val;
+	}
+}
+
+static void handle_head_finished(void *data,
+	struct zwlr_output_head_v1 *head)
+{
+	struct state *state = data;
+	struct head_info *hi = find_head_by_obj(state, head);
+	if (hi != NULL) {
+		hi->finished = true;
+	}
+}
+
+static void handle_head_make(void *data, struct zwlr_output_head_v1 *head,
+	const char *make)
+{
+	(void)data;
+	(void)head;
+	(void)make;
+}
+
+static void handle_head_model(void *data, struct zwlr_output_head_v1 *head,
+	const char *model)
+{
+	(void)data;
+	(void)head;
+	(void)model;
+}
+
+static void handle_head_serial_number(void *data,
+	struct zwlr_output_head_v1 *head, const char *serial_number)
+{
+	(void)data;
+	(void)head;
+	(void)serial_number;
+}
+
+static const struct zwlr_output_head_v1_listener head_listener = {
+	.name = handle_head_name,
+	.description = handle_head_description,
+	.physical_size = handle_head_physical_size,
+	.mode = handle_head_mode,
+	.enabled = handle_head_enabled,
+	.current_mode = handle_head_current_mode,
+	.position = handle_head_position,
+	.transform = handle_head_transform,
+	.scale = handle_head_scale,
+	.finished = handle_head_finished,
+	.make = handle_head_make,
+	.model = handle_head_model,
+	.serial_number = handle_head_serial_number,
+	.adaptive_sync = handle_head_adaptive_sync,
+};
+
 static void handle_config_succeeded(void *data,
 	struct zwlr_output_configuration_v1 *configuration)
 {
@@ -114,6 +420,7 @@ static void handle_config_succeeded(void *data,
 	(void)configuration;
 	state->config_result = 1;
 	state->config_done = true;
+	state->result_count++;
 }
 
 static void handle_config_failed(void *data,
@@ -123,6 +430,7 @@ static void handle_config_failed(void *data,
 	(void)configuration;
 	state->config_result = 2;
 	state->config_done = true;
+	state->result_count++;
 }
 
 static void handle_config_cancelled(void *data,
@@ -132,6 +440,7 @@ static void handle_config_cancelled(void *data,
 	(void)configuration;
 	state->config_result = 3;
 	state->config_done = true;
+	state->result_count++;
 }
 
 static const struct zwlr_output_configuration_v1_listener config_listener = {
@@ -140,65 +449,27 @@ static const struct zwlr_output_configuration_v1_listener config_listener = {
 	.cancelled = handle_config_cancelled,
 };
 
-/* One configuration round: enable the first advertised head, then finish with
- * apply or test, and require `succeeded`. */
-static int configure(struct wl_display *display, struct state *state,
-	bool test_only)
-{
-	state->config_result = 0;
-	state->config_done = false;
-
-	struct zwlr_output_configuration_v1 *config =
-		zwlr_output_manager_v1_create_configuration(state->manager,
-			state->serial);
-	zwlr_output_configuration_v1_add_listener(config, &config_listener,
-		state);
-
-	struct zwlr_output_configuration_head_v1 *config_head =
-		zwlr_output_configuration_v1_enable_head(config, state->head);
-	if (config_head == NULL) {
-		fprintf(stderr, "enable_head did not create a config head\n");
-		return 1;
-	}
-
-	if (test_only) {
-		zwlr_output_configuration_v1_test(config);
-	} else {
-		zwlr_output_configuration_v1_apply(config);
-	}
-
-	/* `succeeded`/`failed`/`cancelled` is the compositor's answer and it
-	 * must arrive within the deadline. */
-	if (dispatch_until(display, &state->config_done, 5000) < 0) {
-		if (wl_display_get_error(display) != 0) {
-			fprintf(stderr, "disconnected waiting for the answer\n");
-		} else {
-			fprintf(stderr, "no answer to the configuration\n");
-		}
-		return 1;
-	}
-
-	if (state->config_result == 2) {
-		fprintf(stderr, "the compositor refused the configuration\n");
-		return 1;
-	}
-	if (state->config_result == 3) {
-		fprintf(stderr, "the configuration was cancelled\n");
-		return 1;
-	}
-	return 0;
-}
-
 static void handle_manager_head(void *data,
 	struct zwlr_output_manager_v1 *manager,
 	struct zwlr_output_head_v1 *head)
 {
 	struct state *state = data;
 	(void)manager;
-	if (!state->head_seen) {
-		state->head_seen = true;
-		state->head = head;
+	if (state->head_count == state->head_cap) {
+		int new_cap = state->head_cap == 0 ? 4 : state->head_cap * 2;
+		struct head_info *grown = realloc(state->heads,
+			(size_t)new_cap * sizeof(*grown));
+		if (grown == NULL) {
+			return;
+		}
+		state->heads = grown;
+		state->head_cap = new_cap;
 	}
+	struct head_info *hi = &state->heads[state->head_count++];
+	memset(hi, 0, sizeof(*hi));
+	hi->head = head;
+	hi->scale = 1.0;
+	zwlr_output_head_v1_add_listener(head, &head_listener, state);
 }
 
 static void handle_manager_done(void *data,
@@ -208,6 +479,7 @@ static void handle_manager_done(void *data,
 	(void)manager;
 	state->serial = serial;
 	state->done = true;
+	state->done_count++;
 }
 
 static void handle_manager_finished(void *data,
@@ -227,8 +499,9 @@ static void handle_global(void *data, struct wl_registry *registry,
 	uint32_t name, const char *interface, uint32_t version)
 {
 	struct state *state = data;
-
-	if (strcmp(interface, zwlr_output_manager_v1_interface.name) == 0) {
+	(void)version;
+	if (strcmp(interface, zwlr_output_manager_v1_interface.name) == 0 &&
+		state->manager == NULL) {
 		state->manager = wl_registry_bind(registry, name,
 			&zwlr_output_manager_v1_interface, 4);
 		zwlr_output_manager_v1_add_listener(state->manager,
@@ -249,8 +522,184 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = handle_global_remove,
 };
 
-int main(void)
+static int find_head_index(struct state *state, const char *name)
 {
+	for (int i = 0; i < state->head_count; i++) {
+		if (state->heads[i].name_seen &&
+			strcmp(state->heads[i].name, name) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static struct head_snap snap_head(struct state *state, int idx)
+{
+	struct head_snap s;
+	memset(&s, 0, sizeof(s));
+	if (idx < 0 || idx >= state->head_count) {
+		return s;
+	}
+	struct head_info *hi = &state->heads[idx];
+	snprintf(s.name, sizeof(s.name), "%s", hi->name);
+	s.enabled = hi->enabled;
+	s.x = hi->x;
+	s.y = hi->y;
+	s.scale = hi->scale;
+	s.transform = hi->transform;
+	s.adaptive_sync = hi->adaptive_sync;
+	if (hi->current_mode != NULL) {
+		s.width = hi->current_mode->width;
+		s.height = hi->current_mode->height;
+		s.refresh = hi->current_mode->refresh;
+	}
+	return s;
+}
+
+static bool snap_equal(struct head_snap a, struct head_snap b)
+{
+	return strcmp(a.name, b.name) == 0
+		&& a.enabled == b.enabled
+		&& a.x == b.x && a.y == b.y
+		&& a.width == b.width && a.height == b.height
+		&& a.refresh == b.refresh
+		&& a.scale > b.scale - 0.001 && a.scale < b.scale + 0.001
+		&& a.transform == b.transform
+		&& a.adaptive_sync == b.adaptive_sync;
+}
+
+static void print_snap(const char *label, int idx, struct head_snap s)
+{
+	printf("     %s[%d] %s enabled=%d pos=%d,%d mode=%dx%d@%d scale=%.2f transform=%u adaptive=%u\n",
+		label, idx, s.name, s.enabled ? 1 : 0, s.x, s.y,
+		s.width, s.height, s.refresh, s.scale, s.transform,
+		s.adaptive_sync);
+}
+
+struct cfg_build {
+	struct zwlr_output_configuration_v1 *cfg;
+	struct zwlr_output_configuration_head_v1 **heads;
+	int count;
+};
+
+static int build_config_serial(struct state *state, uint32_t serial,
+	struct cfg_build *b)
+{
+	memset(b, 0, sizeof(*b));
+	b->cfg = zwlr_output_manager_v1_create_configuration(state->manager,
+		serial);
+	if (b->cfg == NULL) {
+		fprintf(stderr, "create_configuration failed\n");
+		return -1;
+	}
+	zwlr_output_configuration_v1_add_listener(b->cfg, &config_listener,
+		state);
+	b->count = state->head_count;
+	b->heads = calloc((size_t)b->count, sizeof(*b->heads));
+	if (b->heads == NULL) {
+		return -1;
+	}
+	for (int i = 0; i < b->count; i++) {
+		b->heads[i] = zwlr_output_configuration_v1_enable_head(b->cfg,
+			state->heads[i].head);
+		if (b->heads[i] == NULL) {
+			fprintf(stderr, "enable_head did not create a config head\n");
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int build_config(struct state *state, struct cfg_build *b)
+{
+	return build_config_serial(state, state->serial, b);
+}
+
+static void destroy_config(struct cfg_build *b)
+{
+	if (b->cfg != NULL) {
+		zwlr_output_configuration_v1_destroy(b->cfg);
+		b->cfg = NULL;
+	}
+	free(b->heads);
+	b->heads = NULL;
+}
+
+static void reset_result(struct state *state)
+{
+	state->config_result = 0;
+	state->config_done = false;
+	state->result_count = 0;
+	state->done = false;
+	state->done_count = 0;
+}
+
+static int expect_result(struct wl_display *display, struct state *state,
+	uint32_t expected, const char *what)
+{
+	if (dispatch_until(display, &state->config_done, 5000) < 0) {
+		if (wl_display_get_error(display) != 0) {
+			fprintf(stderr, "%s: disconnected waiting for result\n", what);
+		} else {
+			fprintf(stderr, "%s: no configuration result\n", what);
+		}
+		return -1;
+	}
+	if (drain_for(display, 120) < 0) {
+		fprintf(stderr, "%s: protocol error while draining\n", what);
+		return -1;
+	}
+	if (state->result_count != 1) {
+		fprintf(stderr, "%s: expected exactly one result, saw %d\n",
+			what, state->result_count);
+		return -1;
+	}
+	if (state->config_result != expected) {
+		fprintf(stderr, "%s: expected result %u, got %u\n",
+			what, expected, state->config_result);
+		return -1;
+	}
+	return 0;
+}
+
+static int smoke_only(struct wl_display *display, struct state *state,
+	int expect_heads)
+{
+	if (state->manager == NULL) {
+		return 2;
+	}
+	if (dispatch_until(display, &state->done, 5000) < 0) {
+		fprintf(stderr, "smoke: no done(serial)\n");
+		return 1;
+	}
+	if (state->head_count != expect_heads) {
+		fprintf(stderr, "smoke: expected %d heads, saw %d\n",
+			expect_heads, state->head_count);
+		return 1;
+	}
+	for (int i = 0; i < state->head_count; i++) {
+		if (!state->heads[i].name_seen ||
+			state->heads[i].current_mode == NULL) {
+			fprintf(stderr, "smoke: head %d incomplete\n", i);
+			return 1;
+		}
+	}
+	printf("ok   compositor still healthy after a disappearing client\n");
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	int expect_heads = 1;
+	bool smoke = false;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--smoke") == 0) {
+			smoke = true;
+		} else if (strcmp(argv[i], "--expect-heads") == 0 && i + 1 < argc) {
+			expect_heads = atoi(argv[++i]);
+		}
+	}
+
 	struct wl_display *display = wl_display_connect(NULL);
 	if (display == NULL) {
 		fprintf(stderr, "cannot connect to WAYLAND_DISPLAY\n");
@@ -263,19 +712,18 @@ int main(void)
 	wl_display_roundtrip(display);
 
 	if (state.manager == NULL) {
-		fprintf(stderr,
-			"compositor does not offer zwlr_output_manager_v1\n");
+		fprintf(stderr, "compositor does not offer zwlr_output_manager_v1\n");
 		wl_display_disconnect(display);
 		return 2;
+	}
+	if (smoke) {
+		int rc = smoke_only(display, &state, expect_heads);
+		wl_display_disconnect(display);
+		return rc;
 	}
 
 	if (dispatch_until(display, &state.done, 5000) < 0) {
 		fprintf(stderr, "no done(serial) arrived from the compositor\n");
-		wl_display_disconnect(display);
-		return 1;
-	}
-	if (!state.head_seen) {
-		fprintf(stderr, "no head was advertised\n");
 		wl_display_disconnect(display);
 		return 1;
 	}
@@ -284,20 +732,232 @@ int main(void)
 		wl_display_disconnect(display);
 		return 1;
 	}
-	printf("ok   advertised a head and done(serial=%u)\n", state.serial);
-
-	if (configure(display, &state, false) != 0) {
+	if (state.head_count != expect_heads) {
+		fprintf(stderr, "expected %d heads, saw %d\n",
+			expect_heads, state.head_count);
 		wl_display_disconnect(display);
 		return 1;
 	}
-	printf("ok   apply of enable_head succeeded\n");
-
-	if (configure(display, &state, true) != 0) {
+	for (int i = 0; i < state.head_count; i++) {
+		if (!state.heads[i].name_seen ||
+			state.heads[i].current_mode == NULL) {
+			fprintf(stderr, "head %d was missing name or current mode\n", i);
+			wl_display_disconnect(display);
+			return 1;
+		}
+	}
+	int h0 = find_head_index(&state, "HEADLESS-1");
+	int h1 = find_head_index(&state, "HEADLESS-2");
+	if (h0 < 0 || h1 < 0) {
+		fprintf(stderr, "expected HEADLESS-1 and HEADLESS-2 heads\n");
 		wl_display_disconnect(display);
 		return 1;
 	}
-	printf("ok   test of enable_head succeeded\n");
+	printf("ok   advertised %d heads and done(serial=%u)\n",
+		state.head_count, state.serial);
 
+	uint32_t initial_serial = state.serial;
+	struct head_snap init0 = snap_head(&state, h0);
+	struct head_snap init1 = snap_head(&state, h1);
+	print_snap("initial", h0, init0);
+	print_snap("initial", h1, init1);
+
+	/* 1. test with a changed position must succeed without side effects. */
+	struct cfg_build b;
+	if (build_config(&state, &b) != 0) {
+		wl_display_disconnect(display);
+		return 1;
+	}
+	zwlr_output_configuration_head_v1_set_position(b.heads[h0], 200, 80);
+	reset_result(&state);
+	zwlr_output_configuration_v1_test(b.cfg);
+	if (expect_result(display, &state, 1u, "test") != 0) {
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	if (state.done_count != 0 || state.serial != initial_serial) {
+		fprintf(stderr, "test emitted done/serial bump (done_count=%d serial=%u)\n",
+			state.done_count, state.serial);
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	struct head_snap after_test0 = snap_head(&state, h0);
+	struct head_snap after_test1 = snap_head(&state, h1);
+	if (!snap_equal(after_test0, init0) || !snap_equal(after_test1, init1)) {
+		fprintf(stderr, "test mutated head state\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	destroy_config(&b);
+	printf("ok   test succeeded with no side effects\n");
+
+	/* 2. apply a real position change: succeeded only after commit, with
+	 * refreshed head state and a new serial. */
+	if (build_config(&state, &b) != 0) {
+		wl_display_disconnect(display);
+		return 1;
+	}
+	zwlr_output_configuration_head_v1_set_position(b.heads[h0], 100, 50);
+	reset_result(&state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_result(display, &state, 1u, "apply") != 0) {
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	if (state.done_count == 0) {
+		if (dispatch_until(display, &state.done, 5000) < 0) {
+			fprintf(stderr, "apply: no done(serial) after success\n");
+			destroy_config(&b);
+			wl_display_disconnect(display);
+			return 1;
+		}
+	}
+	if (drain_for(display, 50) < 0 || state.result_count != 1) {
+		fprintf(stderr, "apply: duplicate result after done\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	if (state.serial == initial_serial) {
+		fprintf(stderr, "apply succeeded without advancing serial\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	uint32_t applied_serial = state.serial;
+	struct head_snap after_apply0 = snap_head(&state, h0);
+	struct head_snap after_apply1 = snap_head(&state, h1);
+	print_snap("applied", h0, after_apply0);
+	print_snap("applied", h1, after_apply1);
+	if (after_apply0.x != 100 || after_apply0.y != 50) {
+		fprintf(stderr, "apply did not take effect on HEADLESS-1\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	if (!snap_equal(after_apply1, init1)) {
+		fprintf(stderr, "apply changed untouched HEADLESS-2\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	destroy_config(&b);
+	printf("ok   apply committed position and advanced serial=%u\n",
+		applied_serial);
+
+	/* 3. stale serial is cancelled exactly once and changes nothing. */
+	struct cfg_build stale;
+	if (build_config_serial(&state, initial_serial, &stale) != 0) {
+		wl_display_disconnect(display);
+		return 1;
+	}
+	zwlr_output_configuration_head_v1_set_position(stale.heads[h0], 999, 999);
+	reset_result(&state);
+	zwlr_output_configuration_v1_apply(stale.cfg);
+	if (expect_result(display, &state, 3u, "stale apply") != 0) {
+		destroy_config(&stale);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	if (state.done_count != 0 || state.serial != applied_serial) {
+		fprintf(stderr, "stale apply bumped serial/done\n");
+		destroy_config(&stale);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	struct head_snap after_stale0 = snap_head(&state, h0);
+	struct head_snap after_stale1 = snap_head(&state, h1);
+	if (!snap_equal(after_stale0, after_apply0) ||
+		!snap_equal(after_stale1, init1)) {
+		fprintf(stderr, "stale apply mutated head state\n");
+		destroy_config(&stale);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	destroy_config(&stale);
+	printf("ok   stale serial was cancelled without mutating layout\n");
+
+	/* 4. unadvertised custom mode is rejected with failed and no mutation. */
+	if (build_config(&state, &b) != 0) {
+		wl_display_disconnect(display);
+		return 1;
+	}
+	zwlr_output_configuration_head_v1_set_custom_mode(b.heads[h0],
+		1280, 720, 60000);
+	reset_result(&state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_result(display, &state, 2u, "rejected mode") != 0) {
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	if (state.done_count != 0 || state.serial != applied_serial) {
+		fprintf(stderr, "rejected mode bumped serial/done\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	struct head_snap after_rej0 = snap_head(&state, h0);
+	struct head_snap after_rej1 = snap_head(&state, h1);
+	if (!snap_equal(after_rej0, after_apply0) ||
+		!snap_equal(after_rej1, init1)) {
+		fprintf(stderr, "rejected mode mutated head state\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	destroy_config(&b);
+	printf("ok   rejected mode failed without mutating layout\n");
+
+	/* 5. two-head apply with valid head #1 and unresolvable head #2 must
+	 * publish no partial state: head #1 keeps its prior position. */
+	if (build_config(&state, &b) != 0) {
+		wl_display_disconnect(display);
+		return 1;
+	}
+	zwlr_output_configuration_head_v1_set_position(b.heads[h0], 333, 44);
+	zwlr_output_configuration_head_v1_set_custom_mode(b.heads[h1],
+		1024, 768, 60000);
+	reset_result(&state);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	if (expect_result(display, &state, 2u, "second-head failure") != 0) {
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	if (state.done_count != 0 || state.serial != applied_serial) {
+		fprintf(stderr, "second-head failure bumped serial/done\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	struct head_snap after_two0 = snap_head(&state, h0);
+	struct head_snap after_two1 = snap_head(&state, h1);
+	if (!snap_equal(after_two0, after_apply0) ||
+		!snap_equal(after_two1, init1)) {
+		fprintf(stderr, "second-head failure left partial state\n");
+		destroy_config(&b);
+		wl_display_disconnect(display);
+		return 1;
+	}
+	destroy_config(&b);
+	printf("ok   second-head failure left the prior layout intact\n");
+
+	/* 6. disappearing client: apply then disconnect without reading the
+	 * answer. The compositor must drop the pending request safely; the
+	 * test script runs a fresh smoke client afterwards. */
+	if (build_config(&state, &b) != 0) {
+		wl_display_disconnect(display);
+		return 1;
+	}
+	zwlr_output_configuration_head_v1_set_position(b.heads[h0], 777, 77);
+	zwlr_output_configuration_v1_apply(b.cfg);
+	wl_display_flush(display);
 	wl_display_disconnect(display);
+	printf("ok   disappearing client dispatched apply and disconnected\n");
 	return 0;
 }

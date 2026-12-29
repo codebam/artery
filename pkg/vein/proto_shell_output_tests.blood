@@ -74,6 +74,76 @@ priv fn mk_str_payload_arg(mut payload: Vec<u8>, s: str) -> wl.RawArg {
     a
 }
 
+@derive(Copy)
+priv struct PsWireMsg {
+    obj: u32
+    opcode: u32
+    size: u32
+}
+
+priv fn ps_u32_le(bytes: [u8], off: u64) -> u32 {
+    if off + 4u64 > bytes.len() {
+        return 0u32
+    }
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn ps_parse_wire(bytes: [u8]) -> Vec<PsWireMsg> {
+    let out: Vec<PsWireMsg> = []
+    let off: u64 = 0u64
+    while off + 8u64 <= bytes.len() {
+        let obj = ps_u32_le(bytes, off)
+        let word = ps_u32_le(bytes, off + 4u64)
+        let size = word >> 16u32
+        let opcode = word & 0xFFFFu32
+        if size < 8u32 || off + size.to_u64() > bytes.len() {
+            break
+        }
+        out.push(PsWireMsg { obj, opcode, size })
+        off += size.to_u64()
+    }
+    out
+}
+
+priv fn ps_count_obj_opcode(msgs: Vec<PsWireMsg>, obj: u32, opcode: u32) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..msgs.len() {
+        if msgs[i].obj == obj && msgs[i].opcode == opcode {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn ps_first_obj_for_opcode(msgs: Vec<PsWireMsg>, opcode: u32) -> u32 {
+    for i in 0..msgs.len() {
+        if msgs[i].opcode == opcode {
+            return msgs[i].obj
+        }
+    }
+    0u32
+}
+
+priv fn ps_wire_read(disp: wl.Display, cli_fd: i32) -> Vec<u8> needs { VeinSys, std.os.Libc } {
+    disp.flush()
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = std.Vec.filled(4096u64, 0u8)
+    loop {
+        let n = std.os.Libc.read(cli_fd, mut buf.slice_mut(0u64, 4096u64)) ?? -1i64
+        if n <= 0i64 {
+            break
+        }
+        let cnt = n.to_u64()
+        for i in 0..cnt {
+            out.push(buf[i])
+        }
+    }
+    out
+}
+
 // =========================================================================
 // 1. zwlr_layer_shell_v1 (v5) tests
 // =========================================================================
@@ -430,6 +500,13 @@ test "wlr_output_manager config validation enforces serial, lock, scale, transfo
         )
         assert !om.configs[2].heads[0].has_scale
         assert om.config_serial == 1u32
+        assert om.pending_output_configs.is_empty()
+        assert om.pending_output_requests.len() == 1u64
+        assert !om.pending_output_requests[0].apply
+        let test_reqs = om.take_pending_output_requests()
+        assert test_reqs.len() == 1u64
+        om.complete_output_config_test(72u64, 9u64)
+        assert om.config_serial == 1u32
 
         // Invalid transform (8) is rejected immediately in set_transform.
         let _ = om.handle_event(
@@ -506,6 +583,24 @@ test "wlr_output_manager config validation enforces serial, lock, scale, transfo
         assert om.pending_output_configs.len() == 1u64
         assert om.pending_output_configs[0].x == -1920i32
         assert om.pending_output_configs[0].adaptive_sync == .Some(true)
+        assert om.pending_output_requests.len() == 1u64
+        assert om.pending_output_requests[0].apply
+        assert om.pending_output_requests[0].heads[0].x == -1920i32
+        assert om.pending_output_requests[0].serial == 2u32
+        assert om.pending_output_requests[0].prev_serial == 1u32
+        assert om.committed_serial == 1u32
+
+        // Runtime drains the request, then completes it with exactly one result
+        // and the reserved serial.
+        let reqs = om.take_pending_output_requests()
+        let cfg_drain = om.take_pending_output_configs()
+        assert reqs.len() == 1u64
+        assert cfg_drain.len() == 1u64
+        let applied_serial = reqs[0].serial
+        om.complete_output_config_apply(76u64, 9u64, space, applied_serial)
+        assert om.config_serial == 2u32
+        assert om.committed_serial == 2u32
+        assert om.pending_output_configs.is_empty()
 
         // reconcile_outputs bumps serial; STOP removes manager.
         om.reconcile_outputs(space)
@@ -516,6 +611,126 @@ test "wlr_output_manager config validation enforces serial, lock, scale, transfo
         )
         assert om.managers.is_empty()
         assert om.manager_records.is_empty()
+    }
+}
+
+test "output config apply result waits for runtime resolution and tolerates disappearing clients" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = wl.Display.create()?
+        let srv_fd: i32 = -1i32
+        let cli_fd: i32 = -1i32
+        assert vein.loop.VeinLoopSys.test_socketpair(mut srv_fd, mut cli_fd) == 0i32
+        let cid = VeinSys.wl_client_create_fd(disp.handle, srv_fd, wl.CAP_DEFAULT)
+        assert cid != 0u64
+        let flags = std.os.Libc.fcntl(cli_fd, 3i32, 0i32) ?? -1i32
+        if flags >= 0i32 {
+            let _ = std.os.Libc.fcntl(cli_fd, 4i32, flags | 2048i32) ?? -1i32
+        }
+        let space = mk_space_one_output(5u64, "DP-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+        let mgr_obj = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, 4u32)
+        assert mgr_obj != 0u64
+        assert om.handle_event(mk_bind_ev(cid, mgr_obj, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, 4u32, 0u32, 0u32), mut space)
+        assert om.heads.len() == 1u64
+        let head_obj = om.heads[0].head_obj_id
+        let _ = ps_wire_read(disp, cli_fd)
+
+        // Apply is queued without emitting any protocol result; the reserved
+        // serial is only published/committed after the runtime resolves it.
+        let cfg1 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, 4u32)
+        let hcfg1 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, 4u32)
+        assert cfg1 != 0u64 && hcfg1 != 0u64
+        let _ = om.handle_event(mk_req_ev(cid, mgr_obj, cfg1, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(om.config_serial)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg1, hcfg1, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(head_obj)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, hcfg1, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION, [wl.RawArg.int(100i32), wl.RawArg.int(50i32)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg1, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []), mut space)
+        let early = ps_parse_wire(ps_wire_read(disp, cli_fd).view_of())
+        assert ps_count_obj_opcode(early, cfg1.to_u32(), proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED) == 0u64
+        assert ps_count_obj_opcode(early, cfg1.to_u32(), proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED) == 0u64
+        assert ps_count_obj_opcode(early, cfg1.to_u32(), proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED) == 0u64
+        assert om.config_serial == 2u32
+        assert om.committed_serial == 1u32
+        assert om.pending_output_requests.len() == 1u64
+        let reqs1 = om.take_pending_output_requests()
+        assert reqs1.len() == 1u64
+        let _ = om.take_pending_output_configs()
+        assert VeinSys.wl_obj_client(cfg1) == cid
+        assert om.configs.len() == 1u64
+        let s1 = reqs1[0].serial
+        om.complete_output_config_apply(cfg1, cid, space, s1)
+        assert om.config_serial == 2u32
+        assert om.committed_serial == 2u32
+        let ok_wire_bytes = ps_wire_read(disp, cli_fd)
+        let ok_wire = ps_parse_wire(ok_wire_bytes.view_of())
+        let ok_cfg_obj = ps_first_obj_for_opcode(ok_wire, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED)
+        assert ok_cfg_obj != 0u32 && ok_cfg_obj != 1u32
+        assert ps_count_obj_opcode(ok_wire, ok_cfg_obj, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED) == 1u64
+        assert ps_count_obj_opcode(ok_wire, ok_cfg_obj, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED) == 0u64
+        assert ps_count_obj_opcode(ok_wire, ok_cfg_obj, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED) == 0u64
+
+        // Backend/runtime rejection delivers exactly one failed result and keeps serial.
+        let cfg2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, 4u32)
+        let hcfg2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, 4u32)
+        let _ = om.handle_event(mk_req_ev(cid, mgr_obj, cfg2, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(2u32)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg2, hcfg2, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(head_obj)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, hcfg2, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION, [wl.RawArg.int(10i32), wl.RawArg.int(20i32)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg2, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []), mut space)
+        let reqs2 = om.take_pending_output_requests()
+        let _ = om.take_pending_output_configs()
+        assert reqs2.len() == 1u64
+        om.fail_output_config_apply(cfg2, cid, reqs2[0].serial)
+        assert om.config_serial == 2u32
+        assert om.committed_serial == 2u32
+        let fail_wire = ps_parse_wire(ps_wire_read(disp, cli_fd).view_of())
+        let fail_cfg_obj = ps_first_obj_for_opcode(fail_wire, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED)
+        assert fail_cfg_obj != 0u32 && fail_cfg_obj != 1u32
+        assert ps_count_obj_opcode(fail_wire, fail_cfg_obj, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_FAILED) == 1u64
+        assert ps_count_obj_opcode(fail_wire, fail_cfg_obj, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED) == 0u64
+        assert om.config_serial == 2u32
+
+        // A stale queued request is cancelled once and leaves serial unchanged.
+        let cfg3 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, 4u32)
+        let hcfg3 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, 4u32)
+        let _ = om.handle_event(mk_req_ev(cid, mgr_obj, cfg3, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(2u32)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg3, hcfg3, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(head_obj)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, hcfg3, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION, [wl.RawArg.int(30i32), wl.RawArg.int(40i32)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg3, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []), mut space)
+        let reqs3 = om.take_pending_output_requests()
+        let _ = om.take_pending_output_configs()
+        assert reqs3.len() == 1u64
+        om.cancel_output_config_stale(cfg3, cid)
+        let cancel_wire = ps_parse_wire(ps_wire_read(disp, cli_fd).view_of())
+        let cancel_cfg_obj = ps_first_obj_for_opcode(cancel_wire, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED)
+        assert cancel_cfg_obj != 0u32 && cancel_cfg_obj != 1u32
+        assert ps_count_obj_opcode(cancel_wire, cancel_cfg_obj, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_CANCELLED) == 1u64
+        assert ps_count_obj_opcode(cancel_wire, cancel_cfg_obj, proto.EV_ZWLR_OUTPUT_CONFIGURATION_V1_SUCCEEDED) == 0u64
+        assert om.config_serial == 2u32
+
+        // Disconnecting client drops pending work; late result calls emit nothing.
+        let cfg4 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, 4u32)
+        let hcfg4 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, 4u32)
+        let _ = om.handle_event(mk_req_ev(cid, mgr_obj, cfg4, proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [wl.RawArg.empty(), wl.RawArg.uint(2u32)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg4, hcfg4, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [wl.RawArg.empty(), wl.RawArg.obj(head_obj)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, hcfg4, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION, [wl.RawArg.int(77i32), wl.RawArg.int(12i32)], []), mut space)
+        let _ = om.handle_event(mk_req_ev(cid, cfg4, 0u64, proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, [], []), mut space)
+        assert om.pending_output_requests.len() == 1u64
+        assert !om.pending_output_requests[0].resolved
+        assert om.committed_serial == 2u32
+        assert om.config_serial == 3u32
+        assert !om.handle_event(mk_disconnect_ev(cid), mut space)
+        assert om.pending_output_requests.is_empty()
+        assert om.pending_output_configs.is_empty()
+        assert om.configs.is_empty()
+        assert om.committed_serial == 2u32
+        assert om.config_serial == 2u32
+        let _ = ps_wire_read(disp, cli_fd)
+        om.fail_output_config(cfg4, cid)
+        om.cancel_output_config(cfg4, cid)
+        let vanished_wire = ps_wire_read(disp, cli_fd)
+        assert vanished_wire.is_empty()
+
+        VeinSys.wl_close_fd(cli_fd)
+        disp.destroy()
     }
 }
 
