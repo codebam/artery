@@ -7864,6 +7864,229 @@ pub fn ArteryRuntime.pump_gamma_reads(mut rt: ArteryRuntime, now_ms: u64) -> boo
     dirty
 }
 
+/// Attempt one DPMS transition through the driver seam. Hardware state,
+/// retired framebuffers and dirty/present flags change only when the driver
+/// accepts the call; a refusal leaves the lit output and its scanout intact.
+priv fn ArteryRuntime.apply_drm_power_target(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    d: vein.backend.DrmDevice,
+    oi: u64,
+    want_on: bool,
+    now_ms: u64,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    if oi >= rt.drm_outputs.len() {
+        return true
+    }
+    if rt.drm_outputs[oi].dpms_on == want_on {
+        return true
+    }
+    let conn_id = rt.drm_outputs[oi].connector_id
+    let crtc_id = rt.drm_outputs[oi].crtc_id
+    let oname = rt.drm_outputs[oi].name.clone()
+    let drc = rt.drm_set_dpms(d, conn_id, crtc_id, want_on)
+    if drc != 0i32 {
+        let st = if want_on { "on" } else { "off" }
+        artery.sys.log_err("drm: $oname DPMS $st refused (rc=$drc); keeping prior power state and scanout")
+        if rt.drm_outputs[oi].dpms_on {
+            // A refused power-off still has a lit panel: keep repainting its scanout.
+            rt.drm_outputs[oi].dirty = true
+            state.needs_render = true
+        }
+        return false
+    }
+    rt.drm_outputs[oi].dpms_on = want_on
+    let old_active_fb = rt.drm_outputs[oi].active_direct_fb
+    let old_pending_fb = rt.drm_outputs[oi].pending_direct_fb
+    if old_active_fb != 0u32 {
+        rt.retired_drm_fbs.push(old_active_fb)
+    }
+    if old_pending_fb != 0u32 && old_pending_fb != old_active_fb {
+        rt.retired_drm_fbs.push(old_pending_fb)
+    }
+    rt.drm_outputs[oi].active_direct_fb = 0u32
+    rt.drm_outputs[oi].pending_direct_fb = 0u32
+    if !want_on {
+        let _ = d.move_cursor(crtc_id, 0i32, 0i32, false)
+        rt.drm_outputs[oi].dirty = false
+        rt.drm_outputs[oi].presented_once = false
+        artery.sys.log_err("drm: $oname DPMS off (rc=$drc)")
+    } else {
+        rt.reset_tearing_latch(oi)
+        rt.drm_outputs[oi].dirty = true
+        state.needs_render = true
+        rt.xw.cursor_pos_dirty = true
+        if rt.drm_outputs[oi].hdr_active {
+            state.queue_drm_hdr(oname.clone(), true)
+        }
+        if rt.drm_outputs[oi].vrr_active {
+            rt.drm_outputs[oi].vrr_active = false
+            state.queue_drm_vrr(oname.clone(), true)
+        }
+        rt.last_applied_dim = -1.0
+        rt.gamma_reapply_after_wake = true
+        rt.drm_wake_retry_until_ms = now_ms + 10_000u64
+        rt.last_drm_wake_retry_ms = 0u64
+        rt.drm_present_err_logged = false
+        rt.flush_frame_callbacks(now_ms)
+        artery.sys.log_err("drm: $oname DPMS on (rc=$drc)")
+    }
+    true
+}
+
+/// Resolve a named power transition through the real driver seam.
+priv fn ArteryRuntime.apply_drm_power_for_name(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    name: str,
+    want_on: bool,
+    now_ms: u64,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let out_enabled = true
+    if state.outputs.find_index(name) is .Some(sidx) {
+        out_enabled = state.outputs.list[sidx].enabled
+    }
+    let target_on = !state.lock_power.outputs_blanked && out_enabled && want_on
+    if rt.drm is .Some(d) {
+        for oi in 0..rt.drm_outputs.len() {
+            if rt.drm_outputs[oi].name == name {
+                return rt.apply_drm_power_target(mut state, d, oi, target_on, now_ms)
+            }
+        }
+    }
+    true
+}
+
+/// Drain queued power requests, attempt each driver transition, and report
+/// results only after the backend accepts or rejects the call.
+priv fn ArteryRuntime.apply_pending_power_requests(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    now_ms: u64,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let notify_after: Vec<(str, bool)> = []
+    if !state.pending_drm_power.is_empty() {
+        let plist = std.mem.take(mut state.pending_drm_power)
+        for pi in 0..plist.len() {
+            let (pname, on) = plist[pi]
+            if pname.is_empty() {
+                state.lock_power.outputs_blanked = !on
+            } else if state.outputs.find_index(pname) is .Some(oidx) {
+                state.outputs.list[oidx].power = on
+                notify_after.push((pname.clone(), on))
+            }
+            state.needs_render = true
+        }
+    }
+    let ipc_reqs = state.outputs.take_power_requests()
+    for ri in 0..ipc_reqs.len() {
+        let cid = ipc_reqs[ri].client_id
+        let req_name = ipc_reqs[ri].name.clone()
+        let on = ipc_reqs[ri].on
+        if state.outputs.find_index(req_name) is .None {
+            artery.apply.output.send_output_power_error(mut state, cid, "output.power: no such output $req_name")
+            continue
+        }
+        let accepted = rt.apply_drm_power_for_name(mut state, req_name.clone(), on, now_ms)
+        if accepted {
+            if state.outputs.find_index(req_name) is .Some(sidx) {
+                state.outputs.list[sidx].power = on
+            }
+            for soi in 0..rt.space.outputs.len() {
+                if rt.space.outputs[soi].name == req_name {
+                    let oid = rt.space.outputs[soi].id
+                    rt.space.outputs[soi].power_on = on
+                    rt.handlers.output_mgmt.notify_output_power_changed(oid, on)
+                    break
+                }
+            }
+            state.needs_render = true
+            artery.apply.output.broadcast_output_layout(mut state)
+        } else {
+            let st = if on { "on" } else { "off" }
+            artery.apply.output.send_output_power_error(
+                mut state,
+                cid,
+                "output.power: driver refused power $st for $req_name",
+            )
+            state.needs_render = true
+        }
+    }
+    let pw_reqs = rt.handlers.output_mgmt.take_pending_power_modes()
+    for ri in 0..pw_reqs.len() {
+        let req = pw_reqs[ri]
+        let mut_name = ""
+        for soi in 0..rt.space.outputs.len() {
+            if rt.space.outputs[soi].id == req.output_id {
+                mut_name = rt.space.outputs[soi].name.clone()
+                break
+            }
+        }
+        let accepted = if mut_name.is_empty() {
+            false
+        } else {
+            rt.apply_drm_power_for_name(mut state, mut_name.clone(), req.on, now_ms)
+        }
+        rt.handlers.output_mgmt.resolve_pending_power_mode(req, accepted, mut rt.space)
+        if accepted && !mut_name.is_empty() {
+            if state.outputs.find_index(mut_name) is .Some(sidx) {
+                state.outputs.list[sidx].power = req.on
+            }
+            state.needs_render = true
+            artery.apply.output.broadcast_output_layout(mut state)
+        } else {
+            state.needs_render = true
+        }
+    }
+    // Synchronize real DRM DPMS / CRTC ACTIVE power state FIRST so HDR & GAMMA_LUT
+    // updates below see the updated `dpms_on` state immediately on wake.
+    rt.last_blanked_state = state.lock_power.outputs_blanked
+    let slot_results: Vec<(str, bool)> = []
+    if rt.drm is .Some(d) {
+        for oi in 0..rt.drm_outputs.len() {
+            let out_power = if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
+                state.outputs.list[oidx].enabled && state.outputs.list[oidx].power
+            } else {
+                true
+            }
+            let want_on = !state.lock_power.outputs_blanked && out_power
+            let ok = rt.apply_drm_power_target(mut state, d, oi, want_on, now_ms)
+            slot_results.push((rt.drm_outputs[oi].name.clone(), ok))
+        }
+    }
+    for ni in 0..notify_after.len() {
+        let (pname, on) = notify_after[ni]
+        let slot_ok = true
+        for si in 0..slot_results.len() {
+            if slot_results[si].0 == pname {
+                slot_ok = slot_results[si].1
+                break
+            }
+        }
+        if slot_ok {
+            for soi in 0..rt.space.outputs.len() {
+                if rt.space.outputs[soi].name == pname {
+                    let oid = rt.space.outputs[soi].id
+                    rt.space.outputs[soi].power_on = on
+                    rt.handlers.output_mgmt.notify_output_power_changed(oid, on)
+                    break
+                }
+            }
+        } else {
+            if state.outputs.find_index(pname) is .Some(oidx) {
+                let prior_on = true
+                for oi in 0..rt.drm_outputs.len() {
+                    if rt.drm_outputs[oi].name == pname {
+                        prior_on = rt.drm_outputs[oi].dpms_on
+                        break
+                    }
+                }
+                state.outputs.list[oidx].power = prior_on
+            }
+        }
+    }
+}
+
 pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: artery.state.ArteryState, now_ms: u64) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     if !rt.handlers.xdg.pending_move_requests.is_empty() {
         let reqs = std.mem.take(mut rt.handlers.xdg.pending_move_requests)
@@ -8035,100 +8258,7 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
             }
         }
     }
-    if !state.pending_drm_power.is_empty() {
-        let plist = std.mem.take(mut state.pending_drm_power)
-        for pi in 0..plist.len() {
-            let (pname, on) = plist[pi]
-            if pname.is_empty() {
-                state.lock_power.outputs_blanked = !on
-            } else if state.outputs.find_index(pname) is .Some(oidx) {
-                state.outputs.list[oidx].power = on
-                for soi in 0..rt.space.outputs.len() {
-                    if rt.space.outputs[soi].name == pname {
-                        rt.handlers.output_mgmt.notify_output_power_changed(rt.space.outputs[soi].id, on)
-                        break
-                    }
-                }
-            }
-            state.needs_render = true
-        }
-    }
-    if !rt.handlers.output_mgmt.pending_power_modes.is_empty() {
-        let pms = std.mem.take(mut rt.handlers.output_mgmt.pending_power_modes)
-        for pi in 0..pms.len() {
-            let (oid, on) = pms[pi]
-            let matched_name = ""
-            for soi in 0..rt.space.outputs.len() {
-                if rt.space.outputs[soi].id == oid {
-                    matched_name = rt.space.outputs[soi].name.clone()
-                    break
-                }
-            }
-            if !matched_name.is_empty() {
-                if state.outputs.find_index(matched_name) is .Some(sidx) {
-                    if state.outputs.list[sidx].power != on {
-                        state.outputs.list[sidx].power = on
-                        rt.handlers.output_mgmt.notify_output_power_changed(oid, on)
-                    }
-                    state.needs_render = true
-                }
-            }
-        }
-    }
-    // Synchronize real DRM DPMS / CRTC ACTIVE power state FIRST so HDR & GAMMA_LUT
-    // updates below see the updated `dpms_on` state immediately on wake.
-    rt.last_blanked_state = state.lock_power.outputs_blanked
-    if rt.drm is .Some(d) {
-        for oi in 0..rt.drm_outputs.len() {
-            let out_power = if state.outputs.find_index(rt.drm_outputs[oi].name) is .Some(oidx) {
-                state.outputs.list[oidx].enabled && state.outputs.list[oidx].power
-            } else {
-                true
-            }
-            let want_on = !state.lock_power.outputs_blanked && out_power
-            if want_on != rt.drm_outputs[oi].dpms_on {
-                let conn_id = rt.drm_outputs[oi].connector_id
-                let crtc_id = rt.drm_outputs[oi].crtc_id
-                let drc = d.set_dpms(conn_id, crtc_id, want_on)
-                rt.drm_outputs[oi].dpms_on = want_on
-                let old_active_fb = rt.drm_outputs[oi].active_direct_fb
-                let old_pending_fb = rt.drm_outputs[oi].pending_direct_fb
-                if old_active_fb != 0u32 {
-                    rt.retired_drm_fbs.push(old_active_fb)
-                }
-                if old_pending_fb != 0u32 && old_pending_fb != old_active_fb {
-                    rt.retired_drm_fbs.push(old_pending_fb)
-                }
-                rt.drm_outputs[oi].active_direct_fb = 0u32
-                rt.drm_outputs[oi].pending_direct_fb = 0u32
-                if !want_on {
-                    let _ = d.move_cursor(crtc_id, 0i32, 0i32, false)
-                    rt.drm_outputs[oi].dirty = false
-                    rt.drm_outputs[oi].presented_once = false
-                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS off (rc=$drc)")
-                } else {
-                    rt.reset_tearing_latch(oi)
-                    rt.drm_outputs[oi].dirty = true
-                    state.needs_render = true
-                    rt.xw.cursor_pos_dirty = true
-                    if rt.drm_outputs[oi].hdr_active {
-                        state.queue_drm_hdr(rt.drm_outputs[oi].name.clone(), true)
-                    }
-                    if rt.drm_outputs[oi].vrr_active {
-                        rt.drm_outputs[oi].vrr_active = false
-                        state.queue_drm_vrr(rt.drm_outputs[oi].name.clone(), true)
-                    }
-                    rt.last_applied_dim = -1.0
-                    rt.gamma_reapply_after_wake = true
-                    rt.drm_wake_retry_until_ms = now_ms + 10_000u64
-                    rt.last_drm_wake_retry_ms = 0u64
-                    rt.drm_present_err_logged = false
-                    rt.flush_frame_callbacks(now_ms)
-                    artery.sys.log_err("drm: ${rt.drm_outputs[oi].name} DPMS on (rc=$drc)")
-                }
-            }
-        }
-    }
+    rt.apply_pending_power_requests(mut state, now_ms)
     if rt.drm is .Some(d) {
         if !state.pending_drm_vrr.is_empty() {
             let list = std.mem.take(mut state.pending_drm_vrr)
@@ -8729,6 +8859,12 @@ pub fn ArteryRuntime.dispatch_ipc_line(
     line: str,
 ) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     artery.ipc.server.dispatch_line(mut state, client_id, line)
+    // Resolve an `output.power` request before the next pipelined line (e.g.
+    // `artery.msg.barrier`) so a driver refusal reaches the caller first.
+    if !state.outputs.pending_power_requests.is_empty() {
+        let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+        rt.apply_pending_power_requests(mut state, now_ms)
+    }
     if state.pending_keyboard_config_dirty {
         let _ = rt.apply_keyboard_config(mut state)
     }

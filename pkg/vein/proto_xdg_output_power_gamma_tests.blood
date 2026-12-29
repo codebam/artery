@@ -554,16 +554,23 @@ test "output power single owner headless locked notify and output_gone" {
         assert om.pending_power_modes.is_empty()
         om.headless = false
 
-        // Unlocked SET_MODE OFF updates watcher, output power_on, and queues pending DPMS.
+        // Unlocked SET_MODE OFF queues pending DPMS without a false mode/power_on change.
         let _ = om.handle_event(
             wt_ev_req(1u64, 100u64, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)]),
             mut space,
         )
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert space.outputs[0].power_on
+        assert om.pending_power_modes.len() == 1u64
+        assert om.pending_power_modes[0].output_id == 5u64
+        assert om.pending_power_modes[0].obj_id == 100u64
+        assert om.pending_power_modes[0].client_id == 1u64
+        assert !om.pending_power_modes[0].on
+        let req = om.pending_power_modes[0]
+        om.pending_power_modes = []
+        om.resolve_pending_power_mode(req, true, mut space)
         assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
         assert !space.outputs[0].power_on
-        assert om.pending_power_modes.len() == 1u64
-        assert om.pending_power_modes[0].0 == 5u64
-        assert !om.pending_power_modes[0].1
 
         // External DPMS wake updates the watcher; unrelated output id is ignored.
         om.notify_output_power_changed(5u64, true)
@@ -593,6 +600,103 @@ test "output power single owner headless locked notify and output_gone" {
             mut space_h,
         )
         assert om_h.powers.is_empty()
+    }
+}
+
+test "output power set_mode waits for driver result failed once then fresh control succeeds" {
+    provide { VeinSys, vein.loop.VeinLoopSys, std.os.Libc } {
+        let disp = vein.wl.Display.create()?
+        let (cid, cli_fd) = wt_mk_client(disp)
+        assert cid != 0u64
+        assert cli_fd >= 0i32
+        wt_set_nonblock(cli_fd)
+
+        let wl_out = VeinSys.wl_resource_create_server(cid, proto.IFACE_WL_OUTPUT, 4u32)
+        assert wl_out != 0u64
+        VeinSys.wl_set_surface_output(wl_out, 5u64)
+        let space = wt_space_one_output(5u64, "eDP-1", 1920i32, 1080i32)
+        let om = handlers.OutputMgmtState.new(false)
+
+        // Control 1 starts ON, sends OFF, and waits for a backend rejection.
+        let pow1 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_POWER_V1, 1u32)
+        let _ = om.handle_event(
+            wt_ev_req(cid, 10u64, pow1, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(wl_out)]),
+            mut space,
+        )
+        let wire0 = wt_wire_read(disp, cli_fd)
+        let m0 = wt_parse(wire0.view_of())
+        assert m0.len() == 1u64
+        assert m0[0].opcode == proto.EV_ZWLR_OUTPUT_POWER_V1_MODE
+        let pow1_wire = m0[0].obj
+        assert wt_u32_le(wire0.view_of(), m0[0].offset + 8u64) == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+
+        let _ = om.handle_event(
+            wt_ev_req(cid, pow1, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)]),
+            mut space,
+        )
+        // Queued request: no false MODE event and no committed state change.
+        assert wt_wire_read(disp, cli_fd).is_empty()
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert space.outputs[0].power_on
+        assert om.pending_power_modes.len() == 1u64
+        let req1 = om.pending_power_modes[0]
+        om.pending_power_modes = []
+        om.resolve_pending_power_mode(req1, false, mut space)
+        let wire1 = wt_wire_read(disp, cli_fd)
+        let m1 = wt_parse(wire1.view_of())
+        assert wt_count_obj_opcode(m1, pow1_wire, proto.EV_ZWLR_OUTPUT_POWER_V1_FAILED) == 1u64
+        assert wt_count_obj_opcode(m1, pow1_wire, proto.EV_ZWLR_OUTPUT_POWER_V1_MODE) == 0u64
+        assert wt_count_opcode(m1, proto.EV_ZWLR_OUTPUT_POWER_V1_MODE) == 0u64
+        assert om.powers.is_empty()
+        assert space.outputs[0].power_on
+
+        // Fresh control retries OFF with an accepted backend response: exactly one MODE OFF.
+        let pow2 = VeinSys.wl_resource_create_server(cid, proto.IFACE_ZWLR_OUTPUT_POWER_V1, 1u32)
+        let _ = om.handle_event(
+            wt_ev_req(cid, 20u64, pow2, proto.IFACE_ZWLR_OUTPUT_POWER_MANAGER_V1, proto.REQ_ZWLR_OUTPUT_POWER_MANAGER_V1_GET_OUTPUT_POWER, [wl.RawArg.empty(), wl.RawArg.obj(wl_out)]),
+            mut space,
+        )
+        let wire2 = wt_wire_read(disp, cli_fd)
+        let m2 = wt_parse(wire2.view_of())
+        assert m2.len() == 1u64
+        assert m2[0].opcode == proto.EV_ZWLR_OUTPUT_POWER_V1_MODE
+        let pow2_wire = m2[0].obj
+        assert wt_u32_le(wire2.view_of(), m2[0].offset + 8u64) == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        let _ = om.handle_event(
+            wt_ev_req(cid, pow2, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)]),
+            mut space,
+        )
+        assert wt_wire_read(disp, cli_fd).is_empty()
+        let req2 = om.pending_power_modes[0]
+        om.pending_power_modes = []
+        om.resolve_pending_power_mode(req2, true, mut space)
+        let wire3 = wt_wire_read(disp, cli_fd)
+        let m3 = wt_parse(wire3.view_of())
+        assert wt_count_obj_opcode(m3, pow2_wire, proto.EV_ZWLR_OUTPUT_POWER_V1_MODE) == 1u64
+        assert wt_count_obj_opcode(m3, pow2_wire, proto.EV_ZWLR_OUTPUT_POWER_V1_FAILED) == 0u64
+        assert wt_u32_le(wire3.view_of(), m3[0].offset + 8u64) == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
+        assert om.powers.len() == 1u64
+        assert om.powers[0].mode == proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
+        assert !space.outputs[0].power_on
+
+        // Starting OFF: a rejected ON request gets one FAILED and preserves OFF.
+        let _ = om.handle_event(
+            wt_ev_req(cid, pow2, 0u64, proto.IFACE_ZWLR_OUTPUT_POWER_V1, proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [wl.RawArg.uint(proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON)]),
+            mut space,
+        )
+        assert om.pending_power_modes.len() == 1u64
+        assert om.pending_power_modes[0].on
+        let req3 = om.pending_power_modes[0]
+        om.pending_power_modes = []
+        om.resolve_pending_power_mode(req3, false, mut space)
+        let wire4 = wt_wire_read(disp, cli_fd)
+        let m4 = wt_parse(wire4.view_of())
+        assert wt_count_obj_opcode(m4, pow2_wire, proto.EV_ZWLR_OUTPUT_POWER_V1_FAILED) == 1u64
+        assert wt_count_obj_opcode(m4, pow2_wire, proto.EV_ZWLR_OUTPUT_POWER_V1_MODE) == 0u64
+        assert om.powers.is_empty()
+        assert !space.outputs[0].power_on
+
+        wt_cleanup_client(disp, cli_fd)
     }
 }
 
