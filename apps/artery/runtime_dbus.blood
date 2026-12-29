@@ -139,6 +139,12 @@ pub struct TrayPendingRequest {
     pub deadline_ms: u64
 }
 
+@derive(Copy)
+pub struct TrayMenuPosition {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
 @derive(Copy, Eq)
 pub enum PortalInjectedInput {
     PointerMotion { dx: f64, dy: f64 }
@@ -191,6 +197,7 @@ pub struct DbusRuntimeState {
     pub tray_menu_dirty: Set<str> = Set.new()
     pub tray_menu_open: Set<str> = Set.new()
     pub tray_menu_generations: Map<str, u64> = Map.new()
+    pub tray_menu_positions: Map<str, TrayMenuPosition> = Map.new()
     pub mpris_players: Vec<artery.services.MprisPlayer> = []
     pub active_mpris_bus: str = ""
     pub mpris_owner_to_bus: Map<str, str> = Map.new()
@@ -1674,6 +1681,7 @@ pub fn cleanup_dbus_resources(mut d: DbusRuntimeState) needs { artery_dbus.Arter
     d.tray_menu_dirty = Set.new<str>()
     d.tray_menu_open = Set.new<str>()
     d.tray_menu_generations = Map.new<str, u64>()
+    d.tray_menu_positions = Map.new<str, TrayMenuPosition>()
     close_system_bus(mut d)
 }
 
@@ -2016,6 +2024,26 @@ priv fn remove_departed_tray_owner(
     gone_keys
 }
 
+/// Reassign items registered under a well-known bus name when its unique owner
+/// moved directly to a new owner. Old-owner pending requests and menu sessions
+/// for the affected items are invalidated; unrelated items/pending work remain.
+pub fn handoff_tray_owner(
+    mut tray: artery.services.TrayWatcher,
+    mut d: DbusRuntimeState,
+    bus_name: str,
+    old_owner: str,
+    new_owner: str,
+) -> Vec<str> {
+    let keys = tray.reassign_bus_owner(bus_name, old_owner, new_owner)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let _ = tray_close_menu_session(mut d, k)
+        let _ = tray_cancel_all_pending(mut d, k)
+        let _ = d.tray_refresh_dirty.remove(k)
+    }
+    keys
+}
+
 priv fn handle_signal(
     mut rt: artery.runtime.ArteryRuntime,
     mut state: artery.state.ArteryState,
@@ -2075,6 +2103,26 @@ priv fn handle_signal(
             let departed_replies = cleanup_departed_portal_sessions(mut rt.dbus_state, mut state, old_owner)
             for i in 0..departed_replies.len() {
                 reply_portal_result_raw(dc, departed_replies[i].0, departed_replies[i].1, artery.services.PORTAL_RESPONSE_FAILED, artery_dbus.TlvEncoder.new())
+            }
+        }
+
+        // A direct well-known name handoff (both owners non-empty) moves only
+        // items registered under that bus name. Invalidate their old-owner
+        // pending work and menu session, update their owner, and refresh from
+        // the replacement owner without disturbing unrelated items.
+        if !old_owner.is_empty() && !new_owner.is_empty() && rt.dbus_state.tray_enabled {
+            let reassigned = handoff_tray_owner(
+                mut rt.tray,
+                mut rt.dbus_state,
+                name,
+                old_owner,
+                new_owner,
+            )
+            if !reassigned.is_empty() {
+                for i in 0..reassigned.len() {
+                    request_tray_refresh(mut rt, dc, reassigned[i], now_ms)
+                }
+                artery.sys.log_err("tray: reassigned ${reassigned.len()} item(s) after name handoff")
             }
         }
 
@@ -3568,22 +3616,36 @@ pub fn tray_cancel_all_pending(mut d: DbusRuntimeState, item_id: str) -> u64 {
     removed
 }
 
+/// Record the activation coordinates that a tray menu should be drawn at.
+pub fn tray_menu_set_position(mut d: DbusRuntimeState, item_id: str, x: i32, y: i32) {
+    d.tray_menu_positions.insert(item_id.clone(), TrayMenuPosition { x, y })
+}
+
+/// Coordinates for `item_id`'s open menu, retained across async fetch steps
+/// and refreshes until the menu session closes.
+pub fn tray_menu_position(d: DbusRuntimeState, item_id: str) -> TrayMenuPosition {
+    d.tray_menu_positions.get_cloned(item_id) ?? TrayMenuPosition { x: 0, y: 0 }
+}
+
 /// Clear and report whether a coalesced menu refresh is pending.
 pub fn tray_take_menu_dirty(mut d: DbusRuntimeState, item_id: str) -> bool {
     d.tray_menu_dirty.remove(item_id)
 }
 
 /// Close `item_id`'s menu session: cancel in-flight menu requests, clear
-/// open/dirty/submenu state, and advance the generation so late replies drop.
+/// open/dirty/submenu/position state, and advance the generation so late
+/// replies drop.
 pub fn tray_close_menu_session(mut d: DbusRuntimeState, item_id: str) -> u64 {
     let had_pending = tray_cancel_menu_pending(mut d, item_id)
     let was_open = d.tray_menu_open.contains(item_id)
     let had_submenus = d.open_submenus.contains(item_id)
     let had_gen = d.tray_menu_generations.contains(item_id)
+    let had_pos = d.tray_menu_positions.contains(item_id)
     let _ = d.tray_menu_dirty.remove(item_id)
     let _ = d.tray_menu_open.remove(item_id)
     let _ = d.open_submenus.remove(item_id)
-    if had_pending > 0u64 || was_open || had_submenus || had_gen {
+    let _ = d.tray_menu_positions.remove(item_id)
+    if had_pending > 0u64 || was_open || had_submenus || had_gen || had_pos {
         return tray_next_menu_generation(mut d, item_id)
     }
     0u64
@@ -3596,6 +3658,7 @@ pub fn tray_forget_item(mut d: DbusRuntimeState, item_id: str) -> u64 {
     let _ = d.tray_menu_dirty.remove(item_id)
     let _ = d.tray_menu_open.remove(item_id)
     let _ = d.tray_menu_generations.remove(item_id)
+    let _ = d.tray_menu_positions.remove(item_id)
     let _ = d.open_submenus.remove(item_id)
     removed
 }
@@ -3837,6 +3900,8 @@ priv fn finish_tray_refresh(
 priv fn broadcast_menu_layout(
     mut state: artery.state.ArteryState,
     item_id: str,
+    x: i32,
+    y: i32,
     move body: Vec<u8>,
 ) -> bool {
     let d = artery_dbus.TlvDecoder.new(move body)
@@ -3847,6 +3912,8 @@ priv fn broadcast_menu_layout(
         w.begin_object()
         w.field_str("type", "tray.menu")
         w.field_str("id", item_id)
+        w.field_i64("x", x.to_i64())
+        w.field_i64("y", y.to_i64())
         w.key("items")
         write_menu_items(mut w, root.children.view_of())
         w.end_object()
@@ -4042,7 +4109,8 @@ priv fn handle_tray_reply(
     let applied = true
     if ok_reply {
         let body = std.mem.take(mut msg.body)
-        applied = broadcast_menu_layout(mut state, req.item_id, move body)
+        let pos = tray_menu_position(rt.dbus_state, req.item_id)
+        applied = broadcast_menu_layout(mut state, req.item_id, pos.x, pos.y, move body)
     }
     if tray_take_menu_dirty(mut rt.dbus_state, req.item_id) {
         if rt.dbus_state.tray_menu_open.contains(req.item_id)
@@ -7446,6 +7514,7 @@ pub fn handle_service_ipc(
                             a.push_i32(y)
                             let _ = dbus_send_call_opt(dc, item.bus_name, item.object_path, artery.services.SNI_ITEM_IFACE, "ContextMenu", a)
                         } else {
+                            tray_menu_set_position(mut rt.dbus_state, item.id.clone(), x, y)
                             request_tray_menu_open(mut rt, dc, item, dbus_now_ms())
                         }
                     }
@@ -7475,10 +7544,18 @@ pub fn handle_service_ipc(
     if req_type == "tray.menu.click" {
         let id = raw_id_str_opt(req.id) ?? ""
         let item_id = (req.item ?? 0).to_i32()
+        // A choice ends the open menu session before the application is told,
+        // so a layout reply still in flight is canceled and cannot reopen it.
+        let stack = rt.dbus_state.open_submenus.get_cloned(id) ?? []
+        let _ = tray_close_menu_session(mut rt.dbus_state, id)
         if rt.dbus_session is .Some(dc) {
             if rt.tray.items.get_cloned(id) is .Some(item) {
                 let _ = provide { std.mem.Arena } {
                     send_menu_event(dc, item, item_id, "clicked")
+                    let events = submenu_close_sequence(stack.view_of())
+                    for ev in events {
+                        send_menu_event(dc, item, ev, "closed")
+                    }
                 }
             }
         }

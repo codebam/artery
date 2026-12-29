@@ -1341,7 +1341,10 @@ int32_t artery_dbus_send_call(
     dbus_bool_t ok = g_lib.connection_send(bus->conn, msg, &serial);
     g_lib.message_unref(msg);
     if (!ok || serial == 0) return -1;
-    g_lib.connection_flush(bus->conn);
+    // Never call dbus_connection_flush() here: it blocks until the outgoing
+    // queue drains. Pump the existing nonblocking dispatch instead so a queued
+    // send makes progress without stalling the desktop when a tray app stalls.
+    (void)artery_dbus_dispatch(bus, 0);
     if (out_serial) *out_serial = serial;
     return 0;
 }
