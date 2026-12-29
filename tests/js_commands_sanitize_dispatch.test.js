@@ -114,7 +114,6 @@ function createCommandsEnv(overrides = {}) {
     focusedId: null,
     currentMode: 'default',
     pendingSplit: null,
-    settingsOpen: false,
     notificationDndManual: false,
 
     // Minimal shell helpers referenced by the handlers under test.
@@ -123,6 +122,9 @@ function createCommandsEnv(overrides = {}) {
     layoutModeOf: () => 'scrolling',
     tilingModeOf: () => 'master',
     clearSelection: record('clearSelection'),
+    toggleClipboard: record('toggleClipboard'),
+    toggleLauncher: record('toggleLauncher'),
+    toggleNotificationCentre: record('toggleNotificationCentre'),
     switchWorkspace: record('switchWorkspace'),
     moveToWorkspace: record('moveToWorkspace'),
     stepWorkspaceOnActive: record('stepWorkspaceOnActive'),
@@ -567,6 +569,27 @@ test('mode.changed falls back to default for non-string or empty arguments', () 
     assert.equal(api.currentMode, 'default', `mode arg ${JSON.stringify(bad)}`);
   }
   assert.ok(callsOf('renderBars').length >= 2);
+});
+
+test('handleShellCommand ignores retired panel commands and keeps retained pickers', () => {
+  const { api, callsOf, warnings } = createCommandsEnv();
+  for (const command of ['settings', 'network', 'bluetooth', 'osk', 'layout.overview']) {
+    warnings.length = 0;
+    api.handleShellCommand(command, []);
+    assert.equal(callsOf('toggleClipboard').length, 0, `clipboard for ${command}`);
+    assert.equal(callsOf('toggleLauncher').length, 0, `launcher for ${command}`);
+    assert.equal(callsOf('toggleNotificationCentre').length, 0,
+      `notifications for ${command}`);
+    assert.equal(warnings.length, 1, `warning for ${command}`);
+    assert.match(warnings[0], /unknown shell command/);
+  }
+
+  api.handleShellCommand('clipboard', []);
+  api.handleShellCommand('launcher', []);
+  api.handleShellCommand('notifications', []);
+  assert.equal(callsOf('toggleClipboard').length, 1);
+  assert.equal(callsOf('toggleLauncher').length, 1);
+  assert.equal(callsOf('toggleNotificationCentre').length, 1);
 });
 
 /* ------------------------------------------------------------------------ *

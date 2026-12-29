@@ -3,9 +3,9 @@
  * Mock-bridge integration suite: picker lifecycle and mutex.
  *
  * Loads the real shell scripts in index.html order against a DOM stub and
- * exercises the clipboard, launcher, notification-centre, screencast/ANR and
- * settings overlay surfaces: opening/toggling, sibling clearing when a
- * competing picker opens, keyboard focus transfer, Tab trapping, Escape
+ * exercises the clipboard, launcher, notification-centre, tray-menu and
+ * screencast/shortcut chooser surfaces: opening/toggling, sibling clearing
+ * when a competing picker opens, keyboard focus transfer, Tab trapping, Escape
  * dismissal (including the clipboard's two-step filter clear) and
  * previous-window view.focus restoration only while that window survives.
  *
@@ -255,17 +255,12 @@ function buildWindow() {
 const sent = [];
 const outputsEl = new El('div');
 const screencastEl = new El('div');
-const anrEl = new El('div');
 const notificationsEl = new El('div');
 const trayMenuEl = new El('div');
 const clipboardEl = new El('div');
 const launcherEl = new El('div');
 const notificationCentreEl = new El('div');
 const powerEl = new El('div');
-const networkEl = new El('div');
-const bluetoothEl = new El('div');
-const settingsEl = new El('div');
-const oskEl = new El('div');
 const calendarEl = new El('div');
 const lockEl = new El('div');
 const extensionsOverlayEl = new El('div');
@@ -288,10 +283,9 @@ Object.defineProperty(documentElement, 'offsetWidth', {
 });
 
 for (const root of [
-  documentElement, headEl, outputsEl, screencastEl, anrEl, notificationsEl,
+  documentElement, headEl, outputsEl, screencastEl, notificationsEl,
   trayMenuEl, clipboardEl, launcherEl, notificationCentreEl, powerEl,
-  networkEl, bluetoothEl, settingsEl, oskEl, calendarEl, lockEl,
-  extensionsOverlayEl, wallpaperMediaEl,
+  calendarEl, lockEl, extensionsOverlayEl, wallpaperMediaEl,
 ]) {
   root._connected = true;
 }
@@ -307,16 +301,11 @@ global.document = {
     outputs: outputsEl,
     notifications: notificationsEl,
     screencast: screencastEl,
-    anr: anrEl,
     'tray-menu': trayMenuEl,
     clipboard: clipboardEl,
     launcher: launcherEl,
     'notification-centre': notificationCentreEl,
     'power-picker': powerEl,
-    'network-picker': networkEl,
-    'bluetooth-picker': bluetoothEl,
-    settings: settingsEl,
-    osk: oskEl,
     calendar: calendarEl,
     lock: lockEl,
     'extensions-overlay': extensionsOverlayEl,
@@ -644,20 +633,23 @@ check('restoring focus to the previous window once more',
   sent.slice(mark).some((m) => m.type === 'view.focus' && m.id === 90));
 
 /* --- document-level Escape: repeat suppression and one-surface rule ------ */
-emit({ type: 'shell.command', command: 'settings', args: [] });
-check('the settings panel opens for the Escape stack', settingsEl.hidden === false);
 emit({ type: 'shell.command', command: 'notifications', args: [] });
-check('the notification centre opens over the settings panel',
-  notificationCentreEl.hidden === false && settingsEl.hidden === false);
+check('the notification centre opens for the Escape stack',
+  notificationCentreEl.hidden === false);
+emit({ type: 'tray.menu', id: 'tray.0', x: 100, y: 100, items: [
+  { id: 0, label: 'Open', kind: 'standard', enabled: true, toggle: null, checked: false },
+] });
+check('a tray menu opens over the notification centre',
+  trayMenuEl.hidden === false && notificationCentreEl.hidden === false);
 docFire('keydown', { key: 'Escape', repeat: true });
 check('an auto-repeat Escape closes nothing',
-  notificationCentreEl.hidden === false && settingsEl.hidden === false);
+  trayMenuEl.hidden === false && notificationCentreEl.hidden === false);
 docFire('keydown', { key: 'Escape' });
 check('a real Escape closes only the topmost surface',
-  notificationCentreEl.hidden === true && settingsEl.hidden === false);
+  trayMenuEl.hidden === true && notificationCentreEl.hidden === false);
 docFire('keydown', { key: 'Escape' });
 check('and the next Escape closes the surface underneath',
-  settingsEl.hidden === true);
+  notificationCentreEl.hidden === true);
 
 /* --- previous window closed while a picker is open ----------------------- */
 const L2 = 91;
@@ -715,26 +707,28 @@ emit({ type: 'screencast.pick.done', id: 8 });
 check('the matching done closes and empties the chooser',
   screencastEl.hidden === true && screencastEl.children.length === 0);
 
-/* --- screencast.js ANR dialog: keyboard trap and Escape=Wait ------------- */
+/* --- screencast.js shortcuts picker: rendered list and done -------------- */
 emit({ type: 'view.focused', id: 90 });
 mark = sent.length;
-emit({ type: 'view.anr', id: 50, title: 'Frozen', app_id: 'frozen' });
-const anrDialog = () => anrEl.children[0];
-check('view.anr opens the not-responding dialog and asks for the keyboard',
-  anrEl.hidden === false && sent.slice(mark).some((m) => m.type === 'shell.focus'));
-check('with the safe Wait row highlighted first',
-  here(stops(anrDialog())) === 0 && stops(anrDialog()).length === 2);
-key(anrDialog(), 'Tab');
-check('Tab moves through the two choices and is trapped there',
-  here(stops(anrDialog())) === 1
-  && anrDialog().listeners.keydown?.length === 1);
-key(anrDialog(), 'Tab');
-check('and wraps back to Wait', here(stops(anrDialog())) === 0);
-mark = sent.length;
-key(anrDialog(), 'Escape');
-check('Escape answers Wait and takes the ANR dialog down',
-  anrEl.hidden === true && sent.slice(mark).some((m) =>
-    m.type === 'view.anr_resolve' && m.id === 50 && m.action === 'wait'));
+emit({ type: 'shortcuts.pick', id: 9, app: 'Editor', shortcuts: [
+  { trigger: 'Ctrl+Shift+P', description: 'Command palette' },
+  { trigger: 'Ctrl+K', description: '' },
+] });
+const shortcutsDialog = () => screencastEl.children[0];
+const shortcutRows = () => (shortcutsDialog()?.querySelector('.screencast-list')?.children ?? [])
+  .filter((el) => el._classes.has('screencast-source'));
+check('shortcuts.pick opens the chooser with one row per requested chord',
+  screencastEl.hidden === false && shortcutRows().length === 2);
+check('and renders each chord with its reason, or a fallback when absent',
+  shortcutRows()[0].children[0].textContent === 'Ctrl+Shift+P'
+  && shortcutRows()[0].children[1].textContent === 'Command palette'
+  && shortcutRows()[1].children[0].textContent === 'Ctrl+K'
+  && shortcutRows()[1].children[1].textContent === 'no reason given');
+check('with the dialog focused for the compositor-owned Enter and Escape',
+  document.activeElement === shortcutsDialog());
+emit({ type: 'shortcuts.pick.done', id: 9 });
+check('shortcuts.pick.done closes and empties the chooser',
+  screencastEl.hidden === true && screencastEl.children.length === 0);
 
 console.log(`\n${failures === 0 ? 'PASS' : `FAIL (${failures})`}`);
 process.exit(failures === 0 ? 0 : 1);

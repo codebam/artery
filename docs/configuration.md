@@ -253,8 +253,8 @@ typo there should be a message rather than a session on the wrong card.
 `config.wallpaper_options`, `config.extensions` and `output.configure`
 change the
 compositor's copy of the configuration and re-announce it, without touching
-any file. That is the tier a wallpaper cycler runs on, and the tier the
-settings panel runs on: a value applies the moment it is set and is gone at
+any file. That is the tier a wallpaper cycler runs on, and the tier a custom
+shell's controls run on: a value applies the moment it is set and is gone at
 the next restart, which is exactly what "let me try this" means — unless
 `config.save` is sent, which writes the effective value (including the whole
 `extensions` policy) into the overlay below. `docs/ipc.md`
@@ -266,7 +266,7 @@ one yet are listed there by name.
 (`~/.config/artery/settings.json`, or `~/.config/viewport/settings.json` when
 the legacy fallback is in use), written only by `config.save`. It holds whatever the runtime tier was last
 asked for, and it is applied *over* the bootstrap file at every start and every
-reload. This is what makes a change from the settings panel stick. The saved
+reload. This is what makes a runtime change stick. The saved
 `extensions` block is the effective policy (`enabled`, `hot_reload`, `enable`,
 `disable`); it never carries `dirs`, which stays in the bootstrap file.
 
@@ -287,33 +287,12 @@ that were set, and deleting it (or one line out of it) puts the config file
 back in charge. The command line still beats both: a flag is the most
 deliberate thing there is.
 
-### The settings panel
+### Runtime settings
 
-`Mod4+Shift+comma` opens it. It covers dark mode, the wallpaper and its
-fitting, the gaps, the window border, and each monitor's mode, scale and
-rotation. Multiple monitors can be arranged horizontally or vertically in
-their published order. Every control sends the runtime setter for what it
-changes, so the desktop is already that shape while you are looking at it;
-**Save** sends `config.save` and writes the lot into `settings.json`.
+The built-in settings panel is no longer shipped. Every runtime setter above
+remains available on the control socket for `artery msg` to send, and
+`config.save` writes the effective runtime values into `settings.json`.
 
-Where a display reports sane physical dimensions, the panel recommends a
-scale from its current mode and pixel density. It rejects missing or implausible
-EDID dimensions, rounds to quarter steps, and clamps the answer to the same
-1-2 range as the manual scale buttons. The recommendation is an explicit
-button, not an automatic change.
-
-A display change raises a Keep-or-Revert bar, because the compositor puts the
-monitors back after twelve seconds unless something says the screen came back —
-see [ipc.md](ipc.md). Doing nothing is the same as Revert, which is the point.
-
-What the panel does not do: arbitrary monitor placement, turn one off, mirror
-one, or edit keybindings, window rules or bar widgets. Those are the config
-file's, and two of them are the config file's for a reason —
-`output.configure` can turn a screen off and the shell is never told a disabled
-output exists, so a panel offering the switch could not offer the way back.
-
-The panel is `data/shell/settings.js`; a custom shell is free not to have one,
-and everything it sends is on the socket for `viewport msg` to send instead.
 Neither deadline fires while something is holding the screen awake, and
 holding it is not only Wayland's `idle-inhibit`: `org.freedesktop.ScreenSaver`
 and the inhibit portal are answered too, which between them is what a browser
@@ -394,14 +373,11 @@ What locking means is one setting, `idle.lock_command`, and it has two answers.
 Set, it is the program to run — `swaylock -f`, or anything else that speaks
 `ext-session-lock-v1` — and the compositor's part is being a correct server for
 it, exactly as before. Unset, which is the default, the shell draws the lock
-screen itself: a clock on every monitor, a password box on the one you are
-looking at, and a button that raises the on-screen keyboard, so a machine with
-a touch screen and no keyboard can get back in. That last part is why it
-exists — a locker in another process cannot reach `data/shell/osk.js`, so a
-touch-only desk could lock and then had no way to type a password at all.
-Setting the key back to a command is the way out of the built-in screen, and
-the empty string is not a command: `"lock_command": ""` reads as "no locker",
-so it means the built-in screen rather than a shell started to run nothing.
+screen itself: a clock on every monitor and a password box on the one you are
+looking at. Setting the key back to a command is the way out of the built-in
+screen, and the empty string is not a command: `"lock_command": ""` reads as
+"no locker", so it means the built-in screen rather than a shell started to
+run nothing.
 
 `lock_transparent` draws the built-in lock screen as a translucent scrim over
 the wallpaper instead of an opaque cover, so the desk shows through it while
@@ -709,9 +685,6 @@ empty, which on an OLED panel is two fewer things sitting in fixed pixels.
 | `Mod4+Shift+v` | the clipboard history |
 | `Mod4+Shift+m` | the notification centre |
 | `Mod4+Shift+i` | toggle notification popup do-not-disturb |
-| `Mod4+Shift+n` / `Mod4+Shift+t` | the Wi-Fi picker / the Bluetooth picker |
-| `Mod4+Shift+k` | the on-screen keyboard, which otherwise comes up on its own |
-| `Mod4+Shift+comma` | the settings panel |
 | `Mod4+f` | fullscreen |
 | `Mod4+m` | maximize while keeping bar, gaps, and border |
 | `Mod4+a` | focus the parent container |
@@ -720,7 +693,6 @@ empty, which on an OLED panel is two fewer things sitting in fixed pixels.
 | `Mod4+w` / `Mod4+s` | tabbed / stacked containers |
 | `Mod4+e` | flip the focused container's layout |
 | `Mod4+n` | toggle the bar |
-| `Mod4+o` | the overview of open windows |
 | `Mod4+grave` | back to the previous workspace |
 | `Mod4+Shift+Return` | give the keyboard to the wallpaper terminal, and take it back |
 | `Mod4+Shift+x` | lock: `idle.lock_command` if one is set, the shell's own lock screen if not |
@@ -931,9 +903,9 @@ turns on by default and other distributions spell as installing
 detail and the evidence behind each verdict.
 
 Every surface the shell can put on screen — the launcher, the clipboard
-history, the notification centre, the power menu, a tray item's menu, the two
-radio pickers — can be steered and finished with the keyboard alone: arrows to
-choose, Enter to act, Delete where a row can be forgotten, Escape to dismiss.
+history, the notification centre and a tray item's menu — can be steered and
+finished with the keyboard alone: arrows to choose, Enter to act, Delete where
+a row can be forgotten, Escape to dismiss.
 See [`data/shell/shell.md`](../data/shell/shell.md).
 
 ## The keyboard
@@ -1031,9 +1003,9 @@ or on the command line, which wins over the file:
 $ viewport --wallpaper ~/Pictures/wall.png --wallpaper-mode fit
 ```
 
-or at runtime, over the control socket, which is what a wallpaper cycler uses
-and what the settings panel's own picture field sends — no config reload,
-nothing written to disk until a `config.save`:
+or at runtime, over the control socket, which is what a wallpaper cycler or a
+custom shell's controls use — no config reload, nothing written to disk until
+a `config.save`:
 
 ```console
 $ viewport msg -t config.wallpaper --path ~/Pictures/other.png
@@ -1235,17 +1207,17 @@ namespace, over D-Bus through xdg-desktop-portal — and with nothing answering
 they all default to light.
 
 `"dark_mode": false` is what the session starts on; absent is dark, which is
-what the shell is drawn for. `Mod4+Shift+d` flips it at runtime, and so does
-the settings panel's switch — over the socket as `config.dark_mode`, which
-names the state rather than flipping it, because a switch pressed twice has to
-end up where it says it is:
+what the shell is drawn for. `Mod4+Shift+d` flips it at runtime, and a custom
+shell can set it over the socket as `config.dark_mode`, which names the state
+rather than flipping it, because a control pressed twice has to end up where it
+says it is:
 
 ```sh
 viewport msg -t config.dark_mode --enabled false
 viewport msg -t config.dark_mode              # absent toggles
 ```
 
-All three end in the same call, and the portal signals the change every time,
+All of them end in the same call, and the portal signals the change every time,
 so applications already running follow it. It changes nothing the shell draws:
 the desktop's own palette is dark, and this is the answer given to Firefox,
 GTK and Qt.
@@ -1554,9 +1526,8 @@ the explicit options and win when both are present. Either way they land on
 change takes effect on the next reload.
 
 **At runtime.** `config.gaps` on the control socket sets the gaps without
-touching the file on disk — for a keybinding, for trying values before editing
-the config, and for the settings panel's own two boxes, which send exactly
-this:
+touching the file on disk — for a keybinding or for trying values before
+editing the config:
 
 ```sh
 viewport msg -t config.gaps --inner 8 --outer 0 --smart false
@@ -1789,8 +1760,8 @@ root rather than from `windows`; absent is a fifth of a second, and
 ```
 
 **At runtime.** `config.motion` on the control socket sets the block
-without touching the file — a wallpaper cycler's cousin for animation, and
-what the settings panel sends:
+without touching the file — a wallpaper cycler's cousin for animation, or a
+custom shell's controls:
 
 ```sh
 viewport msg -t config.motion --duration 120 --ease linear
@@ -2122,11 +2093,9 @@ that moved and a bar that did not until the next two-second tick.
   takes it down; `shell calendar` is the same thing from a key, for a desk
   with no pointer on the bar. See the next section for what the clock says and
   how to change it.
-- **`net`** — the other built-in module that is not read-only: clicking it
-  opens the Wi-Fi picker, the same one `Mod4+Shift+n` opens. Its tooltip names the
-  network in use once the picker has been opened at least once — before that
-  the compositor has not spoken to NetworkManager at all, so there is nothing
-  truthful to say.
+- **`net`** — read-only network RX/TX telemetry from `status.update`; the
+  Wi-Fi picker it used to open is gone. Its tooltip is the plain label
+  `network`.
 
 The other built-in modules (a bare string in `bar_items`) carry none of this —
 they are read-only. The workspace pills and the taskbar are: clicking a number
@@ -2618,113 +2587,16 @@ viewport msg -t config.clipboard_history --limit 50
 
 ## Wi-Fi and Bluetooth
 
-`Mod4+Shift+n` opens the Wi-Fi picker and `Mod4+Shift+t` the Bluetooth one;
-clicking the bar's `net` module opens the first as well. Both are drawn by the
-shell — so they are styled by the stylesheet already open in the editor, like
-the notifications — and both are answered by the compositor, because the page
-has no bus and NetworkManager and BlueZ are both on it.
-
-There is nothing to configure and no daemon to add. Whatever already manages
-the machine's networking is what these talk to: a network joined here is a
-NetworkManager connection that `nmcli` and every other applet can see, and the
-passphrase goes into NetworkManager's own secret store rather than anywhere in
-this compositor.
-
-Neither radio is touched until a picker is opened. Reading the access point
-list is several bus round trips per access point and a scan is the radio
-transmitting, so the compositor connects to NetworkManager on the first press
-and stops reading the moment the picker closes; the Bluetooth picker starts a
-discovery when it opens and stops it when it closes. A picker left open is a
-radio left scanning, which is why a click anywhere else takes both down.
-
-In the Wi-Fi picker, a row is a network rather than an access point — a mesh
-publishing one name from three radios is one row — and clicking it does the
-obvious thing: leave the one in use, join one that is already saved or open,
-ask for a passphrase for one that is neither. The passphrase box is a real
-text field, and the shell asks the compositor for the keyboard while it is up
-(`shell.focus`) and hands it back to the window that had it afterwards. An
-enterprise network is named as one and not offered a box: it wants a
-certificate and an identity, which is `nmcli` work.
-
-In the Bluetooth picker, tapping a device connects it — pairing and trusting
-first when it has never been paired, so it comes back on its own next time —
-and tapping a connected one disconnects it. The ✕ on a paired device forgets
-it, which is the way out of a pairing that went wrong.
-
-Pairing needs an agent, which is the piece `bluetoothctl` makes you type
-`agent on` for. The compositor registers one the first time something is
-paired, with the `NoInputNoOutput` capability — there is no dialog here to
-show a six-digit code in — which is the mode every headset, mouse and speaker
-uses. It is deliberately *not* made the session's default agent: that would
-also answer incoming pairing requests, and answering those automatically is
-how a stranger pairs with your laptop. A device that insists on a displayed
-code cannot be paired from here; BlueZ says so and the picker shows what it
-said.
-
-It answers one question beyond pairing: whether a device that is already
-paired may use a profile it is connecting — a headset reaching for audio, a
-keyboard for its HID host. BlueZ asks its agent about that for every paired
-device it does not already treat as trusted, and a refusal drops the profile,
-so the answer is yes for anything BlueZ holds a bond for, including a device
-paired in an earlier session. The pairing is the consent; a device that never
-paired is still refused.
+The reference shell no longer ships the Wi-Fi or Bluetooth pickers, and binds
+no default chord to either one. NetworkManager and BlueZ support remains in the
+compositor, with the `network.*` and `bluetooth.*` IPC available to a custom
+shell.
 
 ## The on-screen keyboard
 
-It is always available, the way the clipboard picker and the two radios above
-are — `Mod4+Shift+k` raises and lowers it by hand regardless of anything
-below, for a desk that has a keyboard already and wants to test it, or to type
-into something that never asked. What `"osk"` in the config file controls is
-only whether it also comes up *on its own*, when the focused client enables a
-`zwp_text_input_v3` — the protocol's own way of saying a text field wants
-typing into — and goes back down when that stops being true.
-
-* `"auto"`, the default, does that, but only once the seat has actually seen a
-  touch device: a desk with just a keyboard and a mouse never has, so on one
-  of those it behaves exactly like `"manual"` below without a config file
-  having to say so. This is what a touch panel wants and a desktop with a
-  hardware keyboard does not, without either one having to name itself —
-  raising a keyboard nobody asked for on top of whatever is being typed into
-  with a real one is the problem this exists to avoid.
-* `"manual"` never raises it on its own; `Mod4+Shift+k` is the only way it
-  comes up. For a desk that would rather decide every time, or that hits the
-  rare window a hardware keyboard cannot reach at all — a login prompt drawn
-  before the session's own input method exists, say.
-* `"off"` does neither. `Mod4+Shift+k` is bound to nothing else while this is
-  set, so pressing it does exactly nothing — a deliberate consequence of
-  asking for the keyboard gone entirely, not a chord left unfinished. Changing
-  the setting takes effect immediately on a reload, including hiding a
-  keyboard that was already pinned open by hand.
-
-It types by pressing keys, not by handing text to the client directly. This
-compositor has both paths wired up — a fork of smithay's
-`zwp_text_input_v3`/`zwp_input_method_v2` machinery, with an escape hatch that
-lets the compositor stand in for a real input method, and `inject_keysym`,
-the same call remote-desktop keyboard injection already goes through — and it
-uses the second. `commit_string` only reaches a client that has bound
-text-input and enabled it, which every toolkit does for a real text field but
-a terminal emulator or a login prompt typically does not, so a keyboard that
-only worked that way would go silent on exactly the desks that most need one.
-Key presses reach anything with a keyboard, the ordinary way. See the doc
-comment on `Request::OskKey` in `crates/viewport-ipc/src/request.rs` for the
-whole of that reasoning, including how Shift and Caps Lock are made to work
-over a path that can only press keys rather than glyphs.
-
-Held keys repeat the way a hardware key does — the seat's own repeat, from
-`repeat_rate` and `repeat_delay` above, and nothing timed by the keyboard
-itself — because a tap is `pressed: true` immediately followed by
-`pressed: false`, and a key held down is `true` once and `false` on release,
-exactly like a real one.
-
-**At runtime.** `config.osk` sets the raising policy — `auto`, `manual` or
-`off` — with effect right away, including dropping a keyboard pinned open
-by hand:
-
-```sh
-viewport msg -t config.osk --mode off
-```
-
-Anything else is refused.
+The reference shell no longer ships an on-screen keyboard, and no default chord
+raises one. The compositor's `config.osk` setter and `osk.key` IPC remain for a
+custom shell; see [ipc.md](ipc.md).
 
 ## Layer-surface rules
 
@@ -3460,8 +3332,8 @@ The `outputs` block is keyed by connector name — `DP-1`, `HDMI-A-1`, what
 
 The older global `adaptive_sync` boolean remains supported. `false` is the
 default `off`, `true` is `always`, and an output's `vrr` overrides that default.
-The settings panel exposes physical heads, including disabled and mirror sinks,
-while desktops and workspaces are created only for independent/source heads.
+Physical heads, including disabled and mirror sinks, are exposed even though
+desktops and workspaces are created only for independent/source heads.
 
 ### Automatic HDR
 
@@ -3572,8 +3444,8 @@ which is what `wlr-randr` and a settings app's display panel use — and the las
 of those wins, so moving a monitor with any of them is not undone by the next
 unplug. This block is applied after the restore, so a position written here
 still has the final say — and `settings.json`'s copy of it is applied after
-*that*, so a monitor arranged from the settings panel and saved is the last
-word of all. A save writes an `outputs` entry only for the monitors something
+*that*, so a monitor arrangement saved with `config.save` is the last word of
+all. A save writes an `outputs` entry only for the monitors something
 has actually configured this session; saving every head would freeze whatever
 mode the backend picked for a screen nobody has an opinion about, and would
 leave this block permanently shadowed by an overlay that only restates it. A mode is only restored if the display advertises it,
