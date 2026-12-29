@@ -4497,9 +4497,10 @@ priv fn finish_screencast_start(
         mut rt, req_path, sess_path, dest, serial, src, st, cs.cursor_mode,
         cs.app_id, persist_mode, token, how, now_ms,
     )
-    // Probe readiness immediately once; an already-ready node completes now,
-    // otherwise the main loop drives the pending entry until deadline.
-    poll_screencast_pending_starts(mut rt, mut state, now_ms)
+    // Defer readiness evaluation to the main loop's fresh-time pending-start
+    // pass. It samples observation time after probing node readiness, so an
+    // already-ready node completes in this same loop turn while an expired
+    // older entry is never accepted using this pre-enqueue timestamp.
 }
 
 priv fn complete_screencast_start(
@@ -4702,6 +4703,11 @@ priv fn finish_pending_start_entry(
     }
 }
 
+/// Deterministic explicit-clock driver for pending startup, intended for
+/// fake-clock tests. Production readiness evaluation happens in the main loop
+/// through `poll_screencast_pending_starts_now`, which samples observation time
+/// after probing node readiness; post-enqueue handlers defer to that pass
+/// instead of sweeping the queue with a pre-enqueue timestamp.
 /// Drive bounded pending startup: non-blocking node-readiness checks against a
 /// monotonic deadline, cancelled on lock. Unrelated compositor work keeps
 /// running between ticks; each terminal transition drops the handle once.
@@ -4806,7 +4812,8 @@ priv fn finish_consent_pick(
                     let _ = enqueue_pending_remote_consent_start(
                         mut rt, pk, user_devices, clip_allowed, src, st, cm, now_ms,
                     )
-                    poll_screencast_pending_starts(mut rt, mut state, now_ms)
+                    // Defer to the main loop's fresh-time pending-start pass,
+                    // never a whole-queue sweep with this pre-enqueue timestamp.
                     return
                 }
                 artery.sys.log_err("screencast: failed to create PipeWire stream for ${src.target_name}")
@@ -11442,6 +11449,104 @@ test "screencast pending start production clock pre-deadline readiness succeeds 
         poll_screencast_pending_starts_now(mut rt, mut state)
         assert rt.dbus_state.pending_start_completions == 1u64
         assert rt.dbus_state.pending_start_cleanups == 0u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert state.ipc.clients[0].tx_buf.len() == tx_after_first
+
+        cleanup_streams(mut rt)
+        cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
+}
+
+test "screencast pending start overlapping second Start uses observation time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys, artery.services.ArteryPwSys, std.mem.Arena, std.sys.Clock.Test } {
+        let rt = test_new_artery_runtime("wayland-pending-overlap-test", "Pending Overlap Output")?
+        let state = artery.state.ArteryState.new(1920u32, 1080u32)
+        state.ipc.clients.push(artery.ipc.server.IpcClient { id: 1u64, fd: -1i32 })
+        let sender = ":1.56"
+        rt.dbus_state.cast_sessions.insert("/sess/pending_overlap_a", CastSession {
+            path: "/sess/pending_overlap_a", app_id: "org.test.A", owner: sender.clone(),
+        })
+        rt.dbus_state.cast_sessions.insert("/sess/pending_overlap_b", CastSession {
+            path: "/sess/pending_overlap_b", app_id: "org.test.B", owner: sender.clone(),
+        })
+
+        // A starts at 1000ms (deadline 1500ms) and stays pending with node 0.
+        std.sys.Clock.Test.advance(std.time.millis(1000i64))
+        let start_a = std.sys.Clock.now() / 1_000_000u64
+        assert start_a == 1000u64
+        pending_start_seed(mut rt, "/sess/pending_overlap_a", "/req/pending_overlap_a", sender.clone(), 880u32, 0u32, start_a)
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_screencast_starts[0].deadline_ms == 1500u64
+        assert rt.dbus_state.pending_start_cleanups == 0u64
+
+        // B samples its start time at 1499ms; both production post-enqueue
+        // callers defer probing to the main loop's fresh-time pass, so the
+        // runtime is preempted before that pass observes node readiness.
+        std.sys.Clock.Test.advance(std.time.millis(499i64))
+        let start_b = std.sys.Clock.now() / 1_000_000u64
+        assert start_b == 1499u64
+        pending_start_seed(mut rt, "/sess/pending_overlap_b", "/req/pending_overlap_b", sender, 881u32, 0u32, start_b)
+        assert rt.dbus_state.pending_screencast_starts.len() == 2u64
+        std.sys.Clock.Test.advance(std.time.millis(4i64))
+        let observed_ms = std.sys.Clock.now() / 1_000_000u64
+        assert observed_ms == 1503u64
+        // A's node first becomes ready at 1503ms, after A's 1500ms deadline.
+        rt.dbus_state.pending_screencast_starts[0].stream.node_id = 56u32
+
+        // The main loop's observation-time pass sees A's late node against
+        // observation time: A times out once instead of publishing a stale
+        // success, and B stays pending against its own 1999ms deadline.
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_screencast_starts.len() == 1u64
+        assert rt.dbus_state.pending_screencast_starts[0].sess_path == "/sess/pending_overlap_b"
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 0u64
+        assert rt.dbus_state.pw_streams.is_empty()
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_overlap_a") is .Some(cs_a) {
+            assert !cs_a.started
+        } else {
+            assert false
+        }
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_overlap_b") is .Some(cs_b) {
+            assert !cs_b.started
+        } else {
+            assert false
+        }
+        let delivered_a = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert !delivered_a.contains("\"type\":\"screencast.active\",\"active\":true")
+        assert state.ipc.clients[0].tx_buf.is_empty()
+
+        // B becomes ready at 1503ms, 4ms after its own start.
+        rt.dbus_state.pending_screencast_starts[0].stream.node_id = 43u32
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 1u64
+        assert rt.dbus_state.pw_streams.len() == 1u64
+        assert rt.dbus_state.pw_streams[0].node_id == 43u32
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_overlap_b") is .Some(cs_b_done) {
+            assert cs_b_done.started
+        } else {
+            assert false
+        }
+        if rt.dbus_state.cast_sessions.get_view("/sess/pending_overlap_a") is .Some(cs_a_still) {
+            assert !cs_a_still.started
+        } else {
+            assert false
+        }
+        let delivered = std.text.from_utf8_lossy(state.ipc.clients[0].tx_buf.view_of())
+        assert delivered.contains("\"type\":\"screencast.active\",\"active\":true")
+        let tx_after_first = state.ipc.clients[0].tx_buf.len()
+
+        // Trailing fresh-time ticks cannot revive A or complete B twice.
+        std.sys.Clock.Test.advance(std.time.millis(100i64))
+        poll_screencast_pending_starts_now(mut rt, mut state)
+        assert rt.dbus_state.pending_screencast_starts.is_empty()
+        assert rt.dbus_state.pending_start_cleanups == 1u64
+        assert rt.dbus_state.pending_start_completions == 1u64
         assert rt.dbus_state.pw_streams.len() == 1u64
         assert state.ipc.clients[0].tx_buf.len() == tx_after_first
 
