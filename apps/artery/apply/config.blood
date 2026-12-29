@@ -63,6 +63,29 @@ priv fn add_or_replace_bind(mut list: Vec<artery.input.binding.Binding>, chord: 
 
 /// Apply a loaded `ConfigFile` onto live `ArteryState` (marks `auto_hdr_pending` and `needs_render`).
 pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.ConfigFile) {
+    // Keyboard fields are merged with the previously applied block so a
+    // partial reload changes only the fields it names, and an omitted block
+    // leaves the seat's keymap settings untouched.
+    let merged_kb = state.config.keyboard.clone()
+    if cfg.keyboard.layout is .Some(v) { merged_kb.layout = .Some(v.clone()) }
+    if cfg.keyboard.variant is .Some(v) { merged_kb.variant = .Some(v.clone()) }
+    if cfg.keyboard.options is .Some(v) { merged_kb.options = .Some(v.clone()) }
+    if cfg.keyboard.rules is .Some(v) { merged_kb.rules = .Some(v.clone()) }
+    if cfg.keyboard.model is .Some(v) { merged_kb.model = .Some(v.clone()) }
+    if cfg.keyboard.repeat_rate is .Some(v) {
+        if v > 0i32 { merged_kb.repeat_rate = .Some(v) }
+    }
+    if cfg.keyboard.repeat_delay is .Some(v) {
+        if v > 0i32 { merged_kb.repeat_delay = .Some(v) }
+    }
+    if cfg.keyboard.numlock_by_default is .Some(v) { merged_kb.numlock_by_default = .Some(v) }
+    let keyboard_dirty = cfg.keyboard.layout.is_some()
+        || cfg.keyboard.variant.is_some()
+        || cfg.keyboard.options.is_some()
+        || cfg.keyboard.rules.is_some()
+        || cfg.keyboard.model.is_some()
+        || (cfg.keyboard.repeat_rate is .Some(v) && v > 0i32)
+        || (cfg.keyboard.repeat_delay is .Some(v) && v > 0i32)
     if cfg.layout is .Some(l) {
         state.active_layout = l.clone()
     }
@@ -206,6 +229,24 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
     }
     state.input.bindings = move binds
     state.config = cfg.clone()
+    state.config.keyboard = merged_kb
+    let merged = state.config.keyboard.clone()
+    if merged.layout is .Some(v) { state.input_config.xkb_layout = .Some(v.clone()) }
+    if merged.variant is .Some(v) { state.input_config.xkb_variant = .Some(v.clone()) }
+    if merged.options is .Some(v) { state.input_config.xkb_options = .Some(v.clone()) }
+    if merged.rules is .Some(v) { state.input_config.xkb_rules = .Some(v.clone()) }
+    if merged.model is .Some(v) { state.input_config.xkb_model = .Some(v.clone()) }
+    if merged.repeat_rate is .Some(v) {
+        if v > 0i32 { state.input_config.repeat_rate = .Some(v) }
+    }
+    if merged.repeat_delay is .Some(v) {
+        if v > 0i32 { state.input_config.repeat_delay = .Some(v) }
+    }
+    if keyboard_dirty {
+        state.pending_keyboard_config_dirty = true
+        state.pending_keyboard_config_client = 0u64
+        state.pending_keyboard_config_context = ""
+    }
     state.needs_render = true
 }
 
@@ -268,6 +309,23 @@ priv fn opt_bounded_i64(cur: std.json.Cursor, key: str, lo: i64, hi: i64) -> Res
                 return .Err(true)
             }
             .Ok(.Some(v))
+        }
+    }
+}
+
+/// Read an optional string field, distinguishing absent from wrong-typed or
+/// control-byte/NUL-bearing values so `config.keyboard` can refuse the whole
+/// request without partially applying it.
+priv fn opt_keyboard_str(cur: std.json.Cursor, key: str) -> Result<Option<str>, bool> {
+    let field_opt = cur.opt_field(key) catch { std.json.Bad { .. } => return .Err(true) }
+    match field_opt {
+        .None => .Ok(.None),
+        .Some(f) => {
+            let s = f.as_str() catch { std.json.Bad { .. } => return .Err(true) }
+            if !artery.config.valid_xkb_string(s) {
+                return .Err(true)
+            }
+            .Ok(.Some(s.clone()))
         }
     }
 }
@@ -345,6 +403,7 @@ priv fn live_config_event_key(key: str) -> bool {
         || key == "wallpaper_mode"
         || key == "wallpaper_extensions"
         || key == "binds"
+        || key == "keyboard"
 }
 
 /// Format the full `config` event JSON carried by `config.query` and `view.query`.
@@ -427,6 +486,30 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
         binds.push(BindJson { chord: pair.0.clone(), action: pair.1.clone() })
     }
     w.field("binds", binds)
+    // Current effective seat keyboard settings, mirroring the `keyboard`
+    // block shape carried by `Config` snapshots.
+    let live_kb = state.config.keyboard.clone()
+    let live_ic = state.input_config.clone()
+    let show_layout = live_kb.layout.is_some() || live_ic.xkb_layout.is_some()
+    let show_variant = live_kb.variant.is_some() || live_ic.xkb_variant.is_some()
+    let show_options = live_kb.options.is_some() || live_ic.xkb_options.is_some()
+    let show_rules = live_kb.rules.is_some() || live_ic.xkb_rules.is_some()
+    let show_model = live_kb.model.is_some() || live_ic.xkb_model.is_some()
+    let show_rate = live_kb.repeat_rate.is_some() || live_ic.repeat_rate.is_some()
+    let show_delay = live_kb.repeat_delay.is_some() || live_ic.repeat_delay.is_some()
+    if show_layout || show_variant || show_options || show_rules || show_model || show_rate || show_delay {
+        let eff = state.effective_xkb_config()
+        w.key("keyboard")
+        w.begin_object()
+        if show_layout { w.field_str("layout", eff.layout) }
+        if show_variant { w.field_str("variant", eff.variant) }
+        if show_options { w.field_str("options", eff.options) }
+        if show_rules { w.field_str("rules", eff.rules) }
+        if show_model { w.field_str("model", eff.model) }
+        if show_rate { w.field_i64("repeat_rate", state.effective_repeat_rate().to_i64()) }
+        if show_delay { w.field_i64("repeat_delay", state.effective_repeat_delay().to_i64()) }
+        w.end_object()
+    }
     w.end_object()
     compact_json_single_line(w.finish())
 }
@@ -741,6 +824,100 @@ pub fn dispatch(
                 state.config.idle.dim_floor = .Some(df)
             }
         }
+        "config.keyboard" => {
+            // Parse every provided field before touching state so an invalid
+            // value refuses the whole change (leaving the working keymap and
+            // repeat settings untouched).
+            let layout_v = match opt_keyboard_str(cur, "layout") {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.keyboard", "config.keyboard: layout must be a string without control bytes")
+                    return
+                }
+            }
+            let variant_v = match opt_keyboard_str(cur, "variant") {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.keyboard", "config.keyboard: variant must be a string without control bytes")
+                    return
+                }
+            }
+            let options_v = match opt_keyboard_str(cur, "options") {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.keyboard", "config.keyboard: options must be a string without control bytes")
+                    return
+                }
+            }
+            let rules_v = match opt_keyboard_str(cur, "rules") {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.keyboard", "config.keyboard: rules must be a string without control bytes")
+                    return
+                }
+            }
+            let model_v = match opt_keyboard_str(cur, "model") {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.keyboard", "config.keyboard: model must be a string without control bytes")
+                    return
+                }
+            }
+            let rate_v = match opt_bounded_i64(cur, "repeat_rate", 1, MAX_I32_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.keyboard", "config.keyboard: repeat_rate must be an integer between 1 and 2147483647")
+                    return
+                }
+            }
+            let delay_v = match opt_bounded_i64(cur, "repeat_delay", 1, MAX_I32_VALUE) {
+                .Ok(v) => v
+                .Err(_) => {
+                    send_err(mut state, client_id, "config.keyboard", "config.keyboard: repeat_delay must be an integer between 1 and 2147483647")
+                    return
+                }
+            }
+            let any_field = layout_v is .Some(_) || variant_v is .Some(_) || options_v is .Some(_)
+                || rules_v is .Some(_) || model_v is .Some(_)
+                || rate_v is .Some(_) || delay_v is .Some(_)
+            if !any_field {
+                return
+            }
+            if layout_v is .Some(s) {
+                state.input_config.xkb_layout = .Some(s.clone())
+                state.config.keyboard.layout = .Some(s)
+            }
+            if variant_v is .Some(s) {
+                state.input_config.xkb_variant = .Some(s.clone())
+                state.config.keyboard.variant = .Some(s)
+            }
+            if options_v is .Some(s) {
+                state.input_config.xkb_options = .Some(s.clone())
+                state.config.keyboard.options = .Some(s)
+            }
+            if rules_v is .Some(s) {
+                state.input_config.xkb_rules = .Some(s.clone())
+                state.config.keyboard.rules = .Some(s)
+            }
+            if model_v is .Some(s) {
+                state.input_config.xkb_model = .Some(s.clone())
+                state.config.keyboard.model = .Some(s)
+            }
+            if rate_v is .Some(v) {
+                let rr = v.to_i32()
+                state.input_config.repeat_rate = .Some(rr)
+                state.config.keyboard.repeat_rate = .Some(rr)
+            }
+            if delay_v is .Some(v) {
+                let rd = v.to_i32()
+                state.input_config.repeat_delay = .Some(rd)
+                state.config.keyboard.repeat_delay = .Some(rd)
+            }
+            state.pending_keyboard_config_dirty = true
+            state.pending_keyboard_config_client = client_id
+            state.pending_keyboard_config_context = "config.keyboard"
+            state.needs_render = true
+        }
         "config.reload" => {
             // Documented stub: only flags HDR re-check and re-render; no config file re-parse here.
             state.auto_hdr_pending = true
@@ -752,8 +929,8 @@ pub fn dispatch(
             state.needs_render = true
         }
         _ => {
-            // Explicit error also covers table-exposed but unimplemented config.keyboard /
-            // config.dark_mode / config.extensions instead of silently swallowing them.
+            // Explicit error also covers table-exposed but unimplemented config.dark_mode /
+            // config.extensions instead of silently swallowing them.
             send_err(mut state, client_id, req_type, "unsupported or unknown config request: $req_type")
         }
     }
@@ -936,7 +1113,7 @@ test "compact_json_single_line escapes ASCII control bytes as RFC 8259 JSON" {
 test "unhandled and unknown config requests return error JSON" {
     provide { artery.sys.ArterySys } {
         let state = artery.state.ArteryState.new(1920, 1080)
-        for req in ["config.keyboard", "config.dark_mode", "config.extensions", "config.does_not_exist"] {
+        for req in ["config.dark_mode", "config.extensions", "config.does_not_exist"] {
             let reply = test_config_dispatch(mut state, req, "{}")
             assert reply.contains("\"type\":\"error\"")
         }

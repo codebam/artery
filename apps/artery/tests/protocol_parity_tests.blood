@@ -1212,12 +1212,30 @@ test "wtype virtual keyboard wire keymap broadcast, translation, restore, and lo
         assert saw_dc_custom
         assert rt.active_vkb_keymap_obj != 0u64
 
+        // Changing the seat keyboard config while a virtual-keyboard keymap is
+        // active must preserve the override; the new seat map returns when the
+        // override ends.
+        state.config.keyboard.layout = .Some("de")
+        assert rt.apply_keyboard_config(mut state)
+        assert rt.xkb_config.layout == "de"
+        assert rt.active_vkb_keymap_obj != 0u64
+        let (override_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 15u64, 10_500_000_000u64)
+        for ev in override_evs {
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                // While the virtual keyboard override is active, the seat keymap
+                // must not be broadcast over it.
+                assert false
+            }
+        }
+
         let _ = artery.sys.ArterySys.fd_close(wfd)
-        let (rest_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 15u64, 10_000_000_000u64)
+        let (rest_evs, _) = pump_wl_client(mut rt, mut state, tfd, 7u32, 0u32, 15u64, 11_000_000_000u64)
         let saw_restored = false
         for ev in rest_evs {
             if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP && ev.keymap_text.contains("<ESC>") && (ev.keymap_text.contains("0xff1b") || ev.keymap_text.contains("Escape")) && !ev.keymap_text.contains("<K1>") {
-                saw_restored = true
+                if ev.keymap_text.contains("German") {
+                    saw_restored = true
+                }
             }
         }
         assert saw_restored
@@ -1225,6 +1243,348 @@ test "wtype virtual keyboard wire keymap broadcast, translation, restore, and lo
         assert rt.vkb_keymaps.len() == 0u64
 
         let _ = artery.sys.ArterySys.fd_close(tfd)
+        destroy_test_runtime(move rt)
+    }
+}
+
+test "seat keyboard config wire repeat v4 only keymap refresh failure and modifiers" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        vein.xwayland.VeinXwaylandSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = new_test_runtime()?
+        let _ = artery.runtime.register_globals(rt.display, false, false, false)
+        let state = new_test_state()
+        // Start from the default seat configuration (US layout, 25/600 repeat).
+        assert rt.apply_keyboard_config(mut state)
+        assert rt.xkb_config.layout == "us"
+        assert rt.xkb_repeat_rate == 25i32
+        assert rt.xkb_repeat_delay == 600i32
+
+        // Client A: wl_seat v4 + wl_keyboard (id 7) bound to a focused surface.
+        let afds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut afds) == 0i32
+        let acid = rt.display.create_client_fd(afds[0], 0u32)
+        assert acid != 0u64
+        let afd = afds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(afd, 1i32)
+        let areq: Vec<u8> = []
+        push_u32_le(mut areq, 1u32)
+        push_u32_le(mut areq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut areq, 2u32)
+        push_wl_sync(mut areq, 3u32)
+        assert artery.sys.ArterySys.fd_write_all(afd, areq.view_of(), areq.len()) == 0i32
+        let (_, aglobals) = pump_wl_client(mut rt, mut state, afd, 0u32, 3u32, 30u64, 1_000_000_000u64)
+        let comp_name = aglobals.get_cloned("wl_compositor") ?? 0u32
+        let seat_name = aglobals.get_cloned("wl_seat") ?? 0u32
+        assert comp_name != 0u32 && seat_name != 0u32
+
+        let abind: Vec<u8> = []
+        push_wl_bind(mut abind, 2u32, comp_name, "wl_compositor", 4u32, 4u32)
+        push_wl_bind(mut abind, 2u32, seat_name, "wl_seat", 4u32, 5u32)
+        push_u32_le(mut abind, 4u32)
+        push_u32_le(mut abind, (12u32 << 16u32) | 0u32)
+        push_u32_le(mut abind, 6u32)
+        push_u32_le(mut abind, 5u32)
+        push_u32_le(mut abind, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut abind, 7u32)
+        push_wl_sync(mut abind, 8u32)
+        assert artery.sys.ArterySys.fd_write_all(afd, abind.view_of(), abind.len()) == 0i32
+        let (init_a, _) = pump_wl_client(mut rt, mut state, afd, 7u32, 8u32, 30u64, 2_000_000_000u64)
+        let init_a_keymaps = 0u64
+        let init_a_repeats = 0u64
+        let init_a_rate: i32 = 0i32
+        let init_a_delay: i32 = 0i32
+        for ev in init_a {
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                assert ev.keymap_text.contains("<ESC>")
+                init_a_keymaps += 1u64
+            }
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO && ev.body.len() >= 8u64 {
+                init_a_rate = read_u32_le(ev.body.view_of(), 0u64).to_i32()
+                init_a_delay = read_u32_le(ev.body.view_of(), 4u64).to_i32()
+                init_a_repeats += 1u64
+            }
+        }
+        assert init_a_keymaps == 1u64
+        assert init_a_repeats == 1u64
+        assert init_a_rate == 25i32
+        assert init_a_delay == 600i32
+
+        let target_surf: u64 = 0u64
+        for sk in rt.compositor.surfaces.keys_view() {
+            if rt.compositor.surfaces.get_view(sk) is .Some(st) {
+                if st.client_id == acid {
+                    target_surf = sk
+                    break
+                }
+            }
+        }
+        assert target_surf != 0u64
+        rt.focus_wl_surface(target_surf)
+        rt.display.flush()
+
+        // Client B: wl_seat v1 + wl_keyboard (id 5); repeat_info is v4+ only.
+        let bfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut bfds) == 0i32
+        let bcid = rt.display.create_client_fd(bfds[0], 0u32)
+        assert bcid != 0u64
+        let bfd = bfds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(bfd, 1i32)
+        let breq: Vec<u8> = []
+        push_u32_le(mut breq, 1u32)
+        push_u32_le(mut breq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut breq, 2u32)
+        push_wl_sync(mut breq, 3u32)
+        push_wl_bind(mut breq, 2u32, seat_name, "wl_seat", 1u32, 4u32)
+        push_u32_le(mut breq, 4u32)
+        push_u32_le(mut breq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut breq, 5u32)
+        push_wl_sync(mut breq, 6u32)
+        assert artery.sys.ArterySys.fd_write_all(bfd, breq.view_of(), breq.len()) == 0i32
+        let (init_b, _) = pump_wl_client(mut rt, mut state, bfd, 5u32, 6u32, 30u64, 3_000_000_000u64)
+        let init_b_keymaps = 0u64
+        let init_b_repeats = 0u64
+        for ev in init_b {
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                assert ev.keymap_text.contains("<ESC>")
+                init_b_keymaps += 1u64
+            }
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO {
+                init_b_repeats += 1u64
+            }
+        }
+        assert init_b_keymaps == 1u64
+        assert init_b_repeats == 0u64
+
+        // Pretend modifiers are held right before the live keymap refresh.
+        rt.last_xkb_dep = 1u32
+        rt.last_xkb_lat = 0u32
+        rt.last_xkb_lock = 0u32
+        rt.last_xkb_group = 0u32
+        rt.evdev_mods = artery.input.binding.MOD_SHIFT
+        rt.evdev_mod_keys = 1u32
+        state.input.modifiers = artery.input.binding.MOD_SHIFT
+
+        // Live change: German layout + nondefault repeat 40/250.
+        state.config.keyboard.layout = .Some("de")
+        state.config.keyboard.repeat_rate = .Some(40)
+        state.config.keyboard.repeat_delay = .Some(250)
+        state.pending_keyboard_config_dirty = true
+        assert rt.apply_keyboard_config(mut state)
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        assert rt.last_xkb_dep == 0u32
+        assert rt.evdev_mods == 0u32
+        assert state.input.modifiers == 0u32
+
+        let async_a: Vec<u8> = []
+        push_wl_sync(mut async_a, 9u32)
+        assert artery.sys.ArterySys.fd_write_all(afd, async_a.view_of(), async_a.len()) == 0i32
+        let (chg_a, _) = pump_wl_client(mut rt, mut state, afd, 7u32, 9u32, 30u64, 4_000_000_000u64)
+        let chg_a_keymaps = 0u64
+        let chg_a_repeats = 0u64
+        let chg_a_rate: i32 = 0i32
+        let chg_a_delay: i32 = 0i32
+        let chg_a_german = false
+        let chg_a_mod_events = 0u64
+        let chg_a_last_dep: u32 = 99u32
+        let chg_a_last_lat: u32 = 99u32
+        let chg_a_last_lock: u32 = 99u32
+        let chg_a_last_group: u32 = 99u32
+        for ev in chg_a {
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                chg_a_keymaps += 1u64
+                if ev.keymap_text.contains("German") && ev.keymap_text.contains("<ESC>") {
+                    chg_a_german = true
+                }
+            }
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO && ev.body.len() >= 8u64 {
+                chg_a_rate = read_u32_le(ev.body.view_of(), 0u64).to_i32()
+                chg_a_delay = read_u32_le(ev.body.view_of(), 4u64).to_i32()
+                chg_a_repeats += 1u64
+            }
+            if ev.obj_id == 7u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_MODIFIERS && ev.body.len() >= 20u64 {
+                chg_a_mod_events += 1u64
+                chg_a_last_dep = read_u32_le(ev.body.view_of(), 4u64)
+                chg_a_last_lat = read_u32_le(ev.body.view_of(), 8u64)
+                chg_a_last_lock = read_u32_le(ev.body.view_of(), 12u64)
+                chg_a_last_group = read_u32_le(ev.body.view_of(), 16u64)
+            }
+        }
+        assert chg_a_keymaps == 1u64
+        assert chg_a_german
+        assert chg_a_repeats == 1u64
+        assert chg_a_rate == 40i32
+        assert chg_a_delay == 250i32
+        assert chg_a_mod_events >= 1u64
+        assert chg_a_last_dep == 0u32
+        assert chg_a_last_lat == 0u32
+        assert chg_a_last_lock == 0u32
+        assert chg_a_last_group == 0u32
+
+        let bsync2: Vec<u8> = []
+        push_wl_sync(mut bsync2, 7u32)
+        assert artery.sys.ArterySys.fd_write_all(bfd, bsync2.view_of(), bsync2.len()) == 0i32
+        let (chg_b, _) = pump_wl_client(mut rt, mut state, bfd, 5u32, 7u32, 30u64, 5_000_000_000u64)
+        let chg_b_keymaps = 0u64
+        let chg_b_repeats = 0u64
+        let chg_b_german = false
+        let chg_b_nonempty = false
+        let chg_b_english = false
+        for ev in chg_b {
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                chg_b_keymaps += 1u64
+                if !ev.keymap_text.is_empty() {
+                    chg_b_nonempty = true
+                }
+                if ev.keymap_text.contains("English") {
+                    chg_b_english = true
+                }
+                if ev.keymap_text.contains("German") {
+                    chg_b_german = true
+                }
+            }
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO {
+                chg_b_repeats += 1u64
+            }
+        }
+        assert chg_b_keymaps == 1u64
+        assert chg_b_nonempty
+        assert !chg_b_english
+        assert chg_b_german
+        assert chg_b_repeats == 0u64
+
+        // Client C binds after the change: new keyboards get the new map/repeat.
+        let cfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut cfds) == 0i32
+        let ccid = rt.display.create_client_fd(cfds[0], 0u32)
+        assert ccid != 0u64
+        let cfd = cfds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(cfd, 1i32)
+        let creq: Vec<u8> = []
+        push_u32_le(mut creq, 1u32)
+        push_u32_le(mut creq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut creq, 2u32)
+        push_wl_sync(mut creq, 3u32)
+        push_wl_bind(mut creq, 2u32, seat_name, "wl_seat", 4u32, 4u32)
+        push_u32_le(mut creq, 4u32)
+        push_u32_le(mut creq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut creq, 5u32)
+        push_wl_sync(mut creq, 6u32)
+        assert artery.sys.ArterySys.fd_write_all(cfd, creq.view_of(), creq.len()) == 0i32
+        let (init_c, _) = pump_wl_client(mut rt, mut state, cfd, 5u32, 6u32, 30u64, 6_000_000_000u64)
+        let init_c_keymaps = 0u64
+        let init_c_repeats = 0u64
+        let init_c_rate: i32 = 0i32
+        let init_c_delay: i32 = 0i32
+        let init_c_german = false
+        for ev in init_c {
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                init_c_keymaps += 1u64
+                if ev.keymap_text.contains("German") {
+                    init_c_german = true
+                }
+            }
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO && ev.body.len() >= 8u64 {
+                init_c_rate = read_u32_le(ev.body.view_of(), 0u64).to_i32()
+                init_c_delay = read_u32_le(ev.body.view_of(), 4u64).to_i32()
+                init_c_repeats += 1u64
+            }
+        }
+        assert init_c_keymaps == 1u64
+        assert init_c_german
+        assert init_c_repeats == 1u64
+        assert init_c_rate == 40i32
+        assert init_c_delay == 250i32
+
+        // A refused keymap leaves both the map and repeat intact, with no wire churn.
+        state.config.keyboard.layout = .Some("zz_bogus_layout")
+        state.config.keyboard.repeat_rate = .Some(99)
+        state.config.keyboard.repeat_delay = .Some(50)
+        state.pending_keyboard_config_dirty = true
+        assert !rt.apply_keyboard_config(mut state)
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+
+        let async_a2: Vec<u8> = []
+        push_wl_sync(mut async_a2, 10u32)
+        assert artery.sys.ArterySys.fd_write_all(afd, async_a2.view_of(), async_a2.len()) == 0i32
+        let (fail_a, _) = pump_wl_client(mut rt, mut state, afd, 7u32, 10u32, 20u64, 7_000_000_000u64)
+        for ev in fail_a {
+            if ev.obj_id == 7u32 && (ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP || ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO) {
+                assert false
+            }
+        }
+        let bsync3: Vec<u8> = []
+        push_wl_sync(mut bsync3, 8u32)
+        assert artery.sys.ArterySys.fd_write_all(bfd, bsync3.view_of(), bsync3.len()) == 0i32
+        let (fail_b, _) = pump_wl_client(mut rt, mut state, bfd, 5u32, 8u32, 20u64, 8_000_000_000u64)
+        for ev in fail_b {
+            if ev.obj_id == 5u32 && (ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP || ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO) {
+                assert false
+            }
+        }
+
+        // Client D after the refusal still sees the last good map and repeat.
+        let dfds: [i32; 2] = [-1i32, -1i32]
+        assert artery.sys.ArterySys.socketpair(mut dfds) == 0i32
+        let dcid = rt.display.create_client_fd(dfds[0], 0u32)
+        assert dcid != 0u64
+        let dfd = dfds[1]
+        let _ = artery.sys.ArterySys.fd_set_nonblock(dfd, 1i32)
+        let dreq: Vec<u8> = []
+        push_u32_le(mut dreq, 1u32)
+        push_u32_le(mut dreq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut dreq, 2u32)
+        push_wl_sync(mut dreq, 3u32)
+        push_wl_bind(mut dreq, 2u32, seat_name, "wl_seat", 4u32, 4u32)
+        push_u32_le(mut dreq, 4u32)
+        push_u32_le(mut dreq, (12u32 << 16u32) | 1u32)
+        push_u32_le(mut dreq, 5u32)
+        push_wl_sync(mut dreq, 6u32)
+        assert artery.sys.ArterySys.fd_write_all(dfd, dreq.view_of(), dreq.len()) == 0i32
+        let (init_d, _) = pump_wl_client(mut rt, mut state, dfd, 5u32, 6u32, 30u64, 9_000_000_000u64)
+        let init_d_keymaps = 0u64
+        let init_d_repeats = 0u64
+        let init_d_rate: i32 = 0i32
+        let init_d_delay: i32 = 0i32
+        let init_d_german = false
+        for ev in init_d {
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_KEYMAP {
+                init_d_keymaps += 1u64
+                if ev.keymap_text.contains("German") {
+                    init_d_german = true
+                }
+            }
+            if ev.obj_id == 5u32 && ev.opcode == vein.proto.EV_WL_KEYBOARD_REPEAT_INFO && ev.body.len() >= 8u64 {
+                init_d_rate = read_u32_le(ev.body.view_of(), 0u64).to_i32()
+                init_d_delay = read_u32_le(ev.body.view_of(), 4u64).to_i32()
+                init_d_repeats += 1u64
+            }
+        }
+        assert init_d_keymaps == 1u64
+        assert init_d_german
+        assert init_d_repeats == 1u64
+        assert init_d_rate == 40i32
+        assert init_d_delay == 250i32
+
+        let _ = artery.sys.ArterySys.fd_close(afd)
+        let _ = artery.sys.ArterySys.fd_close(bfd)
+        let _ = artery.sys.ArterySys.fd_close(cfd)
+        let _ = artery.sys.ArterySys.fd_close(dfd)
         destroy_test_runtime(move rt)
     }
 }
