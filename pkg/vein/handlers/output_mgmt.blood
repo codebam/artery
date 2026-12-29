@@ -107,6 +107,15 @@ pub struct OutputPowerRecord {
     pub mode: u32
 }
 
+/// One `zwlr_output_power_v1.set_mode` request awaiting the driver result.
+@derive(Copy)
+pub struct PendingPowerMode {
+    pub output_id: u64
+    pub obj_id: u64
+    pub client_id: u64
+    pub on: bool
+}
+
 @derive(Copy)
 pub struct GammaControlRecord {
     pub obj_id: u64
@@ -220,7 +229,7 @@ pub struct OutputMgmtState {
     pub pending_gamma_fds: Vec<(u64, i32, u32)>
     pub pending_gamma_fd_records: Vec<PendingGammaFd>
     pub pending_gamma_resets: Vec<u64>
-    pub pending_power_modes: Vec<(u64, bool)>
+    pub pending_power_modes: Vec<PendingPowerMode>
     pub pending_output_configs: Vec<PendingOutputConfig>
     pub pending_output_requests: Vec<PendingOutputRequest>
 }
@@ -760,6 +769,61 @@ pub fn OutputMgmtState.notify_output_power_changed(
     }
 }
 
+pub fn OutputMgmtState.take_pending_power_modes(mut s: OutputMgmtState) -> Vec<PendingPowerMode> {
+    std.mem.take(mut s.pending_power_modes)
+}
+
+/// Resolve one queued `zwlr_output_power_v1.set_mode` after the backend answered.
+/// Accepted requests update the output and emit exactly one `mode`; rejected
+/// requests emit exactly one `failed`, retire the control object, and keep the
+/// prior mode and `power_on` state.
+pub fn OutputMgmtState.resolve_pending_power_mode(
+    mut s: OutputMgmtState,
+    req: PendingPowerMode,
+    accepted: bool,
+    mut space: vein.desktop.Space,
+) needs { vein.VeinSys } {
+    if accepted {
+        let mode = if req.on {
+            vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        } else {
+            vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
+        }
+        for i in 0..s.powers.len() {
+            if s.powers[i].obj_id == req.obj_id {
+                if s.powers[i].client_id == req.client_id && s.powers[i].output_id == req.output_id {
+                    s.powers[i].mode = mode
+                    vein.wl.post_event(
+                        req.obj_id,
+                        vein.proto.EV_ZWLR_OUTPUT_POWER_V1_MODE,
+                        [vein.wl.RawArg.uint(mode)],
+                        [],
+                    )
+                }
+                break
+            }
+        }
+        for j in 0..space.outputs.len() {
+            if space.outputs[j].id == req.output_id {
+                space.outputs[j].power_on = req.on
+                break
+            }
+        }
+        return
+    }
+    let keep: Vec<OutputPowerRecord> = []
+    let failed = false
+    for p in s.powers {
+        if !failed && p.obj_id == req.obj_id && p.client_id == req.client_id && p.output_id == req.output_id {
+            vein.wl.post_event(p.obj_id, vein.proto.EV_ZWLR_OUTPUT_POWER_V1_FAILED, [], [])
+            failed = true
+        } else {
+            keep.push(p)
+        }
+    }
+    s.powers = move keep
+}
+
 /// Fail and remove output power and gamma controllers bound to a removed output.
 pub fn OutputMgmtState.output_gone(mut s: OutputMgmtState, output_id: u64) needs { vein.VeinSys } {
     let keep_p: Vec<OutputPowerRecord> = []
@@ -771,6 +835,7 @@ pub fn OutputMgmtState.output_gone(mut s: OutputMgmtState, output_id: u64) needs
         }
     }
     s.powers = move keep_p
+    s.pending_power_modes.retain { p => p.output_id != output_id }
 
     let keep_g: Vec<GammaControlRecord> = []
     for g in s.gammas {
@@ -1335,6 +1400,7 @@ priv fn om_cleanup_client(mut s: OutputMgmtState, client_id: u64, mut space: vei
 
     // power controls cleanup
     s.powers.retain { p => p.client_id != client_id }
+    s.pending_power_modes.retain { p => p.client_id != client_id }
 
     // gamma controls cleanup (queue reset for active controllers)
     let keep_g: Vec<GammaControlRecord> = []
@@ -1404,6 +1470,7 @@ priv fn om_cleanup_obj(mut s: OutputMgmtState, obj_id: u64, mut space: vein.desk
 
     // power
     s.powers.retain { p => p.obj_id != obj_id }
+    s.pending_power_modes.retain { p => p.obj_id != obj_id }
 
     // gamma (queue reset if active)
     let keep_g: Vec<GammaControlRecord> = []
@@ -2043,14 +2110,14 @@ pub fn OutputMgmtState.handle_event(
                         return true
                     }
                     let enabled = mode == vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
-                    s.powers[i].mode = mode
-                    for j in 0..space.outputs.len() {
-                        if space.outputs[j].id == oid {
-                            space.outputs[j].power_on = enabled
-                        }
-                    }
-                    s.pending_power_modes.push((oid, enabled))
-                    vein.wl.post_event(r.obj_id, vein.proto.EV_ZWLR_OUTPUT_POWER_V1_MODE, [vein.wl.RawArg.uint(mode)], [])
+                    // Defer mode/power_on mutation and the wire result until the
+                    // runtime reports whether the DRM driver accepted the change.
+                    s.pending_power_modes.push(PendingPowerMode {
+                        output_id: oid,
+                        obj_id: r.obj_id,
+                        client_id: r.client_id,
+                        on: enabled,
+                    })
                     break
                 }
             }
@@ -2531,11 +2598,12 @@ test "output power rejects foreign wl_output and unowned set_mode destroy" {
         assert om.powers.len() == 1u64
         assert vein.VeinSys.wl_obj_client(pow_a) == cid_a
 
-        // Owner SET_MODE and DESTROY still work.
+        // Owner SET_MODE queues a pending request without false mode/power state; DESTROY still works.
         let _ = om.handle_event(om_sec_req_ev(cid_a, pow_a, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_POWER_V1, vein.proto.REQ_ZWLR_OUTPUT_POWER_V1_SET_MODE, [vein.wl.RawArg.uint(vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF)]), mut space)
-        assert om.powers[0].mode == vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_OFF
-        assert !space.outputs[0].power_on
+        assert om.powers[0].mode == vein.proto.ENUM_ZWLR_OUTPUT_POWER_V1_MODE_ON
+        assert space.outputs[0].power_on
         assert om.pending_power_modes.len() == 1u64
+        assert !om.pending_power_modes[0].on
         let _ = om.handle_event(om_sec_req_ev(cid_a, pow_a, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_POWER_V1, vein.proto.REQ_ZWLR_OUTPUT_POWER_V1_DESTROY, []), mut space)
         assert om.powers.is_empty()
         assert vein.VeinSys.wl_obj_client(pow_a) == 0u64
