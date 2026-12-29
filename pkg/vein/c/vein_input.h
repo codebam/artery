@@ -99,6 +99,7 @@ int32_t  vein_input_pop_event(uint64_t ctx_id, VeinRawInputEvent *out_ev);
 int32_t  vein_input_suspend(uint64_t ctx_id);
 int32_t  vein_input_resume(uint64_t ctx_id);
 int32_t  vein_input_device_name(uint64_t ctx_id, uint32_t device_id, uint8_t *out_buf, size_t cap);
+int32_t  vein_input_device_ids(uint64_t ctx_id, uint32_t device_id, uint32_t *out_vendor, uint32_t *out_product);
 int32_t  vein_input_device_config_i32(uint64_t ctx_id, uint32_t device_id, uint32_t cfg_id, int32_t val);
 int32_t  vein_input_device_config_f64(uint64_t ctx_id, uint32_t device_id, uint32_t cfg_id, double val);
 int32_t  vein_input_device_config_calib_matrix(uint64_t ctx_id, uint32_t device_id, const float *matrix6);

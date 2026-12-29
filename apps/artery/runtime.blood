@@ -244,7 +244,7 @@ pub struct ArteryRuntime {
     /// on keyboard/workspace focus switches so the destination cursor is visible
     /// without pointer motion.
     pub cursor_requests: Map<u64, artery.input.cursor.CursorRequestRecord> = Map.new()
-    pub libinput_devices: Vec<u32> = []
+    pub input_device_map: artery.state.InputDeviceMap = artery.state.InputDeviceMap.new()
     pub interactive_grab_kind: u32 = 0
     pub interactive_grab_view_id: u32 = 0
     pub interactive_grab_button: u32 = 0
@@ -4379,12 +4379,16 @@ pub fn ArteryRuntime.poll_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
             let ev = evs[i]
             let tms = (ev.time_usec / 1000u64).to_u32()
             if ev.kind == vein.backend.IN_DEVICE_ADDED {
-                if !rt.libinput_devices.contains(ev.device_id) {
-                    rt.libinput_devices.push(ev.device_id)
+                let dkey = li.device_key(ev.device_id)
+                rt.input_device_map.record_added(ev.device_id, dkey.clone())
+                if dkey.is_empty() {
+                    artery.sys.log_err("input added unknown caps=${ev.code}")
+                } else {
+                    artery.sys.log_err("input added $dkey caps=${ev.code}")
                 }
                 state.pending_input_config_dirty = true
             } else if ev.kind == vein.backend.IN_DEVICE_REMOVED {
-                rt.libinput_devices.retain { did => did != ev.device_id }
+                rt.input_device_map.record_removed(ev.device_id)
                 if rt.tablet_devices_registered.contains(ev.device_id) {
                     rt.tablet_devices_registered.retain { did => did != ev.device_id }
                     rt.handlers.input_ext.remove_tablet_device(ev.device_id.to_u64())
@@ -7282,18 +7286,32 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
             }
         }
     }
+    if state.input_warnings_pending {
+        state.input_warnings_pending = false
+        for i in 0..state.config.input_unsupported.len() {
+            artery.sys.log_err("input: ${state.config.input_unsupported[i]}")
+        }
+    }
     if state.pending_input_config_dirty {
         state.pending_input_config_dirty = false
         if rt.libinput is .Some(li) {
-            let ic = vein.backend.InputConfig.default()
-            if state.input_config.tap_to_click is .Some(v) { ic.tap_enabled = v }
-            if state.input_config.natural_scroll is .Some(v) { ic.natural_scroll = v }
-            if state.input_config.accel_speed is .Some(v) { ic.accel_speed = v }
-            if state.input_config.left_handed is .Some(v) { ic.left_handed = v }
-            if state.input_config.middle_emulation is .Some(v) { ic.middle_emulation = v }
-            if state.input_config.disable_while_typing is .Some(v) { ic.dwt_enabled = v }
-            for di in 0..rt.libinput_devices.len() {
-                li.apply_config(rt.libinput_devices[di], ic)
+            // libinput ids are reusable: resolve each device through the stable
+            // vendor:product:name key captured on device-add and merged with the
+            // wildcard/exact file profiles plus seat-level input.config fields.
+            let dids = rt.input_device_map.device_ids()
+            for di in 0..dids.len() {
+                let did = dids[di]
+                let dkey = rt.input_device_map.key_for(did) ?? ""
+                let explicit = state.device_input_patch(dkey)
+                let ic = state.device_input_config(dkey)
+                let results = li.apply_config_results(did, ic)
+                let log_key = if dkey.is_empty() { "unknown" } else { dkey }
+                for ri in 0..results.len() {
+                    let res = results[ri]
+                    if res.rc < 0i32 && explicit.has_setting(res.cfg_id) {
+                        artery.sys.log_err(vein.backend.input_setter_status_message(log_key, res.cfg_id, res.rc))
+                    }
+                }
             }
         }
     }

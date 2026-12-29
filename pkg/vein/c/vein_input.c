@@ -558,6 +558,15 @@ int32_t vein_input_device_name(uint64_t ctx_id, uint32_t device_id, uint8_t *out
     return (int32_t)n;
 }
 
+int32_t vein_input_device_ids(uint64_t ctx_id, uint32_t device_id, uint32_t *out_vendor, uint32_t *out_product) {
+    VeinInputCtx *ctx = input_lookup(ctx_id);
+    struct libinput_device *dev = dev_lookup_by_id(ctx, device_id);
+    if (!dev || !out_vendor || !out_product) return -EINVAL;
+    *out_vendor = (uint32_t)(libinput_device_get_id_vendor(dev) & 0xffffu);
+    *out_product = (uint32_t)(libinput_device_get_id_product(dev) & 0xffffu);
+    return 0;
+}
+
 int32_t vein_input_device_config_i32(uint64_t ctx_id, uint32_t device_id, uint32_t cfg_id, int32_t val) {
     VeinInputCtx *ctx = input_lookup(ctx_id);
     struct libinput_device *dev = dev_lookup_by_id(ctx, device_id);
