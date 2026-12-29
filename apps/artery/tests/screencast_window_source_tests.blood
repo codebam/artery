@@ -549,6 +549,211 @@ test "screencast window source dispatches dmabuf-only window through isolated GP
     }
 }
 
+test "screencast window source honors below-parent subsurface stacking under opaque parent" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+    } {
+        let rt = sws_new_rt()?
+        let state = artery.state.ArteryState.new(128u32, 128u32)
+        state.corner_radius = 0i32
+        let red_vid = sws_add_window(
+            mut rt, mut state, 100u64, 500u64, 700u64,
+            0i32, 0i32, 64i32, 64i32, 0u8, 0u8, 255u8,
+        )
+        sws_add_subsurface(mut rt, 1010u64, 101u64, 100u64, 40i32, 40i32, 16i32, 16i32, 0u8, 255u8, 0u8)
+        if rt.compositor.subcompositor.nodes.remove(101u64) is .Some(node) {
+            node.below_parent = true
+            rt.compositor.subcompositor.nodes.insert(101u64, move node)
+        } else {
+            assert false
+            return
+        }
+
+        // The green subsurface is committed below its opaque red parent, so the
+        // parent must conceal it at (48,48) rather than painting children last.
+        let st = sws_stream(red_vid, artery.services.SOURCE_WINDOW, 64u32, 64u32)
+        let .Some(frame) = artery.runtime_dbus.capture_screencast_window_frame(rt, state, st) else {
+            assert false
+            return
+        }
+        assert frame.path is .Shm
+        assert sws_pixel_is(frame.pixels.view_of(), 64u32, 5i32, 5i32, 0u8, 0u8, 255u8)
+        assert sws_pixel_is(frame.pixels.view_of(), 64u32, 48i32, 48i32, 0u8, 0u8, 255u8)
+
+        // Moving the same below-parent surface above its parent reveals the green
+        // child at the same pixel, proving stacking is read from committed state.
+        if rt.compositor.subcompositor.nodes.remove(101u64) is .Some(node) {
+            node.below_parent = false
+            rt.compositor.subcompositor.nodes.insert(101u64, move node)
+        } else {
+            assert false
+            return
+        }
+        let .Some(above_frame) = artery.runtime_dbus.capture_screencast_window_frame(rt, state, st) else {
+            assert false
+            return
+        }
+        assert above_frame.path is .Shm
+        assert sws_pixel_is(above_frame.pixels.view_of(), 64u32, 48i32, 48i32, 0u8, 255u8, 0u8)
+
+        sws_drop_rt(move rt)
+    }
+}
+
+test "screencast window source uses complete isolated GPU tree for SHM parent with DMA-BUF child" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+    } {
+        let rt = sws_new_rt()?
+        let state = artery.state.ArteryState.new(128u32, 128u32)
+        state.corner_radius = 0i32
+        let gles = vein.render.GlesRenderer.create_surfaceless()?
+        rt.gles = .Some(gles)
+
+        let red_vid = sws_add_window(
+            mut rt, mut state, 100u64, 500u64, 700u64,
+            0i32, 0i32, 64i32, 64i32, 0u8, 0u8, 255u8,
+        )
+        let base_tex = gles.upload_shm(rt.surface_pixels[0].pixels.view_of(), 64u32, 64u32, 256u32, vein.render.FOURCC_ARGB8888)?
+        rt.shm_tex_cache.insert(100u64, base_tex.raw)
+
+        assert rt.compositor.subcompositor.add_subsurface(1010u64, 101u64, 100u64)
+        if rt.compositor.subcompositor.nodes.remove(101u64) is .Some(node) {
+            node.pos_x = 40i32
+            node.pos_y = 40i32
+            node.below_parent = false
+            rt.compositor.subcompositor.nodes.insert(101u64, move node)
+        } else {
+            assert false
+            return
+        }
+        let green_px: Vec<u8> = []
+        for _ in 0..256u64 {
+            green_px.push(0u8)
+            green_px.push(255u8)
+            green_px.push(0u8)
+            green_px.push(255u8)
+        }
+        let child_tex = gles.upload_shm(green_px.view_of(), 16u32, 16u32, 64u32, vein.render.FOURCC_ARGB8888)?
+        rt.dmabuf_surfaces.insert(101u64, child_tex.raw)
+        rt.dmabuf_surface_dims.insert(101u64, (16u32, 16u32))
+        rt.dmabuf_surface_opaque.insert(101u64, true)
+
+        // The isolated GPU control renders both the SHM parent texture and the
+        // above DMA-BUF child texture at (48,48).
+        let .Some(control) = rt.capture_window_gpu_buffer(100u64, 0i32, 0i32, 64u32, 64u32) else {
+            assert false
+            return
+        }
+        assert sws_pixel_is(control.view_of(), 64u32, 48i32, 48i32, 0u8, 255u8, 0u8)
+
+        // Software capture must not silently drop the GPU-only child and return
+        // only the red SHM parent; the complete isolated tree renders via GPU.
+        let st = sws_stream(red_vid, artery.services.SOURCE_WINDOW, 64u32, 64u32)
+        let .Some(frame) = artery.runtime_dbus.capture_screencast_window_frame(rt, state, st) else {
+            assert false
+            return
+        }
+        assert frame.path is .Gpu
+        assert sws_pixel_is(frame.pixels.view_of(), 64u32, 5i32, 5i32, 0u8, 0u8, 255u8)
+        assert sws_pixel_is(frame.pixels.view_of(), 64u32, 48i32, 48i32, 0u8, 255u8, 0u8)
+
+        // If the SHM parent's texture is unavailable, neither backend can render
+        // a complete tree, so capture fails closed instead of returning partial
+        // or desktop pixels.
+        let _ = rt.shm_tex_cache.remove(100u64)
+        assert artery.runtime_dbus.capture_screencast_window_frame(rt, state, st) is .None
+
+        gles.destroy_texture(child_tex)
+        gles.destroy_texture(base_tex)
+        gles.destroy()
+        sws_drop_rt(move rt)
+    }
+}
+
+test "screencast window source renders own mapped popup in isolated GPU tree capture" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys,
+        artery.sys.ArterySys,
+    } {
+        let rt = sws_new_rt()?
+        let state = artery.state.ArteryState.new(128u32, 128u32)
+        state.corner_radius = 0i32
+        let gles = vein.render.GlesRenderer.create_surfaceless()?
+        rt.gles = .Some(gles)
+
+        let px: Vec<u8> = []
+        for _ in 0..(16u64 * 16u64) {
+            px.push(8u8)
+            px.push(128u8)
+            px.push(240u8)
+            px.push(255u8)
+        }
+        let base_tex = gles.upload_shm(px.view_of(), 16u32, 16u32, 64u32, vein.render.FOURCC_ARGB8888)?
+        rt.dmabuf_surfaces.insert(300u64, base_tex.raw)
+        rt.dmabuf_surface_dims.insert(300u64, (16u32, 16u32))
+        rt.dmabuf_surface_opaque.insert(300u64, true)
+        assert rt.find_surface_pixels(300u64) is .None
+
+        let orange_vid = add_placed_view(
+            mut state,
+            300u64,
+            "org.example.DmabufPopup",
+            "DmabufPopup",
+            artery.state.views.Rect { x: 8i32, y: 8i32, width: 16i32, height: 16i32 },
+            false,
+        )
+        sws_add_xdg_surface(mut rt, 800u64, 300u64, 900u64, 0i32, 0i32, 16i32, 16i32)
+
+        // Own mapped yellow popup at (1,1,4,4) backed only by an SHM texture.
+        sws_add_popup(mut rt, 800u64, 9001u64, 303u64, 1i32, 1i32, 4i32, 4i32, 0u8, 255u8, 255u8)
+        let .Some(pi) = rt.find_surface_pixels(303u64) else {
+            assert false
+            return
+        }
+        let popup_tex = gles.upload_shm(rt.surface_pixels[pi].pixels.view_of(), 4u32, 4u32, 16u32, vein.render.FOURCC_ARGB8888)?
+        rt.shm_tex_cache.insert(303u64, popup_tex.raw)
+
+        // An unrelated mapped popup (different parent xdg surface) overlaps the
+        // same pixel and must not be pulled into this window's isolated frame.
+        sws_add_popup(mut rt, 7777u64, 9002u64, 999u64, 0i32, 0i32, 8i32, 8i32, 255u8, 0u8, 255u8)
+
+        let st = sws_stream(orange_vid, artery.services.SOURCE_WINDOW, 16u32, 16u32)
+        let .Some(frame) = artery.runtime_dbus.capture_screencast_window_frame(rt, state, st) else {
+            assert false
+            return
+        }
+        assert frame.path is .Gpu
+        assert frame.width == 16u32 && frame.height == 16u32
+        let (b, g, r, a) = sws_pixel(frame.pixels.view_of(), 16u32, 3i32, 3i32)
+        assert sws_byte_near(b, 0u8, 4i32)
+        assert sws_byte_near(g, 255u8, 4i32)
+        assert sws_byte_near(r, 255u8, 4i32)
+        assert a == 255u8
+        let (bb, bg, br, ba) = sws_pixel(frame.pixels.view_of(), 16u32, 0i32, 0i32)
+        assert sws_byte_near(bb, 8u8, 4i32)
+        assert sws_byte_near(bg, 128u8, 4i32)
+        assert sws_byte_near(br, 240u8, 4i32)
+        assert ba == 255u8
+
+        gles.destroy_texture(popup_tex)
+        gles.destroy_texture(base_tex)
+        gles.destroy()
+        sws_drop_rt(move rt)
+    }
+}
+
 test "screencast window source fails closed when isolated GPU readback fails" {
     provide {
         vein.VeinSys,
