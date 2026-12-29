@@ -331,6 +331,38 @@ if [ -n "$SECOND" ]; then
 		"$(layout_now | grep -o '"type":"output.layout"' >/dev/null && msg -t output.query 2>/dev/null | grep -o '"name":"HEADLESS-' | wc -l)"
 fi
 
+# --- output.configure -------------------------------------------------------
+# The documented impossible mode must be refused before anything changes: the
+# caller exits nonzero with the refusal ahead of the IPC barrier, and a valid
+# position beside it is not applied. An advertised mode with position and
+# rotation reaches the runtime and is visible in output.query.
+check "output.configure refuses the impossible mode 999x999@0" yes \
+	"$(err -t output.configure --name HEADLESS-1 --mode.width 999 --mode.height 999 --mode.refresh 0 --x 777 | grep -q '^1 .*unsupported mode 999x999@0 on HEADLESS-1' && echo yes || echo no)"
+check "and the refused configure left position and transform unchanged" yes \
+	"$(layout_now | grep -q '"x":0' && layout_now | grep -q '"transform":"normal"' && echo yes || echo no)"
+
+if msg -t output.configure --name HEADLESS-1 --mode.width 1920 --mode.height 1080 --mode.refresh 60000 --x 50 --transform 90 >/dev/null 2>&1; then
+	echo "ok: output.configure with an advertised mode position and rotation was accepted"
+else
+	echo "FAIL: output.configure with an advertised mode was refused" >&2
+	failures=$((failures + 1))
+fi
+check "and output.query agrees on width height refresh transform and position" yes \
+	"$(layout_now | grep -q '"width":1920' && layout_now | grep -q '"height":1080' && layout_now | grep -q '"refresh":60000' && layout_now | grep -q '"transform":"90"' && layout_now | grep -q '"x":50' && echo yes || echo no)"
+if msg -t output.confirm >/dev/null 2>&1; then
+	echo "ok: output.confirm accepted the preview change"
+else
+	echo "FAIL: output.confirm was refused" >&2
+	failures=$((failures + 1))
+fi
+
+check "a refused configure beside a kept position leaves the kept position" yes \
+	"$(err -t output.configure --name HEADLESS-1 --mode.width 999 --mode.height 999 --mode.refresh 0 --x 777 | grep -q '^1 .*unsupported mode 999x999@0 on HEADLESS-1' && layout_now | grep -q '"x":50' && layout_now | grep -q '"transform":"90"' && echo yes || echo no)"
+msg -t output.configure --name HEADLESS-1 --mode.width 1920 --mode.height 1080 --mode.refresh 60000 --x 0 --transform normal >/dev/null 2>&1 || true
+msg -t output.confirm >/dev/null 2>&1 || true
+check "and the transform proof is restored afterward" yes \
+	"$(layout_now | grep -q '"x":0' && layout_now | grep -q '"transform":"normal"' && echo yes || echo no)"
+
 # --- bind.add ---------------------------------------------------------------
 # A runtime bind is additive and expendable; it must show in the keymap the
 # compositor announces (`config` -> binds), which is the only place the
@@ -431,7 +463,7 @@ check "and it carries a generation" yes \
 # generation of the list it was drawn from, not an older one.
 if [ -n "$GEN1" ]; then
 	check "a launch naming an older list is refused" yes \
-		"$(err -t launcher.launch --id 0 --generation "$GEN1" | grep -q "the list $GEN1 is no longer" && echo yes || echo no)"
+		"$(err -t launcher.launch --id stale.desktop --generation "$GEN1" | grep -q "the list $GEN1 is no longer" && echo yes || echo no)"
 fi
 LAUNCH_OK=$(msg -t launcher.query 2>/dev/null | tail -1)
 GEN_OK=$(printf '%s' "$LAUNCH_OK" | sed -n 's/.*"generation":\([0-9]*\).*/\1/p')

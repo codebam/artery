@@ -641,3 +641,219 @@ test "apply_output format layout parity and direct answer/broadcast dispatch" {
     assert b_b[0].contains("\"type\":\"output.layout\"")
     assert b_b[0].contains("\"vrr_capable\":true")
 }
+
+priv fn ipc_oc_mode(w: u32, h: u32, refresh_mhz: u32, preferred: bool) -> vein.backend.DrmMode {
+    vein.backend.DrmMode {
+        width: w,
+        height: h,
+        refresh_mhz,
+        flags: 0u32,
+        preferred,
+        clock_khz: 0u32,
+        name: "ipc-oc-mode",
+    }
+}
+
+priv fn ipc_oc_new_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    let out1 = vein.desktop.Output.new(
+        1u64, "DP-1", "Artery", "Test Output 1", "0001",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    let out2 = vein.desktop.Output.new(
+        2u64, "DP-2", "Artery", "Test Output 2", "0002",
+        508i32, 286i32, 1920i32, 1080i32, 60000i32
+    )
+    out2.x = 1920i32
+    out2.usable_rect = out2.logical_rect()
+    space.add_output(move out1)
+    space.add_output(move out2)
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-ipc-output-configure-test",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 3840u32,
+        fb_height: 1440u32,
+    }
+}
+
+priv fn ipc_oc_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+    artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+priv fn ipc_oc_state() -> artery.state.ArteryState {
+    let state = artery.state.ArteryState.new(1920, 1080)
+    let infos: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 1920, height: 1080, refresh_mhz: 60000,
+            x: 0, y: 0, active: true, primary: true,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: 1920, height: 1080, refresh_mhz: 60000,
+            x: 1920, y: 0,
+        },
+    ]
+    state.outputs.list = move infos
+    state
+}
+
+priv fn ipc_oc_prepare(mut rt: artery.runtime.ArteryRuntime) {
+    rt.drm = .Some(vein.backend.DrmDevice { handle: 0u64, fd: -1i32 })
+    rt.drm_sim.enabled = true
+    // Two-mode logical head plus matching connector hardware modes.
+    rt.space.outputs[0].modes.push(vein.desktop.Mode.new(2560i32, 1440i32, 144000i32, false))
+    let m10: Vec<vein.backend.DrmMode> = [
+        ipc_oc_mode(1920u32, 1080u32, 60000u32, true),
+        ipc_oc_mode(2560u32, 1440u32, 144000u32, false),
+    ]
+    let m11: Vec<vein.backend.DrmMode> = [
+        ipc_oc_mode(1920u32, 1080u32, 60000u32, true),
+    ]
+    rt.drm_sim.connector_modes.push(artery.runtime.DrmSimConnectorModes { connector_id: 10u32, modes: m10.clone() })
+    rt.drm_sim.connector_modes.push(artery.runtime.DrmSimConnectorModes { connector_id: 11u32, modes: m11.clone() })
+    rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+        connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32,
+        x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32,
+        name: "DP-1", dirty: false, output_id: 1u64,
+    })
+    rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+        connector_id: 11u32, crtc_id: 21u32, mode_idx: 0u32,
+        x: 1920u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32,
+        name: "DP-2", dirty: false, output_id: 2u64,
+    })
+}
+
+test "apply_output runtime configure submits advertised connector mode and keeps other head unchanged" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = ipc_oc_new_runtime()?
+        let state = ipc_oc_state()
+        ipc_oc_prepare(mut rt)
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        rt.dispatch_ipc_line(mut state, client, "{\"type\":\"output.configure\",\"name\":\"DP-1\",\"mode\":{\"width\":2560,\"height\":1440,\"refresh\":144000},\"x\":120,\"y\":30,\"transform\":\"90\"}")
+
+        // Real connector submission: slot mode index moved to the second advertised mode.
+        assert rt.drm_outputs[0].mode_idx == 1u32
+        assert rt.drm_outputs[0].width == 2560u32 && rt.drm_outputs[0].height == 1440u32
+        assert rt.drm_outputs[0].refresh_mhz == 144000i32
+        assert rt.drm_outputs[0].x == 120u32 && rt.drm_outputs[0].y == 30u32
+        assert rt.drm_outputs[0].dirty
+
+        // Wayland head snapshot agrees, including refresh in mHz.
+        assert rt.space.outputs[0].current_mode == 1u64
+        let pm = rt.space.outputs[0].physical_mode()
+        assert pm.width == 2560i32 && pm.height == 1440i32 && pm.refresh_mhz == 144000i32
+        assert rt.space.outputs[0].x == 120i32 && rt.space.outputs[0].y == 30i32
+        assert rt.space.outputs[0].transform == 1u32
+
+        // output.query / state records agree.
+        assert state.outputs.list[0].width == 2560u32 && state.outputs.list[0].height == 1440u32
+        assert state.outputs.list[0].refresh_mhz == 144000u32
+        assert state.outputs.list[0].transform == "90"
+        assert state.outputs.list[0].x == 120i32 && state.outputs.list[0].y == 30i32
+        assert state.outputs.provisional.len() == 1u64
+        assert state.outputs.provisional[0].previous.width == 1920u32
+        let json = artery.apply.output.format_output_layout(state)
+        assert json.contains("\"name\":\"DP-1\"")
+        assert json.contains("\"refresh\":144000")
+        assert json.contains("\"transform\":\"90\"")
+        assert json.contains("\"x\":120")
+
+        // The other head is untouched on both the logical and hardware sides.
+        assert state.outputs.list[1].width == 1920u32 && state.outputs.list[1].height == 1080u32
+        assert state.outputs.list[1].refresh_mhz == 60000u32
+        assert state.outputs.list[1].x == 1920i32 && state.outputs.list[1].y == 0i32
+        assert state.outputs.list[1].transform == "normal" && state.outputs.list[1].enabled
+        assert rt.drm_outputs[1].mode_idx == 0u32 && rt.drm_outputs[1].width == 1920u32
+        assert rt.drm_outputs[1].height == 1080u32 && rt.drm_outputs[1].refresh_mhz == 60000i32
+        assert rt.drm_outputs[1].x == 1920u32 && rt.drm_outputs[1].y == 0u32
+        assert rt.space.outputs[1].current_mode == 0u64 && rt.space.outputs[1].x == 1920i32
+        assert rt.space.outputs[1].transform == 0u32
+
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 1u64
+        assert lines[0].contains("\"type\":\"output.layout\"")
+        assert lines[0].contains("\"refresh\":144000")
+
+        // Explicit revert pushes the restored next-best values back to the runtime.
+        rt.dispatch_ipc_line(mut state, client, "{\"type\":\"output.revert\"}")
+        assert rt.drm_outputs[0].mode_idx == 0u32
+        assert rt.drm_outputs[0].width == 1920u32 && rt.drm_outputs[0].height == 1080u32
+        assert rt.drm_outputs[0].refresh_mhz == 60000i32
+        assert rt.drm_outputs[0].x == 0u32 && rt.drm_outputs[0].y == 0u32
+        assert rt.space.outputs[0].current_mode == 0u64
+        let pm_rev = rt.space.outputs[0].physical_mode()
+        assert pm_rev.width == 1920i32 && pm_rev.height == 1080i32 && pm_rev.refresh_mhz == 60000i32
+        assert rt.space.outputs[0].x == 0i32 && rt.space.outputs[0].y == 0i32
+        assert rt.space.outputs[0].transform == 0u32
+        assert state.outputs.list[0].width == 1920u32 && state.outputs.list[0].refresh_mhz == 60000u32
+        assert state.outputs.list[0].x == 0i32 && state.outputs.list[0].transform == "normal"
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.pending_restore.is_empty()
+        ipc_oc_destroy_runtime(move rt)
+    }
+}
+
+test "apply_output runtime configure refuses impossible mode and submission failure before barrier" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = ipc_oc_new_runtime()?
+        let state = ipc_oc_state()
+        ipc_oc_prepare(mut rt)
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        // Documented impossible mode 999x999@0 beside a valid position change.
+        rt.dispatch_ipc_line(mut state, client, "{\"type\":\"output.configure\",\"name\":\"DP-1\",\"mode\":{\"width\":999,\"height\":999,\"refresh\":0},\"x\":777}")
+        rt.dispatch_ipc_line(mut state, client, "{\"type\":\"artery.msg.barrier\"}")
+        let lines = take_client_lines(mut state, client)
+        assert lines.len() == 2u64
+        assert lines[0].contains("\"type\":\"error\"")
+        assert lines[0].contains("\"context\":\"output.configure\"")
+        assert lines[0].contains("999x999@0")
+        assert lines[1].contains("\"context\":\"artery.msg.barrier\"")
+        assert state.outputs.list[0].x == 0i32
+        assert state.outputs.list[0].width == 1920u32 && state.outputs.list[0].height == 1080u32
+        assert state.outputs.provisional.is_empty()
+        assert rt.drm_outputs[0].mode_idx == 0u32 && rt.drm_outputs[0].width == 1920u32
+        assert rt.drm_outputs[0].x == 0u32 && !rt.drm_outputs[0].dirty
+        assert rt.space.outputs[0].current_mode == 0u64
+        assert rt.space.outputs[0].x == 0i32 && rt.space.outputs[0].transform == 0u32
+        assert state.outputs.list[1].x == 1920i32 && state.outputs.list[1].width == 1920u32
+
+        // Forced backend submission failure: same request/position must be refused atomically.
+        rt.drm_sim.output_config_fail_output_ids.push(1u64)
+        rt.dispatch_ipc_line(mut state, client, "{\"type\":\"output.configure\",\"name\":\"DP-1\",\"mode\":{\"width\":2560,\"height\":1440,\"refresh\":144000},\"x\":200,\"y\":10,\"transform\":\"270\"}")
+        rt.dispatch_ipc_line(mut state, client, "{\"type\":\"artery.msg.barrier\"}")
+        let flines = take_client_lines(mut state, client)
+        assert flines.len() == 2u64
+        assert flines[0].contains("\"type\":\"error\"")
+        assert flines[0].contains("\"context\":\"output.configure\"")
+        assert flines[1].contains("\"context\":\"artery.msg.barrier\"")
+        assert state.outputs.list[0].x == 0i32 && state.outputs.list[0].y == 0i32
+        assert state.outputs.list[0].width == 1920u32 && state.outputs.list[0].transform == "normal"
+        assert state.outputs.provisional.is_empty()
+        assert rt.drm_outputs[0].mode_idx == 0u32 && rt.drm_outputs[0].width == 1920u32
+        assert rt.drm_outputs[0].x == 0u32 && !rt.drm_outputs[0].dirty
+        assert rt.space.outputs[0].current_mode == 0u64 && rt.space.outputs[0].x == 0i32
+        assert rt.space.outputs[0].transform == 0u32
+
+        // Clearing the simulated refusal lets the identical request succeed.
+        rt.drm_sim.output_config_fail_output_ids = []
+        rt.dispatch_ipc_line(mut state, client, "{\"type\":\"output.configure\",\"name\":\"DP-1\",\"mode\":{\"width\":2560,\"height\":1440,\"refresh\":144000},\"x\":200,\"y\":10,\"transform\":\"270\"}")
+        assert rt.drm_outputs[0].mode_idx == 1u32
+        assert rt.space.outputs[0].current_mode == 1u64
+        assert state.outputs.list[0].width == 2560u32 && state.outputs.list[0].x == 200i32
+        assert state.outputs.provisional.len() == 1u64
+        let ok_lines = take_client_lines(mut state, client)
+        assert ok_lines.len() == 1u64
+        assert ok_lines[0].contains("\"type\":\"output.layout\"")
+        ipc_oc_destroy_runtime(move rt)
+    }
+}
