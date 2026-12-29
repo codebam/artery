@@ -183,8 +183,8 @@ acceptance plus liveness rather than an error.
 | `config.clipboard_history` | — | `control_socket` (limit read back; an unbounded one refused whole) | pass |
 | `config.icon_theme` | — | `control_socket` (theme read back off the `config` event) | pass (read-back) |
 | `config.theme` | — | `control_socket` (replacement object read back whole) | pass (read-back) |
-| `config.rules` | — | `control_socket` (replacement rule set read back whole) | pass (read-back) |
-| `config.layer_rules` | `msg_cli` (empty replacement over `viewport msg -t`, success only); `layer_rules_tests.blood` (file reload adopts policy, no socket setter) | `control_socket` (empty replacement reads back as `[]`; a set that does not compile refused whole) | pass |
+| `config.rules` | — | `control_socket` (replacement rule set read back whole) | `layer_rules_tests.blood` (`live rule replacement` dispatches replacement over the IPC pipeline, updates an already-open window, rolls back a mixed invalid list, clears on empty, maps a later window with the new rule, reads back through `config.query`, and keeps stable view/surface ids) | pass |
+| `config.layer_rules` | `msg_cli` (empty replacement over `viewport msg -t`, success only); `layer_rules_tests.blood` (`reloading layer rules`: file reload adopts and clears mapped-layer policy) | `layer_rules_tests.blood` (`live rule replacement` dispatches replacement, updates mapped layers in place without changing surface ids, rolls back a mixed invalid list, clears on empty, maps a later layer with the new rule, and reads back effective rules); `control_socket` (empty replacement reads back as `[]`; a set that does not compile refused whole) | pass |
 | `config.decorations` | — | `control_socket` (`client` read back off the `config` event) | pass (read-back) |
 | `config.workspaces` | `msg_cli` (empty replacement over `viewport msg -t`, success only) | `control_socket` (numbered rule read back off the `config` event) | pass |
 | `config.opacity` | — | `control_socket` (multipliers read back; a negative refused whole) | pass |

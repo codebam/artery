@@ -2590,16 +2590,15 @@ key, and nothing emits `osk.wanted`.
 ```
 
 These rules match the namespace a `wlr-layer-shell` client supplies when it
-creates a surface. Patterns are plain strings, not regular expressions:
-`pattern_matches` in `apps/artery/config/rules.blood:39-57` treats `*` or an
-empty pattern as matching everything, `^...$` as an exact match, `^...` as a
-prefix match, `...$` as a suffix match, and any other pattern as a
-case-sensitive substring match (`.contains()`). There is no regex syntax or
-flag handling; a pattern that resembles a regex is matched literally. At most
-512 rules are accepted (`MAX_RULES = 512` in `rules.blood:5`).
-`cfg.layer_rules` is declared at `apps/artery/config/config.blood:124`, but
-`parse_config_json` does not yet populate it, so a `layer_rules` key in the
-bootstrap config file is currently ignored.
+creates a surface. A flat `namespace_pattern` (or string `namespace`) uses
+`pattern_matches` in `apps/artery/config/rules.blood`: patterns containing `*`
+or `?` are case-insensitive whole-value globs, `^...$` is an exact match, `^...`
+a prefix match, `...$` a suffix match, and any other pattern a
+case-insensitive substring match. Rich rules may instead use `match` or
+`namespace` with `equals`, `contains` or `regex` (optional `flags`: `i`, `m`,
+`s`, `y`). `parse_layer_rule` in `rules.blood` parses the `layer_rules` array
+from both the config file and runtime replacements, and at most 512 rules are
+accepted (`MAX_RULES = 512`).
 
 Every matching rule composes in file order. A rule replaces only the fields it
 explicitly names, and a later match wins for a field named by both. This differs
@@ -2647,7 +2646,11 @@ viewport msg -t config.layer_rules --rules '[]'   # an empty array clears it
 ```
 
 The set is compiled before anything changes, so one that does not compile
-leaves the old one standing.
+leaves the old one standing. Accepted replacements re-evaluate already-mapped
+layer surfaces in place without remapping or changing their ids: a matching
+rule adopts its blur flag, and a surface whose rule was removed drops the
+rule-owned blur. The current effective set is returned in the `config` event's
+`layer_rules` field by `config.query`.
 
 ## Window rules
 
@@ -2857,9 +2860,14 @@ JSON:
 viewport msg -t config.rules --value '[{"app_id":"firefox","capture":false}]'
 ```
 
-An empty array clears it. A window still awaiting its resolved capture
-answer is tightened the way a reload tightens it; one that already carries
-an explicit answer keeps it.
+An empty array clears it. A valid replacement is validated as a whole before
+anything changes, so an invalid mixed list leaves the previous rules and their
+effects intact. Accepted replacements re-evaluate already-open windows in place
+without remapping: rule-owned effects the new set drops are cleared, unrelated
+per-window overrides stay, and a window still awaiting its resolved capture
+answer is tightened the way a reload tightens it while one that already carries
+an explicit answer keeps it. The current effective set is returned in the
+`config` event's `rules` field by `config.query`.
 
 ## Groups
 

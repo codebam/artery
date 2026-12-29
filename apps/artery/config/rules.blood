@@ -23,6 +23,21 @@ pub fn clamp_ignore_alpha(value: f32) -> f32 {
     value
 }
 
+/// Clamp a window rule opacity multiplier to finite `[0.0, 1.0]` and use the
+/// identity multiplier for NaN or absent values.
+pub fn clamp_window_opacity(value: f32) -> f32 {
+    if value.is_nan() {
+        return 1.0f32
+    }
+    if value < 0.0f32 {
+        return 0.0f32
+    }
+    if value > 1.0f32 {
+        return 1.0f32
+    }
+    value
+}
+
 /// How a rich matcher condition compares its field.
 @derive(Copy, Eq)
 pub enum MatchKind {
@@ -271,6 +286,76 @@ pub fn parse_layer_rule(el: std.json.Cursor) -> Option<LayerRule> {
     .Some(rule)
 }
 
+/// Strict layer-rule entry validation for IPC replacements: field types that
+/// the permissive config-file parser ignores must be well formed before the
+/// whole replacement is accepted.
+pub fn parse_layer_rule_strict(el: std.json.Cursor) -> Option<LayerRule> {
+    match (el.kind() catch { std.json.Bad { .. } => return .None }) {
+        .Object => {}
+        _ => return .None,
+    }
+    if (el.opt_field("namespace_pattern") catch { std.json.Bad { .. } => return .None }) is .Some(f) {
+        match (f.kind() catch { std.json.Bad { .. } => return .None }) {
+            .Str => {}
+            _ => return .None,
+        }
+    }
+    if (el.opt_field("namespace") catch { std.json.Bad { .. } => return .None }) is .Some(f) {
+        match (f.kind() catch { std.json.Bad { .. } => return .None }) {
+            .Str | .Object => {}
+            _ => return .None,
+        }
+    }
+    if (el.opt_field("blur") catch { std.json.Bad { .. } => return .None }) is .Some(f) {
+        match (f.kind() catch { std.json.Bad { .. } => return .None }) {
+            .Bool => {}
+            _ => return .None,
+        }
+    }
+    if (el.opt_field("xray") catch { std.json.Bad { .. } => return .None }) is .Some(f) {
+        match (f.kind() catch { std.json.Bad { .. } => return .None }) {
+            .Bool => {}
+            _ => return .None,
+        }
+    }
+    if (el.opt_field("ignore_alpha") catch { std.json.Bad { .. } => return .None }) is .Some(f) {
+        match (f.kind() catch { std.json.Bad { .. } => return .None }) {
+            .Number => {}
+            _ => return .None,
+        }
+    }
+    parse_layer_rule(el)
+}
+
+/// Strictly parse a full layer-rule replacement array from a JSON cursor.
+/// Any malformed element or array over `MAX_RULES` refuses the whole list.
+pub fn parse_layer_rules_cursor(field: std.json.Cursor) -> Result<Vec<LayerRule>, str> {
+    match (field.kind() catch { std.json.Bad { .. } => return .Err("invalid JSON") }) {
+        .Array => {}
+        _ => return .Err("rules must be a JSON array"),
+    }
+    let raw = field.raw() catch { std.json.Bad { .. } => return .Err("invalid JSON") }
+    let arr = std.json.Cursor.new(raw)
+    let rules: Vec<LayerRule> = []
+    loop {
+        match (arr.next_elem() catch { std.json.Bad { .. } => return .Err("malformed rules array") }) {
+            .Some(el) => {
+                if rules.len() >= MAX_RULES {
+                    return .Err("too many rules (maximum $MAX_RULES)")
+                }
+                if parse_layer_rule_strict(el) is .Some(lr) {
+                    rules.push(move lr)
+                } else {
+                    let idx = rules.len()
+                    return .Err("rule $idx is invalid")
+                }
+            }
+            .None => break,
+        }
+    }
+    .Ok(rules)
+}
+
 priv fn layer_namespace_pattern(el: std.json.Cursor) -> Option<str> {
     if (el.opt_str("namespace_pattern") catch { std.json.Bad { .. } => .None }) is .Some(p) {
         if !p.is_empty() { return .Some(p) }
@@ -385,6 +470,21 @@ priv fn build_regex_source(pattern: str, flags: str) -> str {
     out.to_str() ?? ""
 }
 
+/// Compile-check a Rust-syntax regex with optional `i`/`m`/`s`/`y` flags.
+/// Invalid flags or malformed regexes are rejected.
+pub fn regex_valid(pattern: str, flags: str) -> bool {
+    if !regex_flags_valid(flags) {
+        return false
+    }
+    let source = build_regex_source(pattern, flags)
+    let compiled: Option<regex.Matcher> = try {
+        Option<regex.Matcher>.Some(regex.Matcher.compile(source, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    compiled is .Some(_)
+}
+
 /// Match `value` against a Rust-syntax regex (search semantics) with optional
 /// `i`/`m`/`s`/`y` flags. Invalid flags or malformed regexes never match.
 pub fn regex_matches(pattern: str, flags: str, value: str) -> bool {
@@ -453,7 +553,7 @@ pub fn parse_match_condition_value(v: std.json.Value) -> Option<MatchCondition> 
     }
     if rx is .Some(p) {
         let flags = fl ?? ""
-        if !regex_flags_valid(flags) {
+        if !regex_valid(p, flags) {
             return .None
         }
         return .Some(match_regex(p, flags))
@@ -530,6 +630,54 @@ pub fn find_window_rule(rules: [WindowRule], app_id: str, title: str) -> Option<
         }
     }
     .None
+}
+
+/// Parse one window-rule object strictly for IPC replacements: it must be a
+/// JSON object whose typed fields and optional rich matcher decode cleanly.
+pub fn parse_window_rule_entry(el: std.json.Cursor) -> Option<WindowRule> {
+    match (el.kind() catch { std.json.Bad { .. } => return .None }) {
+        .Object => {}
+        _ => return .None,
+    }
+    let rule = match (try { Option<WindowRule>.Some(el.decode<WindowRule>()?) } catch { std.json.Bad { .. } => .None }) {
+        .Some(r) => r
+        .None => return .None,
+    }
+    if rule.match_value is .Some(mv) {
+        if parse_rule_match_value(mv.clone()) is .None {
+            return .None
+        }
+    }
+    .Some(rule)
+}
+
+/// Strictly parse a full window-rule replacement array from a JSON cursor.
+/// Any malformed element or array over `MAX_RULES` refuses the whole list.
+pub fn parse_window_rules_cursor(field: std.json.Cursor) -> Result<Vec<WindowRule>, str> {
+    match (field.kind() catch { std.json.Bad { .. } => return .Err("invalid JSON") }) {
+        .Array => {}
+        _ => return .Err("value must be a JSON array"),
+    }
+    let raw = field.raw() catch { std.json.Bad { .. } => return .Err("invalid JSON") }
+    let arr = std.json.Cursor.new(raw)
+    let rules: Vec<WindowRule> = []
+    loop {
+        match (arr.next_elem() catch { std.json.Bad { .. } => return .Err("malformed rules array") }) {
+            .Some(el) => {
+                if rules.len() >= MAX_RULES {
+                    return .Err("too many rules (maximum $MAX_RULES)")
+                }
+                if parse_window_rule_entry(el) is .Some(rule) {
+                    rules.push(move rule)
+                } else {
+                    let idx = rules.len()
+                    return .Err("rule $idx is invalid")
+                }
+            }
+            .None => break,
+        }
+    }
+    .Ok(rules)
 }
 
 /// Whether a layer rule matches a namespace via rich `match`, typed matcher,
