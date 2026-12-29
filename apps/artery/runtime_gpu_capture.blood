@@ -137,6 +137,123 @@ pub fn readback_gpu_outputs_to_fb(mut rt: artery.runtime.ArteryRuntime) -> bool 
     false
 }
 
+/// Vulkan scanout target and local readback rectangle for one ScreenCast frame.
+@derive(Copy, Eq)
+pub struct ScreencastGpuSourcePlan {
+    pub source_id: u64
+    pub drm_index: u64
+    pub target_id: u64
+    pub lx: i32
+    pub ly: i32
+    pub cw: i32
+    pub ch: i32
+    pub origin_x: i32
+    pub origin_y: i32
+}
+
+/// Translate a shared ScreenCast source-resolution decision into a Vulkan
+/// output-target readback plan on the current DRM output list. Named monitor
+/// streams read from local (0,0) of the resolved output's current target and
+/// never fall back to another display at the stream's stored starting point.
+/// Explicit all-outputs streams stay on the desktop-framebuffer fallback.
+pub fn plan_screencast_gpu_source(
+    drm_outputs: [artery.runtime.DrmOutputSlot],
+    decision: artery.services.ScreencastSourceDecision,
+    st: artery.services.ScreencastStream,
+) -> Option<ScreencastGpuSourcePlan> {
+    if decision.status is .Paused {
+        return .None
+    }
+    if decision.kind is .Window || decision.kind is .AllOutputs {
+        return .None
+    }
+    if decision.kind is .NamedMonitor {
+        for oi in 0..drm_outputs.len() {
+            let o = drm_outputs[oi]
+            if o.name != st.output_name {
+                continue
+            }
+            if o.output_id != 0u64 && decision.source_id != 0u64 && o.output_id != decision.source_id {
+                continue
+            }
+            let target_id = if o.gpu_front == 0u32 { o.vk_target_0 } else { o.vk_target_1 }
+            if target_id == 0u64 {
+                return .None
+            }
+            let ow = o.width.to_i32()
+            let oh = o.height.to_i32()
+            if ow <= 0i32 || oh <= 0i32 {
+                return .None
+            }
+            let cw = std.num.min(std.num.max(decision.width, 0i32), ow)
+            let ch = std.num.min(std.num.max(decision.height, 0i32), oh)
+            if cw <= 0i32 || ch <= 0i32 {
+                return .None
+            }
+            return .Some(ScreencastGpuSourcePlan {
+                source_id: decision.source_id,
+                drm_index: oi,
+                target_id,
+                lx: 0i32,
+                ly: 0i32,
+                cw,
+                ch,
+                origin_x: decision.x,
+                origin_y: decision.y,
+            })
+        }
+        return .None
+    }
+    // Explicit virtual-primary / fixed-rect source: preserve containing-output
+    // lookup on the stored rectangle.
+    let rx_global = decision.x
+    let ry_global = decision.y
+    let rw_want = decision.width
+    let rh_want = decision.height
+    let found_oi: Option<u64> = .None
+    for oi in 0..drm_outputs.len() {
+        let o = drm_outputs[oi]
+        let ox = o.x.to_i32()
+        let oy = o.y.to_i32()
+        let ow = o.width.to_i32()
+        let oh = o.height.to_i32()
+        if ow <= 0i32 || oh <= 0i32 {
+            continue
+        }
+        if rx_global >= ox && rx_global < ox + ow && ry_global >= oy && ry_global < oy + oh {
+            found_oi = .Some(oi)
+        }
+    }
+    let .Some(oi) = found_oi else { return .None }
+    let o = drm_outputs[oi]
+    let target_id = if o.gpu_front == 0u32 { o.vk_target_0 } else { o.vk_target_1 }
+    if target_id == 0u64 {
+        return .None
+    }
+    let ox = o.x.to_i32()
+    let oy = o.y.to_i32()
+    let ow = o.width.to_i32()
+    let oh = o.height.to_i32()
+    let (lx, ly, cw, ch) = artery.runtime_dbus.screencast_output_clip(
+        rx_global, ry_global, rw_want, rh_want, ox, oy, ow, oh,
+    )
+    if cw <= 0i32 || ch <= 0i32 {
+        return .None
+    }
+    let oid = o.output_id
+    .Some(ScreencastGpuSourcePlan {
+        source_id: oid,
+        drm_index: oi,
+        target_id,
+        lx,
+        ly,
+        cw,
+        ch,
+        origin_x: ox + lx,
+        origin_y: oy + ly,
+    })
+}
+
 /// Resolve a surface's logical (buffer_scale / viewport_dst aware) dimensions for redaction.
 priv fn redact_surface_logical_dims(rt: artery.runtime.ArteryRuntime, surf_id: u64) -> Option<(i32, i32)> {
     if surf_id == 0u64 {

@@ -1,0 +1,543 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// ScreenCast monitor source resolution regressions:
+/// - a named monitor follows its current enabled output across swaps,
+///   reordering, resize, and negative origins instead of using its stored
+///   starting rectangle
+/// - disable/unplug with a replacement at the old coordinates pauses the
+///   named stream deterministically without switching to the replacement
+/// - a surviving second stream keeps streaming independently
+/// - explicit all-outputs and virtual-primary sources keep fixed-rect semantics
+/// - both the Vulkan GPU plan and the desktop-framebuffer fallback consume the
+///   same resolution decision and produce the expected pixels
+namespace artery.tests
+
+priv fn sms_output(id: u64, name: str, w: i32, h: i32, x: i32, y: i32) -> vein.desktop.Output {
+    let o = vein.desktop.Output.new(id, name, "Artery", "Test", "0001", 500i32, 300i32, w, h, 60000i32)
+    o.set_position(x, y)
+    o
+}
+
+priv fn sms_drm_slot(
+    id: u64,
+    name: str,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    target: u64,
+) -> artery.runtime.DrmOutputSlot {
+    artery.runtime.DrmOutputSlot {
+        connector_id: id.to_u32(),
+        crtc_id: id.to_u32(),
+        mode_idx: 0u32,
+        x,
+        y,
+        width: w,
+        height: h,
+        refresh_mhz: 60000i32,
+        name: name.clone(),
+        vk_target_0: target,
+        vk_target_1: target + 1000u64,
+        gpu_front: 0u32,
+        output_id: id,
+    }
+}
+
+priv fn sms_stream(
+    source_type: u32,
+    output_name: str,
+    src_x: i32,
+    src_y: i32,
+    width: u32,
+    height: u32,
+) -> artery.services.ScreencastStream {
+    artery.services.ScreencastStream {
+        handle: artery.services.PwVideoHandle.null(),
+        node_id: 50u32,
+        width,
+        height,
+        last_push_ns: 0u64,
+        session_path: "/sess/sms",
+        source_type,
+        output_name: output_name.clone(),
+        view_id: 0u32,
+        src_x,
+        src_y,
+    }
+}
+
+priv fn sms_new_rt(fb_w: u32, fb_h: u32) -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-screencast-monitor-source-test",
+        space: vein.desktop.Space.new(),
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: fb_w,
+        fb_height: fb_h,
+    }
+}
+
+priv fn sms_drop_rt(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+/// Fill a solid BGRA rectangle clipped to the framebuffer bounds.
+priv fn sms_fill_rect(
+    mut buf: Vec<u8>,
+    fw: i32,
+    fh: i32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    b: u8,
+    g: u8,
+    r: u8,
+) {
+    let x0 = std.num.max(x, 0i32)
+    let y0 = std.num.max(y, 0i32)
+    let x1 = std.num.min(x + rw, fw)
+    let y1 = std.num.min(y + rh, fh)
+    let yy = y0
+    while yy < y1 {
+        let xx = x0
+        while xx < x1 {
+            let off = (yy.to_u64() * fw.to_u64() + xx.to_u64()) * 4u64
+            if off + 3u64 < buf.len() {
+                buf[off] = b
+                buf[off + 1u64] = g
+                buf[off + 2u64] = r
+                buf[off + 3u64] = 255u8
+            }
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+}
+
+priv fn sms_pixel(buf: [u8], w: u32, x: i32, y: i32) -> (u8, u8, u8, u8) {
+    if x < 0i32 || y < 0i32 || w == 0u32 || x.to_u64() >= w.to_u64() {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    if off + 3u64 >= buf.len() {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    (buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64])
+}
+
+/// Synthetic Vulkan scanout-target contents: target 201 = red DP-1, target
+/// 202 = blue DP-2, target 203 = green replacement at DP-1's old coordinates.
+priv fn sms_gpu_target_pixel(target_id: u64, x: i32, y: i32, w: i32, h: i32) -> (u8, u8, u8, u8) {
+    if x < 0i32 || y < 0i32 || x >= w || y >= h {
+        return (0u8, 0u8, 0u8, 0u8)
+    }
+    if target_id == 201u64 {
+        return (0u8, 0u8, 255u8, 255u8)
+    }
+    if target_id == 202u64 {
+        return (255u8, 0u8, 0u8, 255u8)
+    }
+    if target_id == 203u64 {
+        return (0u8, 255u8, 0u8, 255u8)
+    }
+    (0u8, 0u8, 0u8, 0u8)
+}
+
+test "screencast monitor source resolves named monitor across rearrange resize and negative origins" {
+    let st_dp1 = sms_stream(artery.services.SOURCE_MONITOR, "DP-1", 0i32, 0i32, 200u32, 100u32)
+
+    // Initial layout: DP-1 at x=0.
+    let outs: Vec<vein.desktop.Output> = []
+    outs.push(move sms_output(11u64, "DP-1", 200i32, 100i32, 0i32, 0i32))
+    outs.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+    let d0 = artery.runtime_dbus.resolve_screencast_source(outs.view_of(), st_dp1)
+    assert d0.status is .Active
+    assert d0.kind is .NamedMonitor
+    assert d0.source_id == 11u64
+    assert d0.output_index == 0u64
+    assert d0.x == 0i32 && d0.y == 0i32 && d0.width == 200i32 && d0.height == 100i32
+
+    // The portal output table can mark the same monitor disabled (IPC
+    // output.configure); the live decision used by both frame paths pauses.
+    let state_infos: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 200u32, height: 100u32, x: 0i32, y: 0i32, enabled: false,
+        },
+    ]
+    let d_state_off = artery.runtime_dbus.resolve_screencast_source_live(outs.view_of(), state_infos.view_of(), st_dp1)
+    assert d_state_off.status is .Paused
+    assert d_state_off.source_id == 0u64
+    let state_infos_on: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 200u32, height: 100u32, x: 0i32, y: 0i32, enabled: true,
+        },
+    ]
+    let d_state_on = artery.runtime_dbus.resolve_screencast_source_live(outs.view_of(), state_infos_on.view_of(), st_dp1)
+    assert d_state_on.status is .Active
+    assert d_state_on.source_id == 11u64
+
+    // Outputs swap positions and the output/DRM lists are reordered.
+    let swapped: Vec<vein.desktop.Output> = []
+    swapped.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 0i32, 0i32))
+    swapped.push(move sms_output(11u64, "DP-1", 200i32, 100i32, 160i32, 0i32))
+    let d1 = artery.runtime_dbus.resolve_screencast_source(swapped.view_of(), st_dp1)
+    assert d1.status is .Active
+    assert d1.source_id == 11u64
+    assert d1.output_index == 1u64
+    assert d1.x == 160i32 && d1.y == 0i32 && d1.width == 200i32 && d1.height == 100i32
+
+    // Resize follows the current output dimensions instead of the stored rect.
+    let resized: Vec<vein.desktop.Output> = []
+    resized.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 0i32, 0i32))
+    resized.push(move sms_output(11u64, "DP-1", 240i32, 120i32, 120i32, 0i32))
+    let d2 = artery.runtime_dbus.resolve_screencast_source(resized.view_of(), st_dp1)
+    assert d2.status is .Active
+    assert d2.source_id == 11u64
+    assert d2.x == 120i32 && d2.y == 0i32 && d2.width == 240i32 && d2.height == 120i32
+
+    // Negative output origins keep their signed desktop coordinates.
+    let negative: Vec<vein.desktop.Output> = []
+    negative.push(move sms_output(11u64, "DP-1", 200i32, 100i32, -40i32, -20i32))
+    let d3 = artery.runtime_dbus.resolve_screencast_source(negative.view_of(), st_dp1)
+    assert d3.status is .Active
+    assert d3.source_id == 11u64
+    assert d3.x == -40i32 && d3.y == -20i32 && d3.width == 200i32 && d3.height == 100i32
+
+    // Disabled output pauses even while an enabled output with another name
+    // occupies the old coordinates.
+    let disabled: Vec<vein.desktop.Output> = []
+    let o1_off = sms_output(11u64, "DP-1", 200i32, 100i32, 0i32, 0i32)
+    o1_off.enabled = false
+    disabled.push(move o1_off)
+    disabled.push(move sms_output(33u64, "HDMI-1", 200i32, 100i32, 0i32, 0i32))
+    let d_off = artery.runtime_dbus.resolve_screencast_source(disabled.view_of(), st_dp1)
+    assert d_off.status is .Paused
+    assert d_off.kind is .NamedMonitor
+    assert d_off.source_id == 0u64
+
+    // Unplug with a replacement at identical coordinates never substitutes it.
+    let replaced: Vec<vein.desktop.Output> = []
+    replaced.push(move sms_output(33u64, "HDMI-1", 200i32, 100i32, 0i32, 0i32))
+    let d_lost = artery.runtime_dbus.resolve_screencast_source(replaced.view_of(), st_dp1)
+    assert d_lost.status is .Paused
+    assert d_lost.source_id == 0u64
+    let d_empty = artery.runtime_dbus.resolve_screencast_source([], st_dp1)
+    assert d_empty.status is .Paused
+
+    // Explicit all-outputs keeps its fixed bounding rect regardless of layout.
+    let st_all = sms_stream(artery.services.SOURCE_MONITOR, "all-outputs", -40i32, -20i32, 360u32, 160u32)
+    let d_all = artery.runtime_dbus.resolve_screencast_source(swapped.view_of(), st_all)
+    assert d_all.status is .Active
+    assert d_all.kind is .AllOutputs
+    assert d_all.x == -40i32 && d_all.y == -20i32 && d_all.width == 360i32 && d_all.height == 160i32
+
+    // Explicit virtual-primary and SOURCE_VIRTUAL keep their stored rectangle.
+    let st_primary = sms_stream(artery.services.SOURCE_MONITOR, "primary", 0i32, 0i32, 360u32, 160u32)
+    let d_primary = artery.runtime_dbus.resolve_screencast_source(swapped.view_of(), st_primary)
+    assert d_primary.status is .Active
+    assert d_primary.kind is .VirtualPrimary
+    assert d_primary.x == 0i32 && d_primary.y == 0i32 && d_primary.width == 360i32 && d_primary.height == 160i32
+    let st_virtual = sms_stream(artery.services.SOURCE_VIRTUAL, "DP-1", 10i32, 20i32, 300u32, 200u32)
+    let d_virtual = artery.runtime_dbus.resolve_screencast_source(swapped.view_of(), st_virtual)
+    assert d_virtual.status is .Active
+    assert d_virtual.kind is .VirtualPrimary
+    assert d_virtual.x == 10i32 && d_virtual.y == 20i32 && d_virtual.width == 300i32 && d_virtual.height == 200i32
+}
+
+test "screencast monitor source gpu plan follows reordered outputs and pauses on loss" {
+    let st_dp1 = sms_stream(artery.services.SOURCE_MONITOR, "DP-1", 0i32, 0i32, 200u32, 100u32)
+    let st_dp2 = sms_stream(artery.services.SOURCE_MONITOR, "DP-2", 200i32, 0i32, 160u32, 80u32)
+
+    let drm_initial: Vec<artery.runtime.DrmOutputSlot> = []
+    drm_initial.push(sms_drm_slot(11u64, "DP-1", 0u32, 0u32, 200u32, 100u32, 201u64))
+    drm_initial.push(sms_drm_slot(22u64, "DP-2", 200u32, 0u32, 160u32, 80u32, 202u64))
+    let outs_initial: Vec<vein.desktop.Output> = []
+    outs_initial.push(move sms_output(11u64, "DP-1", 200i32, 100i32, 0i32, 0i32))
+    outs_initial.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+    let d0 = artery.runtime_dbus.resolve_screencast_source(outs_initial.view_of(), st_dp1)
+    let .Some(p0) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_initial.view_of(), d0, st_dp1) else {
+        assert false
+        return
+    }
+    assert p0.source_id == 11u64 && p0.drm_index == 0u64 && p0.target_id == 201u64
+    assert p0.lx == 0i32 && p0.ly == 0i32 && p0.cw == 200i32 && p0.ch == 100i32
+    assert p0.origin_x == 0i32 && p0.origin_y == 0i32
+    let (b0, g0, r0, a0) = sms_gpu_target_pixel(p0.target_id, p0.lx + 10i32, p0.ly + 10i32, p0.cw, p0.ch)
+    assert b0 == 0u8 && g0 == 0u8 && r0 == 255u8 && a0 == 255u8
+
+    // Swap positions and reorder both the output and DRM lists.
+    let drm_swapped: Vec<artery.runtime.DrmOutputSlot> = []
+    drm_swapped.push(sms_drm_slot(22u64, "DP-2", 0u32, 0u32, 160u32, 80u32, 202u64))
+    drm_swapped.push(sms_drm_slot(11u64, "DP-1", 160u32, 0u32, 200u32, 100u32, 201u64))
+    let outs_swapped: Vec<vein.desktop.Output> = []
+    outs_swapped.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 0i32, 0i32))
+    outs_swapped.push(move sms_output(11u64, "DP-1", 200i32, 100i32, 160i32, 0i32))
+    let d1 = artery.runtime_dbus.resolve_screencast_source(outs_swapped.view_of(), st_dp1)
+    let .Some(p1) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_swapped.view_of(), d1, st_dp1) else {
+        assert false
+        return
+    }
+    assert p1.source_id == 11u64 && p1.drm_index == 1u64 && p1.target_id == 201u64
+    assert p1.lx == 0i32 && p1.ly == 0i32 && p1.cw == 200i32 && p1.ch == 100i32
+    assert p1.origin_x == 160i32 && p1.origin_y == 0i32
+    let (b1, g1, r1, a1) = sms_gpu_target_pixel(p1.target_id, p1.lx + 10i32, p1.ly + 10i32, p1.cw, p1.ch)
+    assert b1 == 0u8 && g1 == 0u8 && r1 == 255u8 && a1 == 255u8
+
+    // The second stream follows its own current output.
+    let d1b = artery.runtime_dbus.resolve_screencast_source(outs_swapped.view_of(), st_dp2)
+    let .Some(p1b) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_swapped.view_of(), d1b, st_dp2) else {
+        assert false
+        return
+    }
+    assert p1b.source_id == 22u64 && p1b.drm_index == 0u64 && p1b.target_id == 202u64
+    assert p1b.lx == 0i32 && p1b.ly == 0i32 && p1b.cw == 160i32 && p1b.ch == 80i32
+    assert p1b.origin_x == 0i32 && p1b.origin_y == 0i32
+    let (b1b, g1b, r1b, a1b) = sms_gpu_target_pixel(p1b.target_id, p1b.lx + 4i32, p1b.ly + 4i32, p1b.cw, p1b.ch)
+    assert b1b == 255u8 && g1b == 0u8 && r1b == 0u8 && a1b == 255u8
+
+    // Resize follows the new target rectangle.
+    let drm_resized: Vec<artery.runtime.DrmOutputSlot> = []
+    drm_resized.push(sms_drm_slot(22u64, "DP-2", 0u32, 0u32, 160u32, 80u32, 202u64))
+    drm_resized.push(sms_drm_slot(11u64, "DP-1", 120u32, 0u32, 240u32, 120u32, 201u64))
+    let outs_resized: Vec<vein.desktop.Output> = []
+    outs_resized.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 0i32, 0i32))
+    outs_resized.push(move sms_output(11u64, "DP-1", 240i32, 120i32, 120i32, 0i32))
+    let d2 = artery.runtime_dbus.resolve_screencast_source(outs_resized.view_of(), st_dp1)
+    let .Some(p2) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_resized.view_of(), d2, st_dp1) else {
+        assert false
+        return
+    }
+    assert p2.target_id == 201u64 && p2.lx == 0i32 && p2.ly == 0i32
+    assert p2.cw == 240i32 && p2.ch == 120i32
+    assert p2.origin_x == 120i32 && p2.origin_y == 0i32
+    let (b2, g2, r2, _) = sms_gpu_target_pixel(p2.target_id, p2.lx + 230i32, p2.ly + 110i32, p2.cw, p2.ch)
+    assert b2 == 0u8 && g2 == 0u8 && r2 == 255u8
+
+    // Negative desktop origin: readback stays local to the target (never a
+    // negative Vulkan source coordinate) while redaction origin is signed.
+    let drm_negative: Vec<artery.runtime.DrmOutputSlot> = []
+    drm_negative.push(sms_drm_slot(11u64, "DP-1", 0u32, 0u32, 200u32, 100u32, 201u64))
+    let outs_negative: Vec<vein.desktop.Output> = []
+    outs_negative.push(move sms_output(11u64, "DP-1", 200i32, 100i32, -40i32, -20i32))
+    let d_neg = artery.runtime_dbus.resolve_screencast_source(outs_negative.view_of(), st_dp1)
+    let .Some(p_neg) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_negative.view_of(), d_neg, st_dp1) else {
+        assert false
+        return
+    }
+    assert p_neg.lx == 0i32 && p_neg.ly == 0i32 && p_neg.cw == 200i32 && p_neg.ch == 100i32
+    assert p_neg.origin_x == -40i32 && p_neg.origin_y == -20i32
+    let (bn, gn, rn, _) = sms_gpu_target_pixel(p_neg.target_id, p_neg.lx + 10i32, p_neg.ly + 10i32, p_neg.cw, p_neg.ch)
+    assert bn == 0u8 && gn == 0u8 && rn == 255u8
+
+    // Losing DP-1 with a replacement at the old coordinates pauses the named
+    // stream: no plan, never target 203 (green replacement) and never target
+    // 202 (neighbouring display). The surviving DP-2 stream still plans.
+    let drm_replaced: Vec<artery.runtime.DrmOutputSlot> = []
+    drm_replaced.push(sms_drm_slot(33u64, "HDMI-1", 0u32, 0u32, 200u32, 100u32, 203u64))
+    drm_replaced.push(sms_drm_slot(22u64, "DP-2", 200u32, 0u32, 160u32, 80u32, 202u64))
+    let outs_replaced: Vec<vein.desktop.Output> = []
+    outs_replaced.push(move sms_output(33u64, "HDMI-1", 200i32, 100i32, 0i32, 0i32))
+    outs_replaced.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+    let d_lost = artery.runtime_dbus.resolve_screencast_source(outs_replaced.view_of(), st_dp1)
+    assert d_lost.status is .Paused
+    assert artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_replaced.view_of(), d_lost, st_dp1) is .None
+    let d_survive = artery.runtime_dbus.resolve_screencast_source(outs_replaced.view_of(), st_dp2)
+    let .Some(p_survive) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_replaced.view_of(), d_survive, st_dp2) else {
+        assert false
+        return
+    }
+    assert p_survive.target_id == 202u64 && p_survive.origin_x == 200i32
+    let (bs, gs, rs, _) = sms_gpu_target_pixel(p_survive.target_id, p_survive.lx + 5i32, p_survive.ly + 5i32, p_survive.cw, p_survive.ch)
+    assert bs == 255u8 && gs == 0u8 && rs == 0u8
+
+    // Explicit all-outputs stays on the desktop-framebuffer fallback and is
+    // never planned as a Vulkan output target.
+    let st_all = sms_stream(artery.services.SOURCE_MONITOR, "all-outputs", 0i32, 0i32, 360u32, 160u32)
+    let d_all = artery.runtime_dbus.resolve_screencast_source(outs_initial.view_of(), st_all)
+    assert d_all.kind is .AllOutputs && d_all.status is .Active
+    assert artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_initial.view_of(), d_all, st_all) is .None
+
+    // Explicit virtual-primary keeps fixed-rect containing-output lookup.
+    let st_primary = sms_stream(artery.services.SOURCE_MONITOR, "primary", 0i32, 0i32, 200u32, 100u32)
+    let d_primary = artery.runtime_dbus.resolve_screencast_source(outs_initial.view_of(), st_primary)
+    assert d_primary.kind is .VirtualPrimary
+    let .Some(p_primary) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_initial.view_of(), d_primary, st_primary) else {
+        assert false
+        return
+    }
+    assert p_primary.target_id == 201u64 && p_primary.cw == 200i32 && p_primary.ch == 100i32
+}
+
+test "screencast monitor source fallback crops followed monitor pixels and pauses on loss" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let rt = sms_new_rt(360u32, 160u32)?
+        let state = artery.state.ArteryState.new(360u32, 160u32)
+        let st_dp1 = sms_stream(artery.services.SOURCE_MONITOR, "DP-1", 0i32, 0i32, 200u32, 100u32)
+        let st_dp2 = sms_stream(artery.services.SOURCE_MONITOR, "DP-2", 200i32, 0i32, 160u32, 80u32)
+        let st_all = sms_stream(artery.services.SOURCE_MONITOR, "all-outputs", 0i32, 0i32, 360u32, 160u32)
+        let st_primary = sms_stream(artery.services.SOURCE_MONITOR, "primary", 0i32, 0i32, 360u32, 160u32)
+
+        // Initial two-monitor layout: DP-1 red at left, DP-2 blue at right.
+        rt.space.add_output(move sms_output(11u64, "DP-1", 200i32, 100i32, 0i32, 0i32))
+        rt.space.add_output(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 200i32, 100i32, 0u8, 0u8, 255u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 200i32, 0i32, 160i32, 80i32, 255u8, 0u8, 0u8)
+        let .Some(c0) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp1) else {
+            assert false
+            return
+        }
+        assert c0.source_id == 11u64 && c0.width == 200u32 && c0.height == 100u32
+        assert c0.origin_x == 0i32 && c0.origin_y == 0i32
+        let (cb0, cg0, cr0, ca0) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c0.width, 10i32, 10i32)
+        assert cb0 == 0u8 && cg0 == 0u8 && cr0 == 255u8 && ca0 == 255u8
+
+        // Swap positions and rebuild framebuffer at the new layout: DP-1 red
+        // moves to x=160, DP-2 blue moves to x=0.
+        rt.space.outputs = []
+        rt.space.add_output(move sms_output(22u64, "DP-2", 160i32, 80i32, 0i32, 0i32))
+        rt.space.add_output(move sms_output(11u64, "DP-1", 200i32, 100i32, 160i32, 0i32))
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 160i32, 80i32, 255u8, 0u8, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 160i32, 0i32, 200i32, 100i32, 0u8, 0u8, 255u8)
+        let .Some(c1) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp1) else {
+            assert false
+            return
+        }
+        assert c1.source_id == 11u64 && c1.width == 200u32 && c1.height == 100u32
+        assert c1.origin_x == 160i32 && c1.origin_y == 0i32
+        let (cb1, cg1, cr1, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c1.width, 10i32, 10i32)
+        assert cb1 == 0u8 && cg1 == 0u8 && cr1 == 255u8
+        // The second stream follows its own output to x=0 and sees blue pixels.
+        let .Some(c1b) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp2) else {
+            assert false
+            return
+        }
+        assert c1b.source_id == 22u64 && c1b.width == 160u32 && c1b.height == 80u32
+        assert c1b.origin_x == 0i32 && c1b.origin_y == 0i32
+        let (cb1b, cg1b, cr1b, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c1b.width, 5i32, 5i32)
+        assert cb1b == 255u8 && cg1b == 0u8 && cr1b == 0u8
+
+        // Resize DP-1 to 240x120 at x=120; the stream frame follows the new size.
+        rt.space.outputs = []
+        rt.space.add_output(move sms_output(22u64, "DP-2", 160i32, 80i32, 0i32, 0i32))
+        rt.space.add_output(move sms_output(11u64, "DP-1", 240i32, 120i32, 120i32, 0i32))
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 120i32, 80i32, 255u8, 0u8, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 120i32, 0i32, 240i32, 120i32, 0u8, 0u8, 255u8)
+        let .Some(c2) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp1) else {
+            assert false
+            return
+        }
+        assert c2.source_id == 11u64 && c2.width == 240u32 && c2.height == 120u32
+        assert c2.origin_x == 120i32 && c2.origin_y == 0i32
+        let (cb2, cg2, cr2, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c2.width, 230i32, 110i32)
+        assert cb2 == 0u8 && cg2 == 0u8 && cr2 == 255u8
+
+        // Negative desktop origin clips the visible overhang as before.
+        rt.space.outputs = []
+        rt.space.add_output(move sms_output(11u64, "DP-1", 200i32, 100i32, -40i32, -20i32))
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 160i32, 80i32, 0u8, 0u8, 255u8)
+        let .Some(c_neg) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp1) else {
+            assert false
+            return
+        }
+        assert c_neg.source_id == 11u64 && c_neg.width == 160u32 && c_neg.height == 80u32
+        assert c_neg.origin_x == 0i32 && c_neg.origin_y == 0i32
+        let (cbn, cgn, crn, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_neg.width, 0i32, 0i32)
+        assert cbn == 0u8 && cgn == 0u8 && crn == 255u8
+
+        // Disable DP-1 while an enabled replacement occupies its old coords:
+        // stream pauses, cast_buf untouched, replacement pixels never leak.
+        rt.space.outputs = []
+        let dp1_off = sms_output(11u64, "DP-1", 200i32, 100i32, 0i32, 0i32)
+        dp1_off.enabled = false
+        rt.space.add_output(move dp1_off)
+        rt.space.add_output(move sms_output(33u64, "HDMI-1", 200i32, 100i32, 0i32, 0i32))
+        rt.space.add_output(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 200i32, 100i32, 0u8, 255u8, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 200i32, 0i32, 160i32, 80i32, 255u8, 0u8, 0u8)
+        rt.dbus_state.cast_buf = std.Vec.filled(64u64, 0x5au8)
+        assert artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp1) is .None
+        assert rt.dbus_state.cast_buf.len() == 64u64 && rt.dbus_state.cast_buf[0] == 0x5au8
+        // Surviving DP-2 stream still flows with blue pixels.
+        let .Some(c_surv) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp2) else {
+            assert false
+            return
+        }
+        assert c_surv.source_id == 22u64 && c_surv.origin_x == 200i32
+        let (cbs, cgs, crs, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_surv.width, 5i32, 5i32)
+        assert cbs == 255u8 && cgs == 0u8 && crs == 0u8
+
+        // Unplug DP-1 entirely with HDMI-1 at identical old coordinates: still paused.
+        rt.space.outputs = []
+        rt.space.add_output(move sms_output(33u64, "HDMI-1", 200i32, 100i32, 0i32, 0i32))
+        rt.space.add_output(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+        rt.dbus_state.cast_buf = std.Vec.filled(64u64, 0x6bu8)
+        assert artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp1) is .None
+        assert rt.dbus_state.cast_buf.len() == 64u64 && rt.dbus_state.cast_buf[0] == 0x6bu8
+
+        // Reconnecting DP-1 by name at a new position resumes, never using HDMI-1.
+        rt.space.outputs = []
+        rt.space.add_output(move sms_output(33u64, "HDMI-1", 200i32, 100i32, 0i32, 0i32))
+        rt.space.add_output(move sms_output(11u64, "DP-1", 120i32, 90i32, 100i32, 0i32))
+        rt.space.add_output(move sms_output(22u64, "DP-2", 160i32, 80i32, 220i32, 0i32))
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 100i32, 100i32, 0u8, 255u8, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 100i32, 0i32, 120i32, 90i32, 0u8, 0u8, 255u8)
+        let .Some(c_resume) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_dp1) else {
+            assert false
+            return
+        }
+        assert c_resume.source_id == 11u64 && c_resume.width == 120u32 && c_resume.height == 90u32
+        assert c_resume.origin_x == 100i32 && c_resume.origin_y == 0i32
+        let (cbr, cgr, crr, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_resume.width, 5i32, 5i32)
+        assert cbr == 0u8 && cgr == 0u8 && crr == 255u8
+
+        // Explicit all-outputs still crops the full stored rectangle from the
+        // framebuffer regardless of output rearrangement.
+        let .Some(c_all) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_all) else {
+            assert false
+            return
+        }
+        assert c_all.source_id == 0u64 && c_all.width == 360u32 && c_all.height == 160u32
+        assert c_all.origin_x == 0i32 && c_all.origin_y == 0i32
+        let (cb_l, cg_l, cr_l, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_all.width, 5i32, 5i32)
+        assert cb_l == 0u8 && cg_l == 255u8 && cr_l == 0u8
+        let (cb_r, cg_r, cr_r, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_all.width, 105i32, 5i32)
+        assert cb_r == 0u8 && cg_r == 0u8 && cr_r == 255u8
+
+        // Explicit virtual-primary keeps its fixed stored rect when no named
+        // output list exists.
+        rt.space.outputs = []
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 180i32, 160i32, 10u8, 20u8, 30u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 180i32, 0i32, 180i32, 160i32, 40u8, 50u8, 60u8)
+        let .Some(c_primary) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_primary) else {
+            assert false
+            return
+        }
+        assert c_primary.source_id == 0u64 && c_primary.width == 360u32 && c_primary.height == 160u32
+        assert c_primary.origin_x == 0i32 && c_primary.origin_y == 0i32
+        let (cbp, cgp, crp, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_primary.width, 190i32, 10i32)
+        assert cbp == 40u8 && cgp == 50u8 && crp == 60u8
+
+        sms_drop_rt(move rt)
+    }
+}
