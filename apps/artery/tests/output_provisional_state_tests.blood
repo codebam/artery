@@ -175,3 +175,171 @@ test "logical_rect swaps dimensions for quarter-turn transforms and rejects infi
     let neg_rect = o.logical_rect()
     assert neg_rect.width == 2560 && neg_rect.height == 1440
 }
+
+priv fn ops_three_head_state() -> artery.state.ArteryState {
+    let state = artery.state.ArteryState.new(1920u32, 1080u32)
+    state.outputs.list = [
+        artery.state.outputs.OutputInfo {
+            name: "HEADLESS-1",
+            width: 1920u32,
+            height: 1080u32,
+            refresh_mhz: 60000u32,
+            x: 0i32,
+            y: 0i32,
+            active: true,
+            primary: true,
+            gpu_index: 0u64,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2",
+            width: 1920u32,
+            height: 1080u32,
+            refresh_mhz: 60000u32,
+            x: 1920i32,
+            y: 0i32,
+            mirror_of: .Some("HEADLESS-1"),
+            gpu_index: 0u64,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-3",
+            width: 1920u32,
+            height: 1080u32,
+            refresh_mhz: 60000u32,
+            x: 3840i32,
+            y: 0i32,
+            mirror_of: .Some("HEADLESS-1"),
+            gpu_index: 0u64,
+        },
+    ]
+    state
+}
+
+priv fn ops_disable_mirror_source(mut state: artery.state.ArteryState) {
+    state.outputs.begin_provisional("HEADLESS-1", 1000u64)
+    state.outputs.list[0].enabled = false
+    state.outputs.list[0].power = false
+    let rec = artery.state.outputs.reconcile_mirror_loss(mut state.outputs.list, "HEADLESS-1")
+    assert rec.changed
+    assert rec.promoted == .Some("DP-2")
+    let _ = state.outputs.ensure_active_desktop()
+    assert !state.outputs.list[0].enabled
+    assert state.outputs.list[1].mirror_of is .None
+    assert state.outputs.list[1].active && state.outputs.list[1].primary
+    assert state.outputs.list[2].mirror_of == .Some("DP-2")
+    assert !state.outputs.list[2].active && !state.outputs.list[2].primary
+}
+
+priv fn ops_assert_restored_group(state: artery.state.ArteryState) {
+    assert state.outputs.list.len() == 3
+    assert state.outputs.list[0].name == "HEADLESS-1"
+    assert state.outputs.list[0].enabled
+    assert state.outputs.list[0].power
+    assert state.outputs.list[0].active && state.outputs.list[0].primary
+    assert state.outputs.list[0].mirror_of is .None
+    assert state.outputs.list[1].name == "DP-2"
+    assert state.outputs.list[1].enabled
+    assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+    assert !state.outputs.list[1].active && !state.outputs.list[1].primary
+    assert state.outputs.list[2].name == "DP-3"
+    assert state.outputs.list[2].enabled
+    assert state.outputs.list[2].mirror_of == .Some("HEADLESS-1")
+    assert !state.outputs.list[2].active && !state.outputs.list[2].primary
+    assert state.outputs.enabled_count() == 1u64
+    assert state.outputs.active_name() == .Some("HEADLESS-1")
+    let (dw, dh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+    assert dw == 1920u32 && dh == 1080u32
+}
+
+test "mirror group provisional disable explicit revert restores source sinks and active desktop" {
+    let state = ops_three_head_state()
+    ops_disable_mirror_source(mut state)
+    assert state.outputs.provisional.len() == 1
+    assert state.outputs.revert("HEADLESS-1")
+    assert state.outputs.provisional.is_empty()
+    ops_assert_restored_group(state)
+}
+
+test "mirror group provisional disable timer expiry restores source sinks and active desktop" {
+    let state = ops_three_head_state()
+    ops_disable_mirror_source(mut state)
+    let expired = state.outputs.tick_provisional(1000u64 + artery.state.outputs.PROVISIONAL_REVERT_MS)
+    assert expired.len() == 1
+    assert expired[0] == "HEADLESS-1"
+    assert state.outputs.provisional.is_empty()
+    ops_assert_restored_group(state)
+}
+
+test "mirror group two provisional edits revert to pre-preview and confirm keeps promotion" {
+    let state = ops_three_head_state()
+    ops_disable_mirror_source(mut state)
+    state.outputs.begin_provisional("DP-2", 2000u64)
+    state.outputs.list[1].x = 77i32
+    assert state.outputs.provisional.len() == 1
+    assert state.outputs.provisional[0].output_name == "HEADLESS-1"
+    assert state.outputs.revert("DP-2")
+    ops_assert_restored_group(state)
+    assert state.outputs.list[1].x == 1920i32
+
+    let state2 = ops_three_head_state()
+    ops_disable_mirror_source(mut state2)
+    state2.outputs.begin_provisional("DP-2", 2000u64)
+    state2.outputs.list[1].x = 77i32
+    assert state2.outputs.confirm("DP-2")
+    assert state2.outputs.provisional.is_empty()
+    let expired = state2.outputs.tick_provisional(999_999_999u64)
+    assert expired.is_empty()
+    assert !state2.outputs.list[0].enabled
+    assert state2.outputs.list[1].mirror_of is .None
+    assert state2.outputs.list[1].active && state2.outputs.list[1].primary
+    assert state2.outputs.list[1].x == 77i32
+    assert state2.outputs.list[2].mirror_of == .Some("DP-2")
+}
+
+test "mirror group provisional unplug source never resurrects or dangles" {
+    let state = ops_three_head_state()
+    ops_disable_mirror_source(mut state)
+    let keep: Vec<artery.state.outputs.OutputInfo> = []
+    for i in 0..state.outputs.list.len() {
+        if state.outputs.list[i].name != "HEADLESS-1" {
+            keep.push(state.outputs.list[i].clone())
+        }
+    }
+    state.outputs.list = keep
+    let expired = state.outputs.tick_provisional(999_999_999u64)
+    assert expired.len() == 1
+    assert expired[0] == "HEADLESS-1"
+    assert state.outputs.find_index("HEADLESS-1") is .None
+    assert state.outputs.list.len() == 2
+    assert state.outputs.list[0].name == "DP-2"
+    assert state.outputs.list[0].mirror_of is .None
+    assert state.outputs.list[1].name == "DP-3"
+    assert state.outputs.list[1].mirror_of == .Some("DP-2")
+    assert state.outputs.mirror_source_name("DP-3") == "DP-2"
+
+    // Even when the preview is anchored on a sink, forgetting the unplugged
+    // source reconciles its snapshot group instead of dangling.
+    let state2 = ops_three_head_state()
+    state2.outputs.begin_provisional("DP-2", 1000u64)
+    state2.outputs.list[0].enabled = false
+    state2.outputs.list[0].power = false
+    let _ = artery.state.outputs.reconcile_mirror_loss(mut state2.outputs.list, "HEADLESS-1")
+    let _ = state2.outputs.ensure_active_desktop()
+    let keep2: Vec<artery.state.outputs.OutputInfo> = []
+    for i in 0..state2.outputs.list.len() {
+        if state2.outputs.list[i].name != "HEADLESS-1" {
+            keep2.push(state2.outputs.list[i].clone())
+        }
+    }
+    state2.outputs.list = keep2
+    state2.outputs.forget_output("HEADLESS-1")
+    assert state2.outputs.provisional.len() == 1
+    assert state2.outputs.revert("DP-2")
+    assert state2.outputs.provisional.is_empty()
+    assert state2.outputs.find_index("HEADLESS-1") is .None
+    assert state2.outputs.list.len() == 2
+    assert state2.outputs.list[0].name == "DP-2"
+    assert state2.outputs.list[0].mirror_of is .None
+    assert state2.outputs.list[1].name == "DP-3"
+    assert state2.outputs.list[1].mirror_of == .Some("DP-2")
+    assert state2.outputs.mirror_source_name("DP-3") == "DP-2"
+}

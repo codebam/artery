@@ -191,8 +191,8 @@ def wait_for(pred, secs):
     return pred()
 
 
-def query_transform():
-    """Send output.query and poll for its output.layout reply."""
+def query_layout():
+    """Send output.query and poll for its fresh output.layout reply."""
     before = layout_seq
     send({"type": "output.query"})
     end = time.monotonic() + 5.0
@@ -200,7 +200,71 @@ def query_transform():
         drain(min(0.2, max(0.01, end - time.monotonic())))
         if layout_seq > before:
             break
-    return transform_of(layout)
+    return layout
+
+
+def query_transform():
+    return transform_of(query_layout())
+
+
+def output_entry(msg, name):
+    if not msg:
+        return None
+    for out in msg.get("outputs", []):
+        if out.get("name") == name:
+            return out
+    return None
+
+
+def group_sig(msg):
+    def side(o):
+        if o is None:
+            return "missing"
+        return "%s/%s/x=%s/act=%s/prim=%s/en=%s" % (
+            o.get("role"), o.get("mirror_source", "-"), o.get("x"),
+            o.get("active"), o.get("primary"), o.get("enabled"))
+    return "A[" + side(output_entry(msg, "HEADLESS-1")) + "] B[" + side(output_entry(msg, "DP-2")) + "] C[" + side(output_entry(msg, "DP-3")) + "]"
+
+
+def group_setup_ok(msg):
+    a = output_entry(msg, "HEADLESS-1")
+    b = output_entry(msg, "DP-2")
+    c = output_entry(msg, "DP-3")
+    return (a is not None and a.get("enabled") is True and a.get("active") is True
+        and a.get("primary") is True and a.get("role") == "mirror-source"
+        and b is not None and b.get("enabled") is True and b.get("role") == "mirror-sink"
+        and b.get("mirror_source") == "HEADLESS-1"
+        and b.get("active") is False and b.get("primary") is False
+        and c is not None and c.get("enabled") is True and c.get("role") == "mirror-sink"
+        and c.get("mirror_source") == "HEADLESS-1"
+        and c.get("active") is False and c.get("primary") is False)
+
+
+def promoted_group_ok(msg):
+    a = output_entry(msg, "HEADLESS-1")
+    b = output_entry(msg, "DP-2")
+    c = output_entry(msg, "DP-3")
+    return (a is not None and a.get("enabled") is False and a.get("active") is False
+        and b is not None and b.get("enabled") is True and b.get("role") == "mirror-source"
+        and b.get("active") is True and b.get("primary") is True
+        and b.get("mirror_source") is None
+        and c is not None and c.get("enabled") is True and c.get("role") == "mirror-sink"
+        and c.get("mirror_source") == "DP-2"
+        and c.get("active") is False and c.get("primary") is False)
+
+
+def restored_group_ok(msg):
+    a = output_entry(msg, "HEADLESS-1")
+    b = output_entry(msg, "DP-2")
+    c = output_entry(msg, "DP-3")
+    return (a is not None and a.get("enabled") is True and a.get("active") is True
+        and a.get("primary") is True and a.get("role") == "mirror-source"
+        and b is not None and b.get("enabled") is True and b.get("role") == "mirror-sink"
+        and b.get("mirror_source") == "HEADLESS-1"
+        and b.get("active") is False and b.get("primary") is False
+        and c is not None and c.get("enabled") is True and c.get("role") == "mirror-sink"
+        and c.get("mirror_source") == "HEADLESS-1"
+        and c.get("active") is False and c.get("primary") is False)
 
 
 def wait_for_transform(want, secs):
@@ -246,6 +310,61 @@ while time.monotonic() < keep_until:
 print(f"case2_after_deadline={transform_of(layout)}")
 print(f"case2_query={query_transform()}")
 
+# --- Case 3: mirror group explicit revert ------------------------------
+# Reset the kept rotation first so DP-2/DP-3 (normal transform) can mirror.
+send({"type": "output.configure", "name": "HEADLESS-1", "transform": "normal"})
+reset_ok = wait_for_transform("normal", max(0.1, revert_secs - 0.25))
+send({"type": "output.confirm"})
+send({"type": "output.test_add", "name": "DP-2", "width": 1920, "height": 1080, "refresh": 60000})
+added_b = wait_for(lambda: output_entry(layout, "DP-2") is not None, 2.0)
+send({"type": "output.test_add", "name": "DP-3", "width": 1920, "height": 1080, "refresh": 60000})
+added_c = wait_for(lambda: output_entry(layout, "DP-3") is not None, 2.0)
+print(f"mirror_reset={'yes' if reset_ok and added_b and added_c else 'no:' + group_sig(layout)}")
+
+send({"type": "output.configure", "name": "DP-2", "mirror": "HEADLESS-1", "enabled": True})
+mirrored_b = wait_for(lambda: (output_entry(layout, "DP-2") or {}).get("mirror_source") == "HEADLESS-1", 2.0)
+send({"type": "output.confirm"})
+send({"type": "output.configure", "name": "DP-3", "mirror": "HEADLESS-1", "enabled": True})
+mirrored_c = wait_for(lambda: (output_entry(layout, "DP-3") or {}).get("mirror_source") == "HEADLESS-1", 2.0)
+send({"type": "output.confirm"})
+setup_ok = wait_for(lambda: group_setup_ok(layout), 2.0)
+print(f"mirror_setup={'yes' if mirrored_b and mirrored_c and setup_ok else 'no:' + group_sig(layout)}")
+
+# Disable A -> B promoted, C follows B; explicit revert restores all three.
+send({"type": "output.configure", "name": "HEADLESS-1", "enabled": False})
+promoted3 = wait_for(lambda: promoted_group_ok(layout), 3.0)
+print(f"case3_promoted={'yes' if promoted3 else 'no:' + group_sig(layout)}")
+send({"type": "output.revert", "name": "HEADLESS-1"})
+reverted3 = wait_for(lambda: restored_group_ok(layout), 3.0)
+print(f"case3_reverted={'yes' if reverted3 else 'no:' + group_sig(layout)}")
+q3 = query_layout()
+print(f"case3_query={'yes' if restored_group_ok(q3) else 'no:' + group_sig(q3)}")
+
+# --- Case 4: mirror group expiry restores automatically ----------------
+send({"type": "output.configure", "name": "HEADLESS-1", "enabled": False})
+promoted4 = wait_for(lambda: promoted_group_ok(layout), 3.0)
+print(f"case4_promoted={'yes' if promoted4 else 'no:' + group_sig(layout)}")
+expired4 = False
+deadline4 = time.monotonic() + revert_secs + 5.0
+while time.monotonic() < deadline4:
+    drain(0.2)
+    if restored_group_ok(layout):
+        expired4 = True
+        break
+print(f"case4_expired={'yes' if expired4 else 'no:' + group_sig(layout)}")
+q4 = query_layout()
+print(f"case4_query={'yes' if restored_group_ok(q4) else 'no:' + group_sig(q4)}")
+
+# --- Case 5: confirm keeps the promoted group past expiry --------------
+send({"type": "output.configure", "name": "HEADLESS-1", "enabled": False})
+promoted5 = wait_for(lambda: promoted_group_ok(layout), 3.0)
+print(f"case5_promoted={'yes' if promoted5 else 'no:' + group_sig(layout)}")
+send({"type": "output.confirm"})
+keep_until5 = time.monotonic() + revert_secs + 0.75
+while time.monotonic() < keep_until5:
+    drain(min(0.2, max(0.01, keep_until5 - time.monotonic())))
+print(f"case5_kept={'yes' if promoted_group_ok(layout) else 'no:' + group_sig(layout)}")
+
 # Still answering at the end is part of the contract.
 alive = query_transform()
 print(f"alive={'yes' if alive != 'missing' else 'no'}")
@@ -266,6 +385,16 @@ check "and a fresh query agrees the rotation is gone" "normal" "$(get after_expi
 check "a second risky configure applies" "180" "$(get case2_after_configure)"
 check "Keep (output.confirm) holds past the deadline" "180" "$(get case2_after_deadline)"
 check "and a fresh query still shows the kept rotation" "180" "$(get case2_query)"
+check "the headless rotation resets before mirror setup" "yes" "$(get mirror_reset)"
+check "DP-2 and DP-3 mirror HEADLESS-1 as a group" "yes" "$(get mirror_setup)"
+check "disabling the mirror source promotes DP-2 and reparents DP-3" "yes" "$(get case3_promoted)"
+check "explicit revert restores the whole mirror group" "yes" "$(get case3_reverted)"
+check "and a fresh query agrees the mirror group is restored" "yes" "$(get case3_query)"
+check "disabling the mirror source again arms the timer" "yes" "$(get case4_promoted)"
+check "letting the timer expire restores the whole mirror group" "yes" "$(get case4_expired)"
+check "and a fresh query agrees the expired group is restored" "yes" "$(get case4_query)"
+check "a group disable is provisional before confirm" "yes" "$(get case5_promoted)"
+check "Keep (output.confirm) holds the promoted mirror group past the deadline" "yes" "$(get case5_kept)"
 check "and the compositor is still answering at the end" "yes" "$(get alive)"
 
 if [ "$status" -ne 0 ] || [ "$failures" -ne 0 ]; then
