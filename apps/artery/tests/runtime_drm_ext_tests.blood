@@ -131,6 +131,8 @@ test "drm_ext apply_wlr_output_configs syncs mode position scale transform and V
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
         let rt = new_drm_ext_test_runtime()?
         let state = new_drm_ext_test_state()
+        // The request mode must be an existing output mode; apply never invents one.
+        rt.space.outputs[0].modes.push(vein.desktop.Mode.new(2560i32, 1440i32, 144000i32, false))
         rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
             connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32,
             x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-1",
@@ -194,6 +196,7 @@ test "drm_ext apply_wlr_output_configs guards VRR by dpms_on and clamps unsigned
     provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
         let rt = new_drm_ext_test_runtime()?
         let state = new_drm_ext_test_state()
+        rt.space.outputs[1].modes.push(vein.desktop.Mode.new(1280i32, 720i32, 75000i32, false))
         rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
             connector_id: 11u32, crtc_id: 21u32, mode_idx: 0u32,
             x: 1920u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-2",
@@ -237,6 +240,231 @@ test "drm_ext apply_wlr_output_configs guards VRR by dpms_on and clamps unsigned
         assert !state.pending_drm_power[0].1
         assert !state.outputs.list[si].enabled
         assert !state.outputs.list[si].power
+
+        destroy_drm_ext_test_runtime(move rt)
+    }
+}
+
+test "drm_ext apply_wlr_output_configs stages requests and reports success only after commit" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = new_drm_ext_test_runtime()?
+        let state = new_drm_ext_test_state()
+        rt.space.outputs[0].modes.push(vein.desktop.Mode.new(2560i32, 1440i32, 144000i32, false))
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-1",
+            dirty: false, output_id: 1u64,
+        })
+        let heads: Vec<vein.handlers.PendingOutputConfig> = []
+        heads.push(vein.handlers.PendingOutputConfig {
+            output_id: 1u64, enabled: true, x: 120i32, y: 30i32,
+            width: 2560i32, height: 1440i32, refresh_mhz: 144000i32,
+            scale: 2.0, transform: 1i32, custom_mode: false, adaptive_sync: .Some(false),
+        })
+        rt.handlers.output_mgmt.config_serial = 2u32
+        rt.handlers.output_mgmt.pending_output_requests.push(vein.handlers.PendingOutputRequest {
+            config_obj_id: 900u64,
+            mgr_obj_id: 0u64,
+            client_id: 0u64,
+            serial: 2u32,
+            prev_serial: 1u32,
+            apply: true,
+            resolved: false,
+            heads: move heads,
+        })
+
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+
+        assert rt.handlers.output_mgmt.config_serial == 2u32
+        assert rt.handlers.output_mgmt.committed_serial == 2u32
+        assert rt.handlers.output_mgmt.pending_output_requests.is_empty()
+        assert rt.handlers.output_mgmt.pending_output_configs.is_empty()
+        assert rt.space.outputs[0].x == 120i32 && rt.space.outputs[0].y == 30i32
+        assert rt.space.outputs[0].current_mode == 1u64
+        assert rt.space.outputs[0].modes.len() == 2u64
+        let pm = rt.space.outputs[0].physical_mode()
+        assert pm.width == 2560i32 && pm.height == 1440i32 && pm.refresh_mhz == 144000i32
+        assert rt.drm_outputs[0].width == 2560u32 && rt.drm_outputs[0].height == 1440u32
+        assert rt.drm_outputs[0].x == 120u32 && rt.drm_outputs[0].y == 30u32 && rt.drm_outputs[0].dirty
+        let si = state.outputs.find_index("DP-1") ?? 0u64
+        assert state.outputs.list[si].x == 120i32 && state.outputs.list[si].y == 30i32
+        assert state.outputs.list[si].width == 2560u32 && state.outputs.list[si].transform == "90"
+        assert state.needs_render
+
+        destroy_drm_ext_test_runtime(move rt)
+    }
+}
+
+test "drm_ext apply_wlr_output_configs second-head backend failure leaves no partial state" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = new_drm_ext_test_runtime()?
+        let state = new_drm_ext_test_state()
+        rt.drm = .Some(vein.backend.DrmDevice { handle: 0u64, fd: -1i32 })
+        rt.drm_sim.enabled = true
+        rt.space.outputs[1].x = 1920i32
+        rt.space.outputs[1].y = 0i32
+        // Logical outputs advertise the requested mode on both heads, but the
+        // second connector's backend mode list does not contain it.
+        rt.space.outputs[0].modes.push(vein.desktop.Mode.new(2560i32, 1440i32, 144000i32, false))
+        rt.space.outputs[1].modes.push(vein.desktop.Mode.new(2560i32, 1440i32, 144000i32, false))
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-1",
+            dirty: false, output_id: 1u64,
+        })
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 11u32, crtc_id: 21u32, mode_idx: 0u32,
+            x: 1920u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-2",
+            dirty: false, output_id: 2u64,
+        })
+        let m10: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1920u32, 1080u32, 60000u32, true),
+            drm_ext_test_mode(2560u32, 1440u32, 144000u32, false),
+        ]
+        let m11: Vec<vein.backend.DrmMode> = [
+            drm_ext_test_mode(1920u32, 1080u32, 60000u32, true),
+        ]
+        rt.drm_sim.connector_modes.push(artery.runtime.DrmSimConnectorModes { connector_id: 10u32, modes: m10.clone() })
+        rt.drm_sim.connector_modes.push(artery.runtime.DrmSimConnectorModes { connector_id: 11u32, modes: m11.clone() })
+        let heads: Vec<vein.handlers.PendingOutputConfig> = []
+        heads.push(vein.handlers.PendingOutputConfig {
+            output_id: 1u64, enabled: true, x: 160i32, y: 20i32,
+            width: 2560i32, height: 1440i32, refresh_mhz: 144000i32,
+            scale: 1.0, transform: 0i32, custom_mode: false, adaptive_sync: .None,
+        })
+        heads.push(vein.handlers.PendingOutputConfig {
+            output_id: 2u64, enabled: true, x: 40i32, y: 0i32,
+            width: 2560i32, height: 1440i32, refresh_mhz: 144000i32,
+            scale: 1.0, transform: 0i32, custom_mode: false, adaptive_sync: .None,
+        })
+        rt.handlers.output_mgmt.config_serial = 2u32
+        rt.handlers.output_mgmt.pending_output_requests.push(vein.handlers.PendingOutputRequest {
+            config_obj_id: 901u64, mgr_obj_id: 0u64, client_id: 0u64,
+            serial: 2u32, prev_serial: 1u32,
+            apply: true, resolved: false, heads: move heads,
+        })
+
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+
+        // Failure on the second head publishes nothing and leaves the first unchanged.
+        assert rt.handlers.output_mgmt.config_serial == 1u32
+        assert rt.handlers.output_mgmt.committed_serial == 1u32
+        assert rt.handlers.output_mgmt.pending_output_requests.is_empty()
+        assert rt.handlers.output_mgmt.pending_output_configs.is_empty()
+        assert rt.space.outputs[0].x == 0i32 && rt.space.outputs[0].current_mode == 0u64
+        assert rt.space.outputs[0].modes.len() == 2u64
+        assert rt.space.outputs[1].x == 1920i32 && rt.space.outputs[1].current_mode == 0u64
+        assert rt.space.outputs[1].modes.len() == 2u64
+        assert rt.drm_outputs[0].mode_idx == 0u32 && rt.drm_outputs[0].width == 1920u32
+        assert rt.drm_outputs[0].x == 0u32 && !rt.drm_outputs[0].dirty
+        assert rt.drm_outputs[1].mode_idx == 0u32 && rt.drm_outputs[1].width == 1920u32
+        assert rt.drm_outputs[1].x == 1920u32 && !rt.drm_outputs[1].dirty
+        let si0 = state.outputs.find_index("DP-1") ?? 0u64
+        let si1 = state.outputs.find_index("DP-2") ?? 0u64
+        assert state.outputs.list[si0].x == 0i32 && state.outputs.list[si0].width == 1920u32
+        assert state.outputs.list[si1].x == 1920i32 && state.outputs.list[si1].width == 1920u32
+        assert state.pending_drm_vrr.is_empty() && state.pending_drm_power.is_empty()
+
+        // Successful two-head apply after clearing the simulated backend refusal.
+        rt.drm_sim.output_config_fail_output_ids.push(2u64)
+        let heads2: Vec<vein.handlers.PendingOutputConfig> = []
+        heads2.push(vein.handlers.PendingOutputConfig {
+            output_id: 1u64, enabled: true, x: 160i32, y: 20i32,
+            width: 2560i32, height: 1440i32, refresh_mhz: 144000i32,
+            scale: 1.0, transform: 0i32, custom_mode: false, adaptive_sync: .None,
+        })
+        heads2.push(vein.handlers.PendingOutputConfig {
+            output_id: 2u64, enabled: true, x: 40i32, y: 0i32,
+            width: 1920i32, height: 1080i32, refresh_mhz: 60000i32,
+            scale: 1.0, transform: 0i32, custom_mode: false, adaptive_sync: .None,
+        })
+        rt.handlers.output_mgmt.config_serial = 2u32
+        rt.handlers.output_mgmt.pending_output_requests.push(vein.handlers.PendingOutputRequest {
+            config_obj_id: 902u64, mgr_obj_id: 0u64, client_id: 0u64,
+            serial: 2u32, prev_serial: 1u32,
+            apply: true, resolved: false, heads: move heads2,
+        })
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+        assert rt.handlers.output_mgmt.config_serial == 1u32
+        assert rt.handlers.output_mgmt.committed_serial == 1u32
+        assert rt.space.outputs[0].x == 0i32 && rt.space.outputs[1].x == 1920i32
+        assert rt.space.outputs[0].modes.len() == 2u64
+        rt.drm_sim.output_config_fail_output_ids = []
+        let heads3: Vec<vein.handlers.PendingOutputConfig> = []
+        heads3.push(vein.handlers.PendingOutputConfig {
+            output_id: 1u64, enabled: true, x: 160i32, y: 20i32,
+            width: 2560i32, height: 1440i32, refresh_mhz: 144000i32,
+            scale: 1.0, transform: 0i32, custom_mode: false, adaptive_sync: .None,
+        })
+        heads3.push(vein.handlers.PendingOutputConfig {
+            output_id: 2u64, enabled: true, x: 40i32, y: 0i32,
+            width: 1920i32, height: 1080i32, refresh_mhz: 60000i32,
+            scale: 1.0, transform: 0i32, custom_mode: false, adaptive_sync: .None,
+        })
+        rt.handlers.output_mgmt.config_serial = 2u32
+        rt.handlers.output_mgmt.pending_output_requests.push(vein.handlers.PendingOutputRequest {
+            config_obj_id: 903u64, mgr_obj_id: 0u64, client_id: 0u64,
+            serial: 2u32, prev_serial: 1u32,
+            apply: true, resolved: false, heads: move heads3,
+        })
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+        assert rt.handlers.output_mgmt.config_serial == 2u32
+        assert rt.handlers.output_mgmt.committed_serial == 2u32
+        assert rt.space.outputs[0].x == 160i32 && rt.space.outputs[1].x == 40i32
+        assert rt.drm_outputs[0].mode_idx == 1u32 && rt.drm_outputs[0].width == 2560u32
+        assert rt.drm_outputs[1].mode_idx == 0u32 && rt.drm_outputs[1].x == 40u32
+
+        destroy_drm_ext_test_runtime(move rt)
+    }
+}
+
+test "drm_ext apply_wlr_output_configs stale and test requests do not mutate state" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let rt = new_drm_ext_test_runtime()?
+        let state = new_drm_ext_test_state()
+        rt.space.outputs[0].modes.push(vein.desktop.Mode.new(1280i32, 720i32, 60000i32, false))
+        rt.drm_outputs.push(artery.runtime.DrmOutputSlot {
+            connector_id: 10u32, crtc_id: 20u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 1920u32, height: 1080u32, refresh_mhz: 60000i32, name: "DP-1",
+            dirty: false, output_id: 1u64,
+        })
+        // Stale serial is cancelled without touching layout or serial.
+        let stale: Vec<vein.handlers.PendingOutputConfig> = []
+        stale.push(vein.handlers.PendingOutputConfig {
+            output_id: 1u64, enabled: true, x: 111i32, y: 0i32,
+            width: 1280i32, height: 720i32, refresh_mhz: 60000i32,
+            scale: 1.0, transform: 0i32, custom_mode: false, adaptive_sync: .None,
+        })
+        rt.handlers.output_mgmt.pending_output_requests.push(vein.handlers.PendingOutputRequest {
+            config_obj_id: 910u64, mgr_obj_id: 0u64, client_id: 0u64,
+            serial: 999u32, prev_serial: 999u32, apply: true, resolved: false, heads: move stale,
+        })
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+        assert rt.handlers.output_mgmt.config_serial == 1u32
+        assert rt.space.outputs[0].x == 0i32 && rt.space.outputs[0].current_mode == 0u64
+        assert rt.drm_outputs[0].width == 1920u32 && !rt.drm_outputs[0].dirty
+        assert rt.handlers.output_mgmt.pending_output_requests.is_empty()
+
+        // Test validates the whole request but never mutates output state or serial.
+        let test_heads: Vec<vein.handlers.PendingOutputConfig> = []
+        test_heads.push(vein.handlers.PendingOutputConfig {
+            output_id: 1u64, enabled: true, x: 222i32, y: 10i32,
+            width: 1280i32, height: 720i32, refresh_mhz: 60000i32,
+            scale: 2.0, transform: 1i32, custom_mode: false, adaptive_sync: .Some(true),
+        })
+        rt.handlers.output_mgmt.pending_output_requests.push(vein.handlers.PendingOutputRequest {
+            config_obj_id: 911u64, mgr_obj_id: 0u64, client_id: 0u64,
+            serial: 1u32, prev_serial: 1u32,
+            apply: false, resolved: false, heads: move test_heads,
+        })
+        artery.runtime_drm_ext.apply_wlr_output_configs(mut rt, mut state)
+        assert rt.handlers.output_mgmt.config_serial == 1u32
+        assert rt.space.outputs[0].x == 0i32 && rt.space.outputs[0].scale == 1i32
+        assert rt.space.outputs[0].current_mode == 0u64 && rt.space.outputs[0].modes.len() == 2u64
+        assert rt.drm_outputs[0].width == 1920u32 && !rt.drm_outputs[0].dirty
+        assert state.outputs.list[0].x == 0i32 && state.outputs.list[0].width == 1920u32
+        assert rt.handlers.output_mgmt.pending_output_requests.is_empty()
+        assert rt.handlers.output_mgmt.pending_output_configs.is_empty()
 
         destroy_drm_ext_test_runtime(move rt)
     }
