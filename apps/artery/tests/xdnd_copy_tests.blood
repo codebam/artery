@@ -1,0 +1,384 @@
+namespace artery.runtime
+
+// Unit coverage for the X11 -> Wayland XDND COPY bridge:
+//   * X11 type-list -> Wayland MIME mapping (text and text/uri-list)
+//   * X11Wm XdndEnter/Position/Drop/Leave/Destroy and lock gating
+//   * SelectionState compositor-owned external drag accept/drop/finish/reject/cancel
+//     while ordinary clipboard/PRIMARY ownership is untouched.
+
+priv fn xdnd_test_wm() -> vein.xwayland.X11Wm {
+    vein.xwayland.X11Wm {
+        handle: 0u64,
+        root: 1u32,
+        wm_window: 2u32,
+        client_scale: 1i32,
+        publish_xsettings: false,
+        xsettings_serial: 1u32,
+        focus: .None,
+        keyboard_grabbed_win: 0u32,
+        auto_focus_on_map: true,
+        locked: false,
+        windows: [],
+        selection: vein.xwayland.SelectionBridgeState.new(),
+        pending_activations: [],
+        pending_parent_changes: [],
+        pending_props_changes: [],
+    }
+}
+
+priv fn xdnd_test_offer(obj_id: u64, dev_id: u64, client_id: u64) -> vein.handlers.DataOfferRecord {
+    vein.handlers.DataOfferRecord {
+        obj_id: obj_id,
+        device_id: dev_id,
+        client_id: client_id,
+        source_id: vein.handlers.X11_DND_SOURCE_ID,
+        is_internal: false,
+        is_primary: false,
+        is_dnd: true,
+        dnd_actions: 0u32,
+        preferred_action: 0u32,
+        selected_action: 0u32,
+        accepted: false,
+        finished: false,
+    }
+}
+
+priv fn xdnd_test_req(
+    client_id: u64,
+    obj_id: u64,
+    iface_idx: u32,
+    opcode: u32,
+    args: [vein.wl.RawArg],
+) -> vein.wl.WlEvent {
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = client_id
+    raw.obj_id = obj_id
+    raw.iface_idx = iface_idx
+    raw.opcode = opcode
+    raw.arg_count = args.len().to_u32()
+    for i in 0..args.len() {
+        raw.args[i] = args[i]
+    }
+    vein.wl.WlEvent { raw, payload: [] }
+}
+
+priv fn xdnd_test_accept(offer_obj: u64, serial: u32, mime: str) -> vein.wl.WlEvent {
+    let payload: Vec<u8> = []
+    let ma = vein.wl.push_str(mut payload, mime)
+    let args: [vein.wl.RawArg] = [vein.wl.RawArg.uint(serial), ma]
+    let raw = vein.wl.RawEvent.zero()
+    raw.kind = vein.wl.EV_REQUEST
+    raw.client_id = 2u64
+    raw.obj_id = offer_obj
+    raw.iface_idx = vein.proto.IFACE_WL_DATA_OFFER
+    raw.opcode = vein.proto.REQ_WL_DATA_OFFER_ACCEPT
+    raw.arg_count = 2u32
+    raw.args[0] = args[0]
+    raw.args[1] = args[1]
+    vein.wl.WlEvent { raw, payload: payload.clone() }
+}
+
+test "xdnd copy maps X11 text and text/uri-list type lists to Wayland MIMEs" {
+    let (mimes, atoms) = vein.xwayland.xdnd_offer_mimes_for_types(
+        [26u32, 49u32, 48u32],
+        26u32,
+        49u32,
+        48u32,
+        104u32,
+    )
+    assert mimes.len() == 2u64
+    assert mimes[0] == "text/plain;charset=utf-8"
+    assert mimes[1] == "text/plain"
+    assert atoms[0] == 26u32
+    assert atoms[1] == 26u32
+
+    let (uri_mimes, uri_atoms) = vein.xwayland.xdnd_offer_mimes_for_types(
+        [104u32],
+        26u32,
+        49u32,
+        48u32,
+        104u32,
+    )
+    assert uri_mimes.len() == 1u64
+    assert uri_mimes[0] == "text/uri-list"
+    assert uri_atoms[0] == 104u32
+
+    // Mixed offer advertises both; UTF8_STRING wins over text/plain;charset=utf-8
+    // even when the source listed the plain type first.
+    let (mixed_mimes, mixed_atoms) = vein.xwayland.xdnd_offer_mimes_for_types(
+        [49u32, 104u32, 26u32],
+        26u32,
+        49u32,
+        48u32,
+        104u32,
+    )
+    assert mixed_mimes.len() == 3u64
+    assert mixed_mimes[0] == "text/uri-list"
+    assert mixed_mimes[1] == "text/plain;charset=utf-8"
+    assert mixed_mimes[2] == "text/plain"
+    assert mixed_atoms[0] == 104u32
+    assert mixed_atoms[1] == 26u32
+    assert mixed_atoms[2] == 26u32
+
+    // text/plain;charset=utf-8 is preferred when UTF8_STRING is absent.
+    let (plain_mimes, plain_atoms) = vein.xwayland.xdnd_offer_mimes_for_types(
+        [48u32, 49u32],
+        26u32,
+        49u32,
+        48u32,
+        104u32,
+    )
+    assert plain_mimes.len() == 2u64
+    assert plain_atoms[0] == 49u32
+    assert plain_atoms[1] == 49u32
+
+    // Unknown/unsupported types produce no Wayland MIME.
+    let (none_mimes, none_atoms) = vein.xwayland.xdnd_offer_mimes_for_types(
+        [99u32],
+        26u32,
+        49u32,
+        48u32,
+        104u32,
+    )
+    assert none_mimes.is_empty()
+    assert none_atoms.is_empty()
+
+    assert vein.xwayland.xdnd_find_mime_atom(mixed_mimes.view_of(), mixed_atoms.view_of(), "text/uri-list") == 104u32
+    assert vein.xwayland.xdnd_find_mime_atom(mixed_mimes.view_of(), mixed_atoms.view_of(), "text/html") == 0u32
+}
+
+test "xdnd copy x11wm enter position drop finish leave destroy and lock gating" {
+    provide { vein.xwayland.VeinXwaylandSys } {
+        let wm = xdnd_test_wm()
+        wm.selection.xdnd.leave_atom = 103u32
+        wm.selection.xdnd.uri_list_atom = 104u32
+        wm.selection.xdnd.prop_atom = 105u32
+
+        let enter = vein.xwayland.RawX11Event {
+            kind: vein.xwayland.X11_EV_CLIENT_MESSAGE,
+            window: wm.root,
+            atom: vein.xwayland.ATOM_XDND_ENTER,
+            data0: 0x500u32,
+            data1: 5u32 << 24u32,
+            data2: 26u32,
+            data3: 49u32,
+            data4: 104u32,
+            ..vein.xwayland.RawX11Event.zero()
+        }
+        wm.handle_event(enter)
+        assert wm.selection.xdnd.active
+        assert wm.selection.xdnd.drag_seq == 1u64
+        assert wm.selection.xdnd.source_win == 0x500u32
+        assert wm.selection.xdnd.target_win == wm.root
+        assert wm.selection.xdnd.version == 5u32
+        assert wm.selection.xdnd.mimes.len() == 3u64
+        assert wm.selection.xdnd.mimes[0] == "text/uri-list"
+        assert wm.selection.xdnd.mimes[1] == "text/plain;charset=utf-8"
+        assert wm.selection.xdnd.mimes[2] == "text/plain"
+        assert wm.selection.xdnd.mime_atoms[0] == 104u32
+        assert wm.selection.xdnd.mime_atoms[1] == 26u32
+
+        // Position records coordinates/time for the valid source.
+        let packed = (12u32 & 0xffffu32) | ((34u32 & 0xffffu32) << 16u32)
+        let pos = vein.xwayland.RawX11Event {
+            kind: vein.xwayland.X11_EV_CLIENT_MESSAGE,
+            window: wm.root,
+            atom: vein.xwayland.ATOM_XDND_POSITION,
+            data0: 0x500u32,
+            data1: 0u32,
+            data2: packed,
+            data3: 777u32,
+            data4: vein.xwayland.ATOM_XDND_ACTION_COPY,
+            ..vein.xwayland.RawX11Event.zero()
+        }
+        wm.handle_event(pos)
+        assert wm.selection.xdnd.last_x == 12i32
+        assert wm.selection.xdnd.last_y == 34i32
+        assert wm.selection.xdnd.last_time == 777u32
+
+        // Position from a different source cannot move the active drag.
+        let bogus_pos = vein.xwayland.RawX11Event {
+            kind: vein.xwayland.X11_EV_CLIENT_MESSAGE,
+            window: wm.root,
+            atom: vein.xwayland.ATOM_XDND_POSITION,
+            data0: 0x600u32,
+            data1: 0u32,
+            data2: packed,
+            data3: 778u32,
+            ..vein.xwayland.RawX11Event.zero()
+        }
+        wm.handle_event(bogus_pos)
+        assert wm.selection.xdnd.last_time == 777u32
+
+        // Drop marks the active drag dropped and preserves the drop timestamp.
+        let drop = vein.xwayland.RawX11Event {
+            kind: vein.xwayland.X11_EV_CLIENT_MESSAGE,
+            window: wm.root,
+            atom: vein.xwayland.ATOM_XDND_DROP,
+            data0: 0x500u32,
+            data1: 0u32,
+            data2: 888u32,
+            ..vein.xwayland.RawX11Event.zero()
+        }
+        wm.handle_event(drop)
+        assert wm.selection.xdnd.dropped
+        assert wm.selection.xdnd.drop_time == 888u32
+
+        // Transfer request maps the accepted MIME to the source type atom once.
+        assert wm.xdnd_begin_transfer("text/uri-list")
+        assert wm.selection.xdnd.transfer_requested
+        assert wm.selection.xdnd.transfer_active
+        assert wm.selection.xdnd.transfer_type == 104u32
+        assert wm.selection.xdnd.transfer_mime == "text/uri-list"
+        assert wm.selection.xdnd.transfer_prop == 105u32
+        assert !wm.xdnd_begin_transfer("text/plain")
+
+        // Finish clears the active drag state and is idempotent.
+        wm.xdnd_finish(true)
+        assert wm.selection.xdnd.finished_sent
+        assert !wm.selection.xdnd.active
+        assert !wm.selection.xdnd.dropped
+        assert !wm.selection.xdnd.transfer_active
+        assert !wm.selection.xdnd.transfer_requested
+        let seq1 = wm.selection.xdnd.drag_seq
+        wm.xdnd_finish(true)
+        assert wm.selection.xdnd.drag_seq == seq1
+        assert wm.selection.xdnd.finished_sent
+
+        // A new drag gets a new sequence; XdndLeave clears it.
+        let enter2 = vein.xwayland.RawX11Event {
+            kind: vein.xwayland.X11_EV_CLIENT_MESSAGE,
+            window: wm.root,
+            atom: vein.xwayland.ATOM_XDND_ENTER,
+            data0: 0x501u32,
+            data1: 5u32 << 24u32,
+            data2: 26u32,
+            ..vein.xwayland.RawX11Event.zero()
+        }
+        wm.handle_event(enter2)
+        assert wm.selection.xdnd.active
+        assert wm.selection.xdnd.drag_seq == 2u64
+        assert !wm.selection.xdnd.finished_sent
+        let leave = vein.xwayland.RawX11Event {
+            kind: vein.xwayland.X11_EV_CLIENT_MESSAGE,
+            window: wm.root,
+            atom: 103u32,
+            data0: 0x501u32,
+            ..vein.xwayland.RawX11Event.zero()
+        }
+        wm.handle_event(leave)
+        assert !wm.selection.xdnd.active
+        assert !wm.selection.xdnd.dropped
+
+        // Session lock aborts active XDND state and rejects transfers.
+        wm.handle_event(enter2)
+        assert wm.selection.xdnd.active
+        wm.set_locked(true)
+        assert wm.locked
+        assert !wm.selection.xdnd.active
+        assert !wm.selection.xdnd.dropped
+        assert !wm.xdnd_begin_transfer("text/plain")
+        wm.set_locked(false)
+
+        // Destroying the source window aborts an active drag.
+        wm.handle_event(enter2)
+        assert wm.selection.xdnd.active
+        wm.windows.push(vein.xwayland.X11WindowState.new(0x501u32))
+        let destroy = vein.xwayland.RawX11Event {
+            kind: vein.xwayland.X11_EV_DESTROY_NOTIFY,
+            window: 0x501u32,
+            ..vein.xwayland.RawX11Event.zero()
+        }
+        wm.handle_event(destroy)
+        assert !wm.selection.xdnd.active
+        assert wm.selection.xdnd.drag_seq == 4u64
+    }
+}
+
+test "xdnd copy selection external drag accept drop finish reject cancel preserves clipboard" {
+    provide { vein.VeinSys } {
+        let s = vein.handlers.SelectionState.new()
+        let copy = vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+
+        // Ordinary selection ownership that must never be disturbed by XDND.
+        s.clipboard_source = 900u64
+        s.primary_source = 901u64
+
+        assert s.start_x11_drag(["text/plain;charset=utf-8", "text/plain"], copy)
+        assert s.dnd_active
+        assert s.dnd_x11_origin
+        assert s.dnd_source_id == vein.handlers.X11_DND_SOURCE_ID
+        assert s.dnd_x11_mimes.len() == 2u64
+        assert s.dnd_x11_actions == copy
+        assert !s.dnd_rejected
+
+        // Locked state refuses starting an external drag.
+        s.session_locked = true
+        assert !s.start_x11_drag(["text/uri-list"], copy)
+        assert s.dnd_x11_origin
+        s.session_locked = false
+
+        // Target negotiates COPY and accepts the UTF-8 text MIME.
+        s.dnd_target_device_id = 22u64
+        s.dnd_target_surface_id = 30u64
+        s.offers.push(xdnd_test_offer(201u64, 22u64, 2u64))
+        let set_actions = xdnd_test_req(2u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_SET_ACTIONS, [
+            vein.wl.RawArg.uint(copy),
+            vein.wl.RawArg.uint(copy),
+        ])
+        assert s.handle_event(set_actions)
+        assert s.offers[0].selected_action == copy
+        assert s.dnd_selected_action == copy
+
+        assert s.handle_event(xdnd_test_accept(201u64, 1u32, "text/plain;charset=utf-8"))
+        assert s.offers[0].accepted
+        assert s.dnd_accepted_mime == "text/plain;charset=utf-8"
+        assert !s.dnd_rejected
+
+        // Drop posts wl_data_device.drop and keeps DnD state until finish().
+        s.dnd_drop()
+        assert !s.dnd_active
+        assert s.dnd_drop_performed
+        assert s.dnd_x11_origin
+        assert s.dnd_source_id == vein.handlers.X11_DND_SOURCE_ID
+
+        let finish = xdnd_test_req(2u64, 201u64, vein.proto.IFACE_WL_DATA_OFFER, vein.proto.REQ_WL_DATA_OFFER_FINISH, [])
+        assert s.handle_event(finish)
+        assert s.offers[0].finished
+        assert s.dnd_finished
+        s.finish_x11_drag()
+        assert !s.dnd_x11_origin
+        assert !s.dnd_finished
+        assert s.dnd_x11_mimes.is_empty()
+        assert s.offers.is_empty()
+        assert s.clipboard_source == 900u64
+        assert s.primary_source == 901u64
+
+        // Explicit target rejection (empty accept) marks rejected and cancel
+        // cleans synthetic offers without touching clipboard/PRIMARY ownership.
+        assert s.start_x11_drag(["text/uri-list"], copy)
+        s.dnd_target_device_id = 22u64
+        s.dnd_target_surface_id = 31u64
+        s.offers.push(xdnd_test_offer(202u64, 22u64, 2u64))
+        assert s.handle_event(xdnd_test_accept(202u64, 2u32, ""))
+        assert !s.offers[0].accepted
+        assert s.dnd_accepted_mime == ""
+        assert s.dnd_rejected
+        s.cancel_x11_drag()
+        assert !s.dnd_active
+        assert !s.dnd_x11_origin
+        assert !s.dnd_rejected
+        assert s.dnd_x11_mimes.is_empty()
+        assert s.offers.is_empty()
+        assert s.clipboard_source == 900u64
+        assert s.primary_source == 901u64
+
+        // Session lock also blocks a fresh external drag.
+        s.session_locked = true
+        assert !s.start_x11_drag(["text/plain"], copy)
+        assert !s.dnd_x11_origin
+        assert s.clipboard_source == 900u64
+        assert s.primary_source == 901u64
+    }
+}

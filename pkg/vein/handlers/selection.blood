@@ -5,6 +5,9 @@ namespace vein.handlers
 // zwlr_data_control_manager_v1 + ext_data_control_manager_v1
 
 pub const DND_VALID_ACTIONS: u32 = 7u32 // COPY (1) | MOVE (2) | ASK (4)
+/// Synthetic source id used while an X11-originated XDND drag is bridged to Wayland.
+/// It never lives in `sources`; XDND state is carried by the `dnd_x11_*` fields.
+pub const X11_DND_SOURCE_ID: u64 = 0xffff_ffff_ffff_fff0u64
 pub const MAX_RECENT_USER_SERIALS: u64 = 64u64
 pub const MAX_SOURCE_MIMES: u64 = 32u64
 pub const MAX_MIME_LEN: u64 = 1024u64
@@ -84,6 +87,10 @@ pub struct SelectionState {
     pub dnd_accepted_mime: str
     pub dnd_drop_performed: bool
     pub dnd_finished: bool
+    pub dnd_x11_origin: bool = false
+    pub dnd_x11_mimes: Vec<str> = []
+    pub dnd_x11_actions: u32 = 0u32
+    pub dnd_rejected: bool = false
     pub sources: Vec<DataSourceRecord>
     pub offers: Vec<DataOfferRecord>
     pub pending_receives: Vec<PendingReceive>
@@ -333,7 +340,20 @@ priv fn SelectionState.create_dnd_offer(mut s: SelectionState, dev_id: u64, clie
         finished: false,
     })
     vein.wl.post_event(dev_id, vein.proto.EV_WL_DATA_DEVICE_DATA_OFFER, [sel_new_id_arg(offer_id)], [])
-    if s.find_source_idx(src_id) is .Some(i) {
+    if s.dnd_x11_origin && src_id == X11_DND_SOURCE_ID {
+        let mimes = s.dnd_x11_mimes.clone()
+        let dnd_actions = s.dnd_x11_actions
+        for m in mimes {
+            let p: Vec<u8> = []
+            let ma = vein.wl.push_str(mut p, m)
+            vein.wl.post_event(offer_id, vein.proto.EV_WL_DATA_OFFER_OFFER, [ma], p.view_of())
+        }
+        if ver >= 3u32 && dnd_actions != 0u32 {
+            vein.wl.post_event(offer_id, vein.proto.EV_WL_DATA_OFFER_SOURCE_ACTIONS, [
+                vein.wl.RawArg.uint(dnd_actions),
+            ], [])
+        }
+    } else if s.find_source_idx(src_id) is .Some(i) {
         let mimes = s.sources[i].mimes.clone()
         let dnd_actions = s.sources[i].dnd_actions
         for m in mimes {
@@ -363,6 +383,9 @@ pub fn SelectionState.start_touch_drag(
             s.cancel_source(src_id)
         }
         return false
+    }
+    if s.dnd_x11_origin {
+        s.cancel_x11_drag()
     }
     if s.dnd_active {
         s.dnd_cancel()
@@ -448,6 +471,7 @@ pub fn SelectionState.dnd_motion(
     s.dnd_preferred_action = 0u32
     s.dnd_selected_action = 0u32
     s.dnd_accepted_mime = ""
+    s.dnd_rejected = false
     if target_surface_id == 0u64 || target_client_id == 0u64 {
         return
     }
@@ -520,6 +544,88 @@ pub fn SelectionState.dnd_cancel(mut s: SelectionState) needs { vein.VeinSys } {
         s.cancel_source(s.dnd_source_id)
     }
     s.clear_dnd_fields()
+}
+
+/// Start an X11-originated XDND COPY drag as a compositor-owned Wayland data source.
+/// Returns false while the session is locked.
+pub fn SelectionState.start_x11_drag(mut s: SelectionState, mimes: Vec<str>, actions: u32) -> bool needs { vein.VeinSys } {
+    if s.session_locked {
+        return false
+    }
+    if s.dnd_x11_origin {
+        s.cancel_x11_drag()
+    }
+    if s.dnd_active {
+        s.dnd_cancel()
+    }
+    s.clear_dnd_fields()
+    s.dnd_drop_performed = false
+    s.dnd_finished = false
+    s.dnd_rejected = false
+    s.active_dnd_source = X11_DND_SOURCE_ID
+    s.active_dnd_origin = 0u64
+    s.dnd_active = true
+    s.dnd_is_touch = false
+    s.dnd_touch_slot = -1i32
+    s.dnd_source_id = X11_DND_SOURCE_ID
+    s.dnd_source_client_id = 0u64
+    s.dnd_origin_surface_id = 0u64
+    s.dnd_origin_client_id = 0u64
+    s.dnd_icon_surface_id = 0u64
+    s.dnd_target_surface_id = 0u64
+    s.dnd_target_device_id = 0u64
+    s.dnd_serial = 0u32
+    s.dnd_offer_actions = 0u32
+    s.dnd_preferred_action = 0u32
+    s.dnd_selected_action = 0u32
+    s.dnd_accepted_mime = ""
+    s.dnd_x11_origin = true
+    s.dnd_x11_mimes = mimes.clone()
+    let copy = vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+    s.dnd_x11_actions = if (actions & copy) != 0u32 { copy } else { 0u32 }
+    true
+}
+
+priv fn SelectionState.destroy_x11_dnd_offers(mut s: SelectionState) needs { vein.VeinSys } {
+    let stale: Vec<u64> = []
+    for o in s.offers {
+        if o.is_dnd && o.source_id == X11_DND_SOURCE_ID {
+            stale.push(o.obj_id)
+        }
+    }
+    for oid in stale {
+        vein.wl.destroy_resource(oid)
+    }
+    s.offers.retain { o => !(o.is_dnd && o.source_id == X11_DND_SOURCE_ID) }
+}
+
+/// Cancel an X11-originated drag, telling the Wayland target to leave and dropping
+/// synthetic offers without touching ordinary clipboard/PRIMARY state.
+pub fn SelectionState.cancel_x11_drag(mut s: SelectionState) needs { vein.VeinSys } {
+    if s.dnd_active {
+        s.dnd_cancel()
+    } else {
+        s.clear_dnd_fields()
+    }
+    s.destroy_x11_dnd_offers()
+    s.dnd_x11_origin = false
+    s.dnd_x11_mimes = []
+    s.dnd_x11_actions = 0u32
+    s.dnd_rejected = false
+    s.dnd_drop_performed = false
+    s.dnd_finished = false
+}
+
+/// Clean up after a successful X11-originated Wayland drag finish.
+pub fn SelectionState.finish_x11_drag(mut s: SelectionState) needs { vein.VeinSys } {
+    s.destroy_x11_dnd_offers()
+    s.clear_dnd_fields()
+    s.dnd_x11_origin = false
+    s.dnd_x11_mimes = []
+    s.dnd_x11_actions = 0u32
+    s.dnd_rejected = false
+    s.dnd_drop_performed = false
+    s.dnd_finished = false
 }
 
 pub fn SelectionState.touch_dnd_cancel(mut s: SelectionState) needs { vein.VeinSys } {
@@ -1050,6 +1156,9 @@ pub fn SelectionState.on_client_disconnect(mut s: SelectionState, client_id: u64
         if s.dnd_target_device_id != 0u64 && removed_devices.contains(s.dnd_target_device_id) {
             s.dnd_target_device_id = 0u64
             s.dnd_target_surface_id = 0u64
+            if s.dnd_x11_origin {
+                s.dnd_rejected = true
+            }
         }
         if src_cid == client_id || origin_cid == client_id {
             s.dnd_cancel()
@@ -1144,7 +1253,9 @@ priv fn SelectionState.emit_dnd_action_events(mut s: SelectionState, offer_idx: 
     let preferred = s.offers[offer_idx].preferred_action
     let src_actions = 0u32
     let src_is_wl = false
-    if src_id != 0u64 {
+    if s.offers[offer_idx].is_dnd && src_id == X11_DND_SOURCE_ID && s.dnd_x11_origin {
+        src_actions = s.dnd_x11_actions
+    } else if src_id != 0u64 {
         if s.find_source_idx(src_id) is .Some(si) {
             src_actions = s.sources[si].dnd_actions
             src_is_wl = s.sources[si].iface_idx == vein.proto.IFACE_WL_DATA_SOURCE
@@ -1182,6 +1293,14 @@ pub fn SelectionState.on_obj_destroy(mut s: SelectionState, obj_id: u64) needs {
     if was_prim { s.primary_source = 0u64 }
 
     s.sources.retain { src => src.obj_id != obj_id }
+    if s.dnd_x11_origin && s.dnd_active {
+        for o in s.offers {
+            if o.obj_id == obj_id && o.is_dnd && o.source_id == X11_DND_SOURCE_ID {
+                s.dnd_rejected = true
+                break
+            }
+        }
+    }
     s.offers.retain { o => o.obj_id != obj_id && o.device_id != obj_id && o.source_id != obj_id }
     s.wl_devices.retain { d => d != obj_id }
     s.zwp_primary_devices.retain { d => d != obj_id }
@@ -1358,6 +1477,9 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
                 s.cancel_owned_source(src, r.client_id)
                 return true
             }
+            if s.dnd_x11_origin {
+                s.cancel_x11_drag()
+            }
             if s.dnd_active {
                 s.dnd_cancel()
             }
@@ -1390,6 +1512,10 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             s.dnd_accepted_mime = ""
             s.dnd_drop_performed = false
             s.dnd_finished = false
+            s.dnd_x11_origin = false
+            s.dnd_x11_mimes = []
+            s.dnd_x11_actions = 0u32
+            s.dnd_rejected = false
         } else if r.opcode == vein.proto.REQ_WL_DATA_DEVICE_RELEASE {
             s.wl_devices.retain { d => d != r.obj_id }
             let _ = s.device_clients.remove(r.obj_id)
@@ -1405,8 +1531,11 @@ pub fn SelectionState.handle_event(mut s: SelectionState, ev: vein.wl.WlEvent) -
             if s.find_offer_idx(r.obj_id) is .Some(oi) {
                 let src_id = s.offers[oi].source_id
                 s.offers[oi].accepted = !mime.is_empty()
-                if s.dnd_active && s.dnd_source_id == src_id {
+                if s.dnd_active && s.dnd_source_id == src_id && s.offers[oi].is_dnd {
                     s.dnd_accepted_mime = mime.clone()
+                    if s.dnd_x11_origin {
+                        s.dnd_rejected = mime.is_empty()
+                    }
                 }
                 if src_id != 0u64 {
                     if s.find_source_idx(src_id) is .Some(si) {
