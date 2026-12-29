@@ -586,3 +586,175 @@ test "config workspace_auto_back_and_forth ingests canonical and alias and reloa
         cleanup_socket(cp)
     }
 }
+
+test "config save persists only confirmed display choices and restores them after preview expiry" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let dir = create_runtime_dir("outputsave")
+        let .Ok(rt) = dir else { assert false; return }
+        let cp = std.path.join(rt.path, "config.json")
+        let sp = std.path.join(rt.path, "settings.json")
+        let bootstrap = r#"{"layout":"tiling","outputs":{"*":{"scale":1.25,"transform":"90","hdr":false,"vrr":"off"}}}"#
+        std.sys.write_text(cp, bootstrap)?
+
+        let state = new_test_state()
+        state.config_path = .Some(cp.clone())
+        let shell = add_mock_ipc_client(mut state, true, true)
+        match artery.config.parse_config_json(bootstrap) {
+            .Ok(cfg) => artery.apply.config.apply_config(mut state, cfg),
+            .Err(_) => assert false,
+        }
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+        let _ = take_client_lines(mut state, shell)
+
+        // An unconfirmed preview never becomes a saved choice, and A was never named.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mode\":{\"width\":2560,\"height\":1440,\"refresh\":144000},\"x\":3840,\"y\":-120,\"transform\":\"270\",\"scale\":1.5}")
+        assert state.outputs.provisional.len() == 1u64
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"config.save\"}")
+        let _ = take_client_lines(mut state, shell)
+        assert std.sys.Fs.exists(sp)?
+        let preview_body = std.sys.Fs.read_text(sp)?
+        assert !preview_body.contains("\"outputs\"")
+
+        dispatch_json(mut state, shell, "{\"type\":\"output.confirm\",\"name\":\"DP-2\"}")
+        assert state.outputs.provisional.is_empty()
+        let _ = take_client_lines(mut state, shell)
+
+        // A rejected request changes nothing and records no choice.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"scale\":-1.0,\"x\":1}")
+        let rejected = take_client_lines(mut state, shell)
+        assert rejected.len() == 1u64
+        assert rejected[0].contains("invalid scale")
+        assert state.outputs.list[1].scale == 1.5
+        assert state.outputs.list[1].x == 3840i32
+
+        // A transient power-off is not an explicit display configuration.
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"DP-2\",\"on\":false}")
+        assert !state.outputs.list[1].power
+        assert state.outputs.list[1].enabled
+        let _ = take_client_lines(mut state, shell)
+
+        dispatch_json(mut state, shell, "{\"type\":\"config.save\"}")
+        let saved1 = take_client_lines(mut state, shell)
+        assert saved1.len() == 1u64
+        let sb1 = std.bytes.of_str(saved1[0])
+        assert cfg_j_bool(std.json.Cursor.new(sb1.view_of()), "ok") == .Some(true)
+        let body1 = std.sys.Fs.read_text(sp)?
+        let bb1 = std.bytes.of_str(body1)
+        let root1 = std.json.Cursor.new(bb1.view_of())
+        assert cfg_j_obj(root1, "outputs") is .Some(_)
+        if cfg_j_obj(root1, "outputs") is .Some(outs1) {
+            assert cfg_j_obj(outs1, "HEADLESS-1") is .None
+            assert cfg_j_obj(outs1, "*") is .None
+            assert cfg_j_obj(outs1, "DP-2") is .Some(_)
+            if cfg_j_obj(outs1, "DP-2") is .Some(ob1) {
+                assert cfg_j_str(ob1, "mode") == .Some("2560x1440@144")
+                assert cfg_j_f64(ob1, "scale") == .Some(1.5)
+                assert cfg_j_str(ob1, "transform") == .Some("270")
+                assert cfg_j_i64(ob1, "x") == .Some(3840)
+                assert cfg_j_i64(ob1, "y") == .Some(-120)
+                assert cfg_j_bool(ob1, "enabled") is .None
+                assert cfg_j_bool(ob1, "hdr") is .None
+                assert cfg_j_str(ob1, "vrr") is .None
+            } else { assert false }
+        } else { assert false }
+
+        // Saving during a second unconfirmed preview keeps the confirmed baseline.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mode\":{\"width\":1280,\"height\":720,\"refresh\":60000},\"x\":50,\"y\":60,\"transform\":\"90\",\"scale\":2.0}")
+        assert state.outputs.list[1].width == 1280u32
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"config.save\"}")
+        let saved2 = take_client_lines(mut state, shell)
+        assert saved2.len() == 1u64
+        let body2 = std.sys.Fs.read_text(sp)?
+        let bb2 = std.bytes.of_str(body2)
+        let root2 = std.json.Cursor.new(bb2.view_of())
+        if cfg_j_obj(root2, "outputs") is .Some(outs2) {
+            if cfg_j_obj(outs2, "DP-2") is .Some(ob2) {
+                assert cfg_j_str(ob2, "mode") == .Some("2560x1440@144")
+                assert cfg_j_f64(ob2, "scale") == .Some(1.5)
+                assert cfg_j_str(ob2, "transform") == .Some("270")
+                assert cfg_j_i64(ob2, "x") == .Some(3840)
+                assert cfg_j_i64(ob2, "y") == .Some(-120)
+            } else { assert false }
+        } else { assert false }
+
+        // Letting the preview expire restores the confirmed live state too.
+        let _ = state.outputs.tick_provisional(9_999_999_999_999u64)
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.list[1].width == 2560u32
+        assert state.outputs.list[1].height == 1440u32
+        assert state.outputs.list[1].scale == 1.5
+        assert state.outputs.list[1].transform == "270"
+        assert state.outputs.list[1].x == 3840i32
+        assert state.outputs.list[1].y == -120i32
+
+        // Change the wildcard profile, then load the same private config again.
+        let changed = r#"{"layout":"tiling","outputs":{"*":{"scale":1.75,"transform":"180","hdr":true,"vrr":"always"}}}"#
+        std.sys.write_text(cp, changed)?
+        let loaded = artery.config.load_config_file(cp)
+        assert loaded is .Ok(_)
+        let state2 = new_test_state()
+        if loaded is .Ok(opt) {
+            if opt is .Some(cfg2) {
+                artery.apply.config.apply_config(mut state2, cfg2)
+            } else { assert false }
+        } else { assert false }
+
+        let modes: Vec<vein.backend.DrmMode> = [
+            vein.backend.DrmMode { width: 1920u32, height: 1080u32, refresh_mhz: 60000u32, flags: 0u32, preferred: true, clock_khz: 0u32, name: "1080p60" },
+            vein.backend.DrmMode { width: 2560u32, height: 1440u32, refresh_mhz: 144000u32, flags: 0u32, preferred: false, clock_khz: 0u32, name: "1440p144" },
+        ]
+        let prof_a = artery.state.outputs.resolve_output_profile(state2.config.outputs, "HEADLESS-1", modes.view_of(), .None)
+        assert prof_a.scale == 1.75
+        assert prof_a.transform == "180"
+        assert prof_a.width == 1920u32 && prof_a.height == 1080u32
+        assert state2.config.output_hdr.get_cloned("*") == .Some(true)
+        let prof_b_boot = artery.state.outputs.resolve_output_profile(state2.config.outputs, "DP-2", modes.view_of(), .None)
+        assert prof_b_boot.width == 2560u32 && prof_b_boot.height == 1440u32 && prof_b_boot.refresh_mhz == 144000u32
+        assert prof_b_boot.scale == 1.5
+        assert prof_b_boot.transform == "270"
+        assert prof_b_boot.x == .Some(3840i32) && prof_b_boot.y == .Some(-120i32)
+
+        let stale = artery.state.outputs.OutputInfo { name: "DP-2", width: 1280u32, height: 720u32, refresh_mhz: 60000u32, scale: 1.0, transform: "normal", x: 0i32, y: 0i32 }
+        let prof_b_replug = artery.state.outputs.resolve_output_profile(state2.config.outputs, "DP-2", modes.view_of(), .Some(stale))
+        assert prof_b_replug.width == 2560u32 && prof_b_replug.height == 1440u32 && prof_b_replug.refresh_mhz == 144000u32
+        assert prof_b_replug.scale == 1.5
+        assert prof_b_replug.transform == "270"
+        assert prof_b_replug.x == .Some(3840i32) && prof_b_replug.y == .Some(-120i32)
+
+        let saved_b = state2.config.outputs.get_cloned("DP-2") ?? artery.config.OutputConfig {}
+        assert saved_b.hdr is .None
+        assert saved_b.vrr is .None
+        assert saved_b.enabled is .None
+        assert state2.config.outputs.get_cloned("HEADLESS-1") is .None
+
+        // In the restarted process, a new unconfirmed preview plus config.save
+        // still keeps B's earlier saved choices and writes no entry for untouched A.
+        state2.config_path = .Some(cp.clone())
+        let shell2 = add_mock_ipc_client(mut state2, true, true)
+        dispatch_json(mut state2, shell2, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+        let _ = take_client_lines(mut state2, shell2)
+        dispatch_json(mut state2, shell2, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mode\":{\"width\":1280,\"height\":720,\"refresh\":60000},\"x\":50,\"y\":60,\"transform\":\"90\",\"scale\":2.0}")
+        assert state2.outputs.provisional.len() == 1u64
+        let _ = take_client_lines(mut state2, shell2)
+        dispatch_json(mut state2, shell2, "{\"type\":\"config.save\"}")
+        let _ = take_client_lines(mut state2, shell2)
+        let body3 = std.sys.Fs.read_text(sp)?
+        let bb3 = std.bytes.of_str(body3)
+        let root3 = std.json.Cursor.new(bb3.view_of())
+        if cfg_j_obj(root3, "outputs") is .Some(outs3) {
+            assert cfg_j_obj(outs3, "HEADLESS-1") is .None
+            if cfg_j_obj(outs3, "DP-2") is .Some(ob3) {
+                assert cfg_j_str(ob3, "mode") == .Some("2560x1440@144")
+                assert cfg_j_f64(ob3, "scale") == .Some(1.5)
+                assert cfg_j_str(ob3, "transform") == .Some("270")
+                assert cfg_j_i64(ob3, "x") == .Some(3840)
+                assert cfg_j_i64(ob3, "y") == .Some(-120)
+            } else { assert false }
+        } else { assert false }
+
+        cleanup_socket(cp)
+        cleanup_socket(sp)
+    }
+}

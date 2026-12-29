@@ -778,9 +778,78 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
     compact_json_single_line(w.finish())
 }
 
+/// Read the `outputs` block already persisted in `settings.json`, if any.
+/// Choices saved for monitors this session did not reconfigure survive a later save.
+priv fn read_prior_overlay_outputs(path: str) -> Map<str, artery.config.OutputConfig> needs { artery.sys.ArterySys } {
+    let out: Map<str, artery.config.OutputConfig> = Map.new()
+    match artery.sys.read_text_file_optional(path, artery.config.MAX_CONFIG_VALUE_BYTES) {
+        .Ok(.Some(text)) => {
+            match artery.config.settings.parse_overlay(text) {
+                .Ok(ov) => {
+                    let keys = ov.outputs.keys_view()
+                    for ki in 0..keys.len() {
+                        let k = keys[ki]
+                        if ov.outputs.get_cloned(k) is .Some(v) {
+                            out.insert(k.clone(), move v)
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Ok(.None) => {}
+        .Err(_) => {}
+    }
+    out
+}
+
+/// Merge this session's confirmed choices over already-saved outputs field by field.
+priv fn merge_saved_outputs(
+    confirmed: Map<str, artery.config.OutputConfig>,
+    prior: Map<str, artery.config.OutputConfig>,
+) -> Map<str, artery.config.OutputConfig> {
+    let merged: Map<str, artery.config.OutputConfig> = Map.new()
+    let pkeys = prior.keys_view()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if prior.get_cloned(k) is .Some(v) {
+            merged.insert(k.clone(), move v)
+        }
+    }
+    let ckeys = confirmed.keys_view()
+    for i in 0..ckeys.len() {
+        let k = ckeys[i]
+        if confirmed.get_cloned(k) is .Some(patch) {
+            let base = match merged.get_cloned(k) {
+                .Some(v) => v,
+                .None => artery.config.OutputConfig {},
+            }
+            let combined = artery.config.settings.merge_output_config(base, patch)
+            merged.insert(k.clone(), move combined)
+        }
+    }
+    merged
+}
+
+/// Write one explicit per-output choice object (only fields actually set).
+priv fn write_output_config_fields(mut w: std.json.Writer, oc: artery.config.OutputConfig) {
+    if oc.enabled is .Some(v) { w.field_bool("enabled", v) }
+    if oc.max_refresh is .Some(v) { w.field_bool("max_refresh", v) }
+    if oc.mode is .Some(v) { w.field_str("mode", v) }
+    if oc.scale is .Some(v) { w.field_f64("scale", v) }
+    if oc.transform is .Some(v) { w.field_str("transform", v) }
+    if oc.hdr is .Some(v) { w.field_bool("hdr", v) }
+    if oc.x is .Some(v) { w.field_i64("x", v.to_i64()) }
+    if oc.y is .Some(v) { w.field_i64("y", v.to_i64()) }
+    if oc.mirror is .Some(v) { w.field_str("mirror", v) }
+    if oc.vrr is .Some(v) { w.field_str("vrr", v) }
+    if oc.icc is .Some(v) { w.field_str("icc", v) }
+    if oc.wallpaper_extension is .Some(v) { w.field_str("wallpaper_extension", v) }
+}
+
 /// Encode the full runtime settings overlay persisted by `config.save` into
 /// `settings.json` (consumed by `settings.parse_overlay` and config JSON readers).
-priv fn encode_settings_overlay_json(state: artery.state.ArteryState) -> str {
+priv fn encode_settings_overlay_json(state: artery.state.ArteryState, prior_outputs: Map<str, artery.config.OutputConfig>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("gaps", GapsJson { inner: state.config.gaps_inner, outer: state.config.gaps_outer, smart: state.config.gaps_smart })
@@ -849,6 +918,27 @@ priv fn encode_settings_overlay_json(state: artery.state.ArteryState) -> str {
     w.end_object()
 
     w.field("opacity", state.config.opacity)
+
+    let merged_outputs = merge_saved_outputs(state.outputs.confirmed_outputs, prior_outputs)
+    if !merged_outputs.is_empty() {
+        let okeys: Vec<str> = []
+        for k in merged_outputs.keys_view() {
+            okeys.push(k.clone())
+        }
+        okeys.sort_by { a, b => std.text.cmp(a, b) }
+        w.key("outputs")
+        w.begin_object()
+        for oi in 0..okeys.len() {
+            let k = okeys[oi]
+            if merged_outputs.get_cloned(k) is .Some(oc) {
+                w.key(k)
+                w.begin_object()
+                write_output_config_fields(mut w, oc)
+                w.end_object()
+            }
+        }
+        w.end_object()
+    }
     w.end_object()
     w.finish()
 }
@@ -1010,7 +1100,8 @@ pub fn dispatch(
                 if (try { Option<str>.Some(std.path.parent(cp)?) } catch { NotFound => .None }) is .Some(dir) {
                     if !dir.is_empty() {
                         saved_path = std.path.join(dir, "settings.json")
-                        let body = "${encode_settings_overlay_json(state)}\n"
+                        let prior_outputs = read_prior_overlay_outputs(saved_path.clone())
+                        let body = "${encode_settings_overlay_json(state, prior_outputs)}\n"
                         let bbytes = std.bytes.of_str(body)
                         let rc = provide { std.mem.Arena } {
                             let sp = std.ffi.CStr.from_str(saved_path) catch { std.Malformed { .. } => c"" }
