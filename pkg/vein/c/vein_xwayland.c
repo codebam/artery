@@ -607,6 +607,19 @@ uint64_t vein_xw_wm_connect(int32_t wm_fd) {
         0, NULL
     );
 
+    // Request PropertyNotify on the WM requestor window for INCR selection/XDND
+    // transfers, and advertise the root window as an XDND v5 target so X11
+    // drag sources can deliver Enter/Position/Drop messages to the compositor.
+    {
+        uint32_t wm_mask = XCB_EVENT_MASK_PROPERTY_CHANGE;
+        xcb_change_window_attributes(conn, wm->wm_window, XCB_CW_EVENT_MASK, &wm_mask);
+        uint32_t xdnd_version = 5u;
+        xcb_change_property(
+            conn, XCB_PROP_MODE_REPLACE, wm->root,
+            wm->atoms[VEIN_ATOM_XDND_AWARE], XCB_ATOM_ATOM, 32, 1u, &xdnd_version
+        );
+    }
+
     if (wm->ewmh_ready) {
         xcb_ewmh_set_supporting_wm_check(&wm->ewmh, wm->root, wm->wm_window);
         xcb_ewmh_set_supporting_wm_check(&wm->ewmh, wm->wm_window, wm->wm_window);
@@ -1446,4 +1459,44 @@ int32_t vein_xw_wm_warp_pointer(uint64_t wm_id, uint32_t win, int32_t x, int32_t
     }
     xcb_warp_pointer(wm->conn, XCB_NONE, win, 0, 0, 0, 0, (int16_t)x, (int16_t)y);
     return xcb_flush(wm->conn);
+}
+
+int32_t vein_xw_wm_send_client_message(
+    uint64_t wm_id,
+    uint32_t win,
+    uint32_t message_type,
+    uint32_t data0,
+    uint32_t data1,
+    uint32_t data2,
+    uint32_t data3,
+    uint32_t data4
+) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !win || !message_type) return -1;
+    xcb_client_message_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.response_type = XCB_CLIENT_MESSAGE;
+    ev.window = win;
+    ev.type = message_type;
+    ev.format = 32;
+    ev.data.data32[0] = data0;
+    ev.data.data32[1] = data1;
+    ev.data.data32[2] = data2;
+    ev.data.data32[3] = data3;
+    ev.data.data32[4] = data4;
+    xcb_send_event(wm->conn, 0, win, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+    return xcb_flush(wm->conn);
+}
+
+uint32_t vein_xw_wm_atom_name(uint64_t wm_id, const char *name) {
+    VeinXwWm *wm = get_wm(wm_id);
+    if (!wm || !wm->conn || !name || name[0] == '\0') return 0u;
+    size_t len = strnlen(name, 256u);
+    if (len == 0u || len >= 256u) return 0u;
+    xcb_intern_atom_cookie_t ck = xcb_intern_atom(wm->conn, 0, (uint16_t)len, name);
+    xcb_intern_atom_reply_t *rep = xcb_intern_atom_reply(wm->conn, ck, NULL);
+    if (!rep) return 0u;
+    uint32_t atom = rep->atom;
+    free(rep);
+    return atom;
 }

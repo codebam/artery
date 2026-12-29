@@ -99,6 +99,11 @@ pub struct PendingOfferWrite {
     pub last_progress_ms: u64
 }
 
+pub struct X11DndReceive {
+    pub fd: i32
+    pub mime: str
+}
+
 @derive(Copy)
 pub struct XwSurfaceSerial {
     pub xw_surf_obj: u64
@@ -162,6 +167,10 @@ pub struct XWaylandBridgeState {
     pub pending_wl_clip_is_wlr: bool = false
     pub pending_wl_clip_is_ext: bool = false
     pub pending_wl_clip_mimes: Vec<str> = []
+    pub xdnd_seen_seq: u64 = 0u64
+    pub xdnd_drop_handled: bool = false
+    pub xdnd_finished_sent: bool = false
+    pub xdnd_receives: Vec<X11DndReceive> = []
     pub wl_data_devices: Vec<u64> = []
     pub wlr_dc_devices: Vec<u64> = []
     pub ext_dc_devices: Vec<u64> = []
@@ -600,6 +609,11 @@ priv fn ArteryRuntime.send_wl_ptr_enter_motion(mut rt: ArteryRuntime, surf_id: u
     rt.pointer_wl_surface = surf_id
     rt.xw.last_pointer_x = local_x
     rt.xw.last_pointer_y = local_y
+    if rt.handlers.selection.dnd_active {
+        let target_cid = xw_surface_client_id(rt, surf_id)
+        let dser = rt.next_serial()
+        rt.handlers.selection.dnd_motion(surf_id, target_cid, local_x, local_y, now_ms.to_u32(), dser)
+    }
 }
 
 priv fn ArteryRuntime.record_clip_history(mut rt: ArteryRuntime, mimes: [str], bytes: [u8]) {
@@ -868,6 +882,13 @@ priv fn ArteryRuntime.reset_xw_bridge_state(mut rt: ArteryRuntime) needs { vein.
     rt.xw.wl_clip_mimes = []
     rt.xw.wl_primary_bytes = []
     rt.xw.wl_primary_mimes = []
+    rt.close_x11_dnd_receives()
+    if rt.handlers.selection.dnd_x11_origin {
+        rt.handlers.selection.cancel_x11_drag()
+    }
+    rt.xw.xdnd_seen_seq = 0u64
+    rt.xw.xdnd_drop_handled = false
+    rt.xw.xdnd_finished_sent = false
     rt.handlers.selection.clear_clipboard()
 }
 
@@ -1109,6 +1130,104 @@ priv fn ArteryRuntime.answer_offer_receive(
     } else {
         vein.xwayland.VeinXwaylandSys.close_fd(fd)
     }
+    true
+}
+
+priv fn ArteryRuntime.close_x11_dnd_receives(mut rt: ArteryRuntime) needs { vein.VeinSys } {
+    let pending = std.mem.take(mut rt.xw.xdnd_receives)
+    for req in move pending {
+        if req.fd >= 0i32 {
+            vein.VeinSys.wl_close_fd(req.fd)
+        }
+    }
+}
+
+priv fn ArteryRuntime.write_x11_dnd_fd(
+    mut rt: ArteryRuntime,
+    fd: i32,
+    data: Vec<u8>,
+    now_ms: u64,
+) needs { vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    if data.is_empty() {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return
+    }
+    if artery.sys.ArterySys.fd_set_nonblock(fd, 1i32) != 0i32 {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return
+    }
+    let off: u64 = 0u64
+    let last_err: i64 = 0i64
+    while off < data.len() {
+        let chunk = data[off..]
+        let n = artery.sys.ArterySys.fd_write(fd, chunk, chunk.len())
+        if n > 0 {
+            off += n.to_u64()
+        } else {
+            last_err = n
+            break
+        }
+    }
+    if off >= data.len() {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return
+    }
+    if last_err == -11i64 {
+        rt.xw.pending_writes.push(PendingOfferWrite {
+            fd,
+            data: data.clone(),
+            off,
+            last_progress_ms: now_ms,
+        })
+    } else {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+    }
+}
+
+/// Answer a Wayland `wl_data_offer.receive` request for a compositor-bridged
+/// XDND offer. Returns false when the offer belongs to another path so the
+/// caller can fall through to clipboard offer handling.
+priv fn ArteryRuntime.answer_x11_dnd_receive(
+    mut rt: ArteryRuntime,
+    offer_obj: u64,
+    mime: str,
+    fd: i32,
+    now_ms: u64,
+) -> bool needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let is_x11_dnd = for o in rt.handlers.selection.offers {
+        if o.obj_id == offer_obj && o.is_dnd && o.source_id == vein.handlers.X11_DND_SOURCE_ID {
+            break true
+        }
+    } else {
+        false
+    }
+    if !is_x11_dnd {
+        return false
+    }
+    // Snapshot X11 conversion state without holding a view into rt.x11wm.
+    let ready = false
+    let failed = false
+    let data: Vec<u8> = []
+    if rt.x11wm is .Some(wm_in) {
+        ready = wm_in.selection.xdnd.data_ready
+        failed = wm_in.selection.xdnd.data_failed
+        if ready && !failed {
+            data = wm_in.selection.xdnd.data.clone()
+        }
+    }
+    if ready && !failed {
+        rt.write_x11_dnd_fd(fd, data, now_ms)
+        return true
+    }
+    if failed || rt.x11wm.is_none() {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    if rt.xw.xdnd_receives.len() >= 8u64 {
+        vein.xwayland.VeinXwaylandSys.close_fd(fd)
+        return true
+    }
+    rt.xw.xdnd_receives.push(X11DndReceive { fd, mime: mime.clone() })
     true
 }
 
@@ -2576,6 +2695,11 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         if rt.xw.xw_client_id != 0u64 && r.client_id == rt.xw.xw_client_id {
             rt.reset_xw_bridge_state()
         }
+        if rt.handlers.selection.dnd_x11_origin
+            || rt.handlers.selection.dnd_drop_performed
+            || rt.handlers.selection.dnd_finished {
+            rt.x11_dirty = true
+        }
         return false
     }
 
@@ -2626,6 +2750,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
             || r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 {
             rt.xw.clip_offers.retain { o => o.obj_id != r.obj_id }
         }
+        if rt.handlers.selection.dnd_x11_origin {
+            rt.x11_dirty = true
+        }
         return false
     }
 
@@ -2645,6 +2772,15 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
 
     if r.kind != vein.wl.EV_REQUEST {
         return false
+    }
+
+    if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER && rt.handlers.selection.dnd_x11_origin {
+        if r.opcode == vein.proto.REQ_WL_DATA_OFFER_ACCEPT
+            || r.opcode == vein.proto.REQ_WL_DATA_OFFER_SET_ACTIONS
+            || r.opcode == vein.proto.REQ_WL_DATA_OFFER_FINISH
+            || r.opcode == vein.proto.REQ_WL_DATA_OFFER_DESTROY {
+            rt.x11_dirty = true
+        }
     }
 
     if r.iface_idx == vein.proto.IFACE_ZXDG_OUTPUT_MANAGER_V1 && r.opcode == vein.proto.REQ_ZXDG_OUTPUT_MANAGER_V1_GET_XDG_OUTPUT {
@@ -3208,6 +3344,9 @@ pub fn ArteryRuntime.handle_xwayland_wl_event(
         return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_WL_DATA_OFFER && r.opcode == vein.proto.REQ_WL_DATA_OFFER_RECEIVE {
+        if rt.answer_x11_dnd_receive(r.obj_id, ev.arg_str(0u64), r.args[1].fd, now_ms) {
+            return true
+        }
         return rt.answer_offer_receive(r.obj_id, r.args[1].fd, now_ms)
     }
     if r.iface_idx == vein.proto.IFACE_ZWP_PRIMARY_SELECTION_OFFER_V1 && r.opcode == vein.proto.REQ_ZWP_PRIMARY_SELECTION_OFFER_V1_RECEIVE {
@@ -3556,9 +3695,151 @@ pub fn ArteryRuntime.handle_ipc_xwayland(
     }
 }
 
+/// Bridge an X11-originated XDND COPY drag to the Wayland target under the pointer.
+/// Handles motion/leave, drop acceptance/rejection, asynchronous data transfer and
+/// exactly one XdndFinished reply while preserving clipboard/PRIMARY state.
+pub fn ArteryRuntime.sync_x11_dnd(mut rt: ArteryRuntime, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
+    let wm_opt = std.mem.replace(mut rt.x11wm, .None)
+    if wm_opt is .None {
+        rt.close_x11_dnd_receives()
+        if rt.handlers.selection.dnd_x11_origin {
+            rt.handlers.selection.cancel_x11_drag()
+        }
+        rt.xw.xdnd_drop_handled = false
+        rt.xw.xdnd_finished_sent = false
+        return
+    }
+    let .Some(wm_val) = wm_opt else { return }
+    let wm = wm_val
+    wm.set_locked(locked)
+    let now_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+    let copy_action = vein.proto.ENUM_WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+
+    if locked {
+        rt.close_x11_dnd_receives()
+        if rt.handlers.selection.dnd_x11_origin {
+            rt.handlers.selection.cancel_x11_drag()
+        }
+        rt.x11wm = .Some(move wm)
+        return
+    }
+
+    if !wm.selection.xdnd.active {
+        rt.close_x11_dnd_receives()
+        if rt.handlers.selection.dnd_x11_origin {
+            rt.handlers.selection.cancel_x11_drag()
+        }
+        rt.xw.xdnd_drop_handled = false
+        rt.xw.xdnd_finished_sent = false
+        rt.x11wm = .Some(move wm)
+        return
+    }
+
+    let seq = wm.selection.xdnd.drag_seq
+    if seq != rt.xw.xdnd_seen_seq || !rt.handlers.selection.dnd_x11_origin {
+        if rt.handlers.selection.dnd_x11_origin {
+            rt.close_x11_dnd_receives()
+            rt.handlers.selection.cancel_x11_drag()
+        }
+        let mimes = wm.selection.xdnd.mimes.clone()
+        let _ = rt.handlers.selection.start_x11_drag(mimes, copy_action)
+        rt.xw.xdnd_seen_seq = seq
+        rt.xw.xdnd_drop_handled = false
+        rt.xw.xdnd_finished_sent = false
+    }
+
+    // Drive the Wayland target while the drag is active (before drop).
+    if wm.selection.xdnd.active && !wm.selection.xdnd.dropped && rt.handlers.selection.dnd_active {
+        let target_surf = rt.pointer_wl_surface
+        let target_cid = xw_surface_client_id(rt, target_surf)
+        let dser = rt.next_serial()
+        rt.handlers.selection.dnd_motion(target_surf, target_cid, rt.xw.last_pointer_x, rt.xw.last_pointer_y, now_ms.to_u32(), dser)
+    }
+
+    // Resolve a pending XDND Drop once the Wayland target accepted or rejected.
+    if wm.selection.xdnd.dropped && !rt.xw.xdnd_drop_handled {
+        let mime = rt.handlers.selection.dnd_accepted_mime.clone()
+        let sel_action = rt.handlers.selection.dnd_selected_action
+        let ready_to_drop = !mime.is_empty() && sel_action == copy_action && rt.handlers.selection.dnd_active
+        let rejected = rt.handlers.selection.dnd_rejected
+            || rt.handlers.selection.dnd_target_surface_id == 0u64
+            || rt.pointer_wl_surface == 0u64
+            || wm.selection.xdnd.mimes.is_empty()
+        if ready_to_drop {
+            if wm.xdnd_begin_transfer(mime) {
+                rt.handlers.selection.dnd_drop()
+                rt.xw.xdnd_drop_handled = true
+            } else {
+                rt.close_x11_dnd_receives()
+                rt.handlers.selection.cancel_x11_drag()
+                wm.xdnd_finish(false)
+                rt.xw.xdnd_drop_handled = true
+                rt.xw.xdnd_finished_sent = true
+            }
+        } else if rejected {
+            rt.close_x11_dnd_receives()
+            rt.handlers.selection.cancel_x11_drag()
+            wm.xdnd_finish(false)
+            rt.xw.xdnd_drop_handled = true
+            rt.xw.xdnd_finished_sent = true
+        } else if rt.handlers.selection.dnd_active {
+            // Target exists but has not answered accept/set_actions yet; prompt it
+            // with another motion and wait for its response to dirty the loop.
+            let target_surf = rt.pointer_wl_surface
+            let target_cid = xw_surface_client_id(rt, target_surf)
+            let dser = rt.next_serial()
+            rt.handlers.selection.dnd_motion(target_surf, target_cid, rt.xw.last_pointer_x, rt.xw.last_pointer_y, now_ms.to_u32(), dser)
+        }
+    }
+
+    // Flush asynchronous X11 selection data to queued receive fds.
+    if (wm.selection.xdnd.data_ready || wm.selection.xdnd.data_failed) && !rt.xw.xdnd_receives.is_empty() {
+        let failed = wm.selection.xdnd.data_failed
+        let data = wm.selection.xdnd.data.clone()
+        let recvs = std.mem.take(mut rt.xw.xdnd_receives)
+        for req in move recvs {
+            if req.fd >= 0i32 {
+                if failed {
+                    vein.xwayland.VeinXwaylandSys.close_fd(req.fd)
+                } else {
+                    rt.write_x11_dnd_fd(req.fd, data.clone(), now_ms)
+                }
+            }
+        }
+    }
+
+    // Wayland target finished -> send exactly one XdndFinished to the X11 source.
+    if rt.xw.xdnd_drop_handled && !rt.xw.xdnd_finished_sent && rt.handlers.selection.dnd_finished {
+        let accepted = wm.selection.xdnd.data_ready && !wm.selection.xdnd.data_failed
+        wm.xdnd_finish(accepted)
+        rt.handlers.selection.finish_x11_drag()
+        rt.xw.xdnd_finished_sent = true
+    }
+
+    // Target disappeared after drop before calling finish: close the transfer
+    // and tell the X11 source it was not accepted so the drag cannot stick.
+    if rt.xw.xdnd_drop_handled && !rt.xw.xdnd_finished_sent && !rt.handlers.selection.dnd_finished {
+        let offer_alive = for i in 0..rt.handlers.selection.offers.len() {
+            let o = rt.handlers.selection.offers[i]
+            if o.is_dnd && o.source_id == vein.handlers.X11_DND_SOURCE_ID { break true }
+        } else {
+            false
+        }
+        if !offer_alive {
+            let accepted = wm.selection.xdnd.data_ready && !wm.selection.xdnd.data_failed
+            rt.close_x11_dnd_receives()
+            wm.xdnd_finish(accepted)
+            rt.handlers.selection.finish_x11_drag()
+            rt.xw.xdnd_finished_sent = true
+        }
+    }
+
+    rt.x11wm = .Some(move wm)
+}
+
 /// Drain X11 selection changes (XFixes + SelectionNotify + INCR), prune stale keyboard grabs,
 /// and sync closed/re-parented/updated X11 foreign-toplevel handles.
-pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys } {
+pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) needs { vein.VeinSys, vein.xwayland.VeinXwaylandSys, artery.sys.ArterySys } {
     let parent_changes: Vec<(u32, u32)> = []
     let props_changes: Vec<u32> = []
     let props_windows: Vec<vein.xwayland.X11WindowState> = []
@@ -3690,6 +3971,7 @@ pub fn ArteryRuntime.sync_x11_selections(mut rt: ArteryRuntime, locked: bool) ne
         }
     }
     rt.prune_stale_xw_keyboard_grabs()
+    rt.sync_x11_dnd(locked)
 }
 
 pub fn ArteryRuntime.sync_ft_handle_for_x11(mut rt: ArteryRuntime, xw: vein.xwayland.X11WindowState, is_focused: bool) needs { vein.VeinSys } {
