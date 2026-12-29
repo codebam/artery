@@ -372,6 +372,9 @@ run xwayland-grab "$root/tests/xwayland-grab.test.sh" "$VIEWPORT"
 # shell changes what it draws. Pressing Mod4 must not reach the game as aim.
 run xwayland-capture-overlay "$root/tests/xwayland-capture-overlay.test.sh" "$VIEWPORT"
 run xwayland-xtest-portal "$root/tests/xwayland-xtest-portal.test.sh" "$VIEWPORT"
+# A drag leaving its target window must not destroy the client's wl_data_offer
+# out from under it; covers both a Wayland self-drag and the X11 XDND bridge.
+run dnd-leave "$root/tests/dnd-leave.test.sh" "$VIEWPORT"
 
 # Control-socket IPC gaps: messages with no headless test that sends them via
 # `viewport msg` and asserts the answer plus the state change. See
