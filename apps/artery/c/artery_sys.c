@@ -1244,6 +1244,48 @@ int32_t artery_sys_inotify_drain(int32_t inotify_fd) {
     }
 }
 
+int32_t artery_sys_inotify_drain_match(int32_t inotify_fd, const char *target_name) {
+    if (inotify_fd < 0 || !target_name || !target_name[0]) {
+        return -EINVAL;
+    }
+    char buf[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
+    int32_t matched = 0;
+    for (;;) {
+        ssize_t n = read(inotify_fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return matched;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            return matched;
+        }
+        size_t offset = 0;
+        while (offset + sizeof(struct inotify_event) <= (size_t)n) {
+            const struct inotify_event *ev = (const struct inotify_event *)(buf + offset);
+            if ((size_t)ev->len > (size_t)n - offset - sizeof(struct inotify_event)) {
+                break;
+            }
+            if (ev->mask & IN_Q_OVERFLOW) {
+                matched = 1;
+            } else if (ev->len > 0) {
+                uint32_t interesting = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE |
+                                       IN_ATTRIB | IN_MODIFY | IN_DELETE_SELF | IN_MOVE_SELF;
+                size_t tlen = strlen(target_name);
+                if ((size_t)ev->len >= tlen + 1 && memcmp(ev->name, target_name, tlen) == 0 &&
+                    ev->name[tlen] == '\0' && (ev->mask & interesting)) {
+                    matched = 1;
+                }
+            }
+            offset += sizeof(struct inotify_event) + (size_t)ev->len;
+        }
+    }
+}
+
 int32_t artery_sys_inotify_rm_watch(int32_t inotify_fd, int32_t wd) {
     if (inotify_fd < 0 || wd < 0) {
         return -EINVAL;
@@ -1736,6 +1778,42 @@ int32_t artery_sys_file_exists(const char *path) {
     if (!path || !path[0]) return 0;
     struct stat st;
     return stat(path, &st) == 0 ? 1 : 0;
+}
+
+int64_t artery_sys_read_file_bounded(const char *path, uint8_t *buf, size_t cap) {
+    if (!path || !path[0]) return -EINVAL;
+    if (!buf && cap > 0) return -EINVAL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    size_t total = 0;
+    for (;;) {
+        if (total == cap) {
+            uint8_t extra = 0;
+            ssize_t extra_n = read(fd, &extra, 1);
+            if (extra_n > 0) {
+                close(fd);
+                return -EFBIG;
+            }
+            if (extra_n < 0 && errno == EINTR) continue;
+            if (extra_n < 0) {
+                int32_t err = errno;
+                close(fd);
+                return -err;
+            }
+            break;
+        }
+        ssize_t n = read(fd, buf + total, cap - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int32_t err = errno;
+            close(fd);
+            return -err;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    return (int64_t)total;
 }
 
 int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len) {

@@ -590,6 +590,38 @@ priv fn encode_settings_overlay_json(state: artery.state.ArteryState) -> str {
     w.finish()
 }
 
+/// Apply one validated config snapshot (with its `settings.json` overlay) from
+/// disk to live state, then record the runtime-only side effects (D-Bus dark
+/// appearance update and window-rule re-evaluation) for
+/// `runtime_dbus.flush_config_reload_effects`. This is the single reload path
+/// shared by `--watch-config` edits and explicit `config.reload`.
+/// Returns `.Ok(true)` when applied, `.Ok(false)` when `path` is absent (last-good
+/// state retained), and `.Err(message)` when unreadable or invalid (also retained).
+pub fn reload_config_from_path(
+    mut state: artery.state.ArteryState,
+    path: str,
+) -> Result<bool, str> needs { artery.sys.ArterySys } {
+    match artery.config.load_config_file(path) {
+        .Ok(.None) => .Ok(false),
+        .Err(e) => .Err(e),
+        .Ok(.Some(cfg)) => {
+            let prev_dark = state.config.dark_mode
+            let next_dark = cfg.dark_mode
+            apply_config(mut state, cfg)
+            if next_dark is .Some(d) {
+                if prev_dark is .Some(pd) && pd == d {
+                    // unchanged
+                } else {
+                    state.pending_config_dark = .Some(d)
+                }
+            }
+            state.pending_config_rules_reapply = true
+            artery.sys.log_err("config reloaded from $path")
+            .Ok(true)
+        }
+    }
+}
+
 pub fn dispatch(
     mut state: artery.state.ArteryState,
     req_type: str,
@@ -922,9 +954,17 @@ pub fn dispatch(
             state.needs_render = true
         }
         "config.reload" => {
-            // Documented stub: only flags HDR re-check and re-render; no config file re-parse here.
-            state.auto_hdr_pending = true
-            state.needs_render = true
+            let path_opt = state.config_path.clone()
+            match path_opt {
+                .Some(p) => {
+                    match reload_config_from_path(mut state, p) {
+                        .Ok(true) => {}
+                        .Ok(false) => send_err(mut state, client_id, "config.reload", "config.reload: config file not found: $p"),
+                        .Err(e) => send_err(mut state, client_id, "config.reload", "config.reload: $e"),
+                    }
+                }
+                .None => send_err(mut state, client_id, "config.reload", "config.reload: no config file path configured"),
+            }
         }
         "settings.apply" => {
             // Documented stub: only flags HDR re-check and re-render; patch merging lives elsewhere.

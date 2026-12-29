@@ -161,6 +161,10 @@ int32_t artery_sys_inotify_add_watch(int32_t inotify_fd, const char *path);
 /* Drain pending inotify events. Returns count of events read (>= 0) or -errno. */
 int32_t artery_sys_inotify_drain(int32_t inotify_fd);
 
+/* Drain all pending inotify events, returning 1 if any event names target_name with
+ * a content/lifecycle change (or on queue overflow), 0 otherwise, or -errno. */
+int32_t artery_sys_inotify_drain_match(int32_t inotify_fd, const char *target_name);
+
 /* Remove an inotify watch descriptor. Returns 0 or -errno. */
 int32_t artery_sys_inotify_rm_watch(int32_t inotify_fd, int32_t wd);
 
@@ -233,6 +237,10 @@ int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len);
 
 /* Return 1 if path exists (stat succeeds), 0 otherwise. */
 int32_t artery_sys_file_exists(const char *path);
+
+/* Read a regular file into buf (up to cap bytes). Returns bytes read (>= 0),
+ * -ENOENT if missing, -EFBIG if the file exceeds cap, or -errno. */
+int64_t artery_sys_read_file_bounded(const char *path, uint8_t *buf, size_t cap);
 
 /* Write text/bytes to path (0644, truncating). Returns 0 or -errno. */
 int32_t artery_sys_write_file(const char *path, const uint8_t *buf, size_t len);

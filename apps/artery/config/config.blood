@@ -958,56 +958,69 @@ pub fn parse_config_json(text: str) -> Result<ConfigFile, str> {
     .Ok(cfg)
 }
 
-/// Load bootstrap config file and overlay `settings.json` sibling if present.
-pub fn load_config_file(path: str) -> Result<Option<ConfigFile>, str> needs { std.sys.Fs, artery.sys.ArterySys } {
-    if !(try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) {
-        return .Ok(.None)
-    }
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return .Err("failed to read $path")
-        std.Malformed { .. } => return .Err("config $path is not valid UTF-8")
-    }
+/// Parse a config JSON snapshot and overlay sibling `settings.json` text when present.
+/// Overlay parse errors are logged and skipped rather than silently discarded or
+/// aborting the load; config parse errors are returned as `Err`.
+pub fn parse_config_snapshot(path: str, text: str, settings_text: Option<str>) -> Result<ConfigFile, str> needs { artery.sys.ArterySys } {
     let cfg = match parse_config_json(text) {
         .Ok(c) => c
-        .Err(e) => return .Err("$path: $e")
+        .Err(e) => return .Err("$path: $e"),
     }
-    // Overlay settings.json beside config.json if it exists. Overlay parse errors
-    // are logged and skipped rather than silently discarded or aborting boot.
+    if settings_text is .Some(sjson) {
+        let settings_path = match (try { Option<str>.Some(std.path.parent(path)?) } catch { NotFound => .None }) {
+            .Some(dir) if !dir.is_empty() => std.path.join(dir, "settings.json"),
+            _ => "",
+        }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(sjson)?) } catch { std.json.Bad { .. } => .None }
+        match parsed {
+            .Some(v) if v.is_object() => {
+                match artery.config.settings.parse_overlay(sjson) {
+                    .Ok(ov) => artery.config.settings.apply_overlay(mut cfg, ov),
+                    .Err(e) => artery.sys.log_err("artery: settings.json overlay parse error in $settings_path: $e"),
+                }
+            }
+            _ => artery.sys.log_err("artery: settings.json overlay $settings_path is not a valid JSON object; ignoring overlay"),
+        }
+    }
+    .Ok(cfg)
+}
+
+/// Load bootstrap config file and overlay `settings.json` sibling if present.
+/// Uses the bounded C shim reader so config reload handlers can share this exact
+/// validated snapshot path without requiring `std.sys.Fs` effects.
+pub fn load_config_file(path: str) -> Result<Option<ConfigFile>, str> needs { artery.sys.ArterySys } {
+    let text = match artery.sys.read_text_file_optional(path, MAX_CONFIG_VALUE_BYTES) {
+        .Ok(.None) => return .Ok(.None),
+        .Ok(.Some(t)) => t,
+        .Err(e) => return .Err(e),
+    }
+    let settings_text: Option<str> = .None
     if (try { Option<str>.Some(std.path.parent(path)?) } catch { NotFound => .None }) is .Some(dir) {
         if !dir.is_empty() {
             let settings_path = std.path.join(dir, "settings.json")
-            if (try { std.sys.Fs.exists(settings_path)? } catch { std.sys.IoError { .. } => false }) {
-                let stext: Option<str> = try { .Some(std.sys.Fs.read_text(settings_path)?) } catch {
-                    std.sys.IoError { .. } => .None
-                    std.Malformed { .. } => .None
-                }
-                match stext {
-                    .None => artery.sys.log_err("artery: failed to read settings.json overlay $settings_path"),
-                    .Some(sjson) => {
-                        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(sjson)?) } catch { std.json.Bad { .. } => .None }
-                        match parsed {
-                            .Some(v) if v.is_object() => {
-                                match artery.config.settings.parse_overlay(sjson) {
-                                    .Ok(ov) => artery.config.settings.apply_overlay(mut cfg, ov),
-                                    .Err(e) => artery.sys.log_err("artery: settings.json overlay parse error in $settings_path: $e"),
-                                }
-                            }
-                            _ => artery.sys.log_err("artery: settings.json overlay $settings_path is not a valid JSON object; ignoring overlay"),
-                        }
-                    }
-                }
+            match artery.sys.read_text_file_optional(settings_path, MAX_CONFIG_VALUE_BYTES) {
+                .Ok(.Some(sjson)) => { settings_text = .Some(sjson) }
+                .Ok(.None) => {}
+                .Err(_) => artery.sys.log_err("artery: failed to read settings.json overlay $settings_path"),
             }
         }
     }
-    .Ok(.Some(cfg))
+    match parse_config_snapshot(path, text, settings_text) {
+        .Ok(cfg) => .Ok(.Some(cfg)),
+        .Err(e) => .Err(e),
+    }
 }
 
-/// Inotify watcher for live config reload (`--watch-config`).
+/// Inotify watcher for live config reload (`--watch-config`). Watches the parent
+/// directory and filters events by the config file's basename so atomic
+/// replace/delete/recreate keeps triggering, unrelated writes are ignored, and
+/// the watch never attaches to a file inode that a rename would orphan.
 @derive(std.Default)
 pub struct ConfigWatcher {
     pub inotify_fd: i32 = -1
     pub watch_fd: i32 = -1
     pub path: Option<str> = .None
+    pub file_name: str = ""
 }
 
 pub fn ConfigWatcher.new() -> ConfigWatcher {
@@ -1020,6 +1033,7 @@ pub fn ConfigWatcher.watch(mut r#self: ConfigWatcher, path: str) -> bool needs {
         if fd < 0 {
             r#self.watch_fd = -1
             r#self.path = .None
+            r#self.file_name = ""
             return false
         }
         r#self.inotify_fd = fd
@@ -1029,20 +1043,41 @@ pub fn ConfigWatcher.watch(mut r#self: ConfigWatcher, path: str) -> bool needs {
     }
     r#self.watch_fd = -1
     r#self.path = .None
-    let wd = provide { std.mem.Arena } { let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }; artery.sys.ArterySys.inotify_add_watch(r#self.inotify_fd, cp) }
+    r#self.file_name = ""
+    if path.is_empty() {
+        return false
+    }
+    let parent = std.path.parent(path) catch { NotFound => "." }
+    let name = std.path.file_name(path) catch { NotFound => return false }
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    let wd = provide { std.mem.Arena } {
+        let cp = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }
+        if artery.sys.ArterySys.file_exists(cp) == 0 {
+            return false
+        }
+        let dcp = std.ffi.CStr.from_str(parent) catch { std.Malformed { .. } => return false }
+        artery.sys.ArterySys.inotify_add_watch(r#self.inotify_fd, dcp)
+    }
     if wd < 0 {
         return false
     }
     r#self.watch_fd = wd
     r#self.path = .Some(path.clone())
+    r#self.file_name = name.clone()
     true
 }
 
 pub fn ConfigWatcher.poll_changed(r#self: ConfigWatcher) -> bool needs { artery.sys.ArterySys } {
-    if r#self.inotify_fd < 0 {
+    if r#self.inotify_fd < 0 || r#self.file_name.is_empty() {
         return false
     }
-    artery.sys.ArterySys.inotify_drain(r#self.inotify_fd) > 0
+    let matched = provide { std.mem.Arena } {
+        let cn = std.ffi.CStr.from_str(r#self.file_name) catch { std.Malformed { .. } => return false }
+        artery.sys.ArterySys.inotify_drain_match(r#self.inotify_fd, cn)
+    }
+    matched > 0
 }
 
 pub fn ConfigWatcher.close(mut r#self: ConfigWatcher) needs { artery.sys.ArterySys } {
@@ -1052,6 +1087,7 @@ pub fn ConfigWatcher.close(mut r#self: ConfigWatcher) needs { artery.sys.ArteryS
     r#self.inotify_fd = -1
     r#self.watch_fd = -1
     r#self.path = .None
+    r#self.file_name = ""
 }
 
 test "parse_config_json populates env with bounded validated string entries" {

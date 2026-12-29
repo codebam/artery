@@ -1045,6 +1045,7 @@ test "config ConfigWatcher watch poll_changed rewatch and close lifecycle" {
         assert w.watch(cfg_one)
         assert w.inotify_fd >= 0
         assert w.watch_fd >= 0
+        assert w.file_name == "config.json"
         match w.path {
             .Some(p) => assert p == cfg_one,
             .None => assert false,
@@ -1061,6 +1062,7 @@ test "config ConfigWatcher watch poll_changed rewatch and close lifecycle" {
         // Re-watching replaces the old watch and updates path.
         assert w.watch(cfg_two)
         assert w.watch_fd >= 0
+        assert w.file_name == "other.json"
         match w.path {
             .Some(p) => assert p == cfg_two,
             .None => assert false,
@@ -1071,8 +1073,64 @@ test "config ConfigWatcher watch poll_changed rewatch and close lifecycle" {
         w.close()
         assert w.inotify_fd < 0
         assert w.watch_fd < 0
+        assert w.file_name == ""
 
         cleanup_socket(cfg_one)
         cleanup_socket(cfg_two)
+    }
+}
+
+test "config ConfigWatcher directory watch survives atomic replace delete recreate and ignores unrelated writes" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let dir = create_runtime_dir("watchatomic")
+        let .Ok(rt) = dir else { assert false; return }
+        let root = rt.path
+        let cfg = std.path.join(root, "config.json")
+        let other = std.path.join(root, "other.json")
+        assert cfg_write_text(cfg, r#"{"layout":"us"}"#)
+        assert cfg_write_text(other, r#"{"layout":"fr"}"#)
+
+        let w = artery.config.ConfigWatcher.new()
+        assert w.watch(cfg)
+        assert w.watch_fd >= 0
+        assert w.file_name == "config.json"
+        assert !w.poll_changed()
+
+        // Unrelated sibling writes (in-place and atomic replace) are drained and ignored.
+        assert cfg_write_text(other, r#"{"layout":"de"}"#)
+        assert !w.poll_changed()
+        let other_bytes = std.bytes.of_str(r#"{"layout":"es"}"#)
+        assert cfg_write_bytes(other, other_bytes.view_of())
+        assert !w.poll_changed()
+
+        // Repeated atomic valid -> valid -> valid replaces all trigger the same
+        // directory watch (a file-inode watch dies after the first rename).
+        let b1 = std.bytes.of_str(r#"{"layout":"scrolling","gaps":{"inner":5}}"#)
+        assert cfg_write_bytes(cfg, b1.view_of())
+        assert w.poll_changed()
+        let b2 = std.bytes.of_str(r#"{"layout":"tiling","gaps":{"inner":7}}"#)
+        assert cfg_write_bytes(cfg, b2.view_of())
+        assert w.poll_changed()
+        let b3 = std.bytes.of_str(r#"{"layout":"scrolling","gaps":{"inner":9}}"#)
+        assert cfg_write_bytes(cfg, b3.view_of())
+        assert w.poll_changed()
+        assert !w.poll_changed()
+
+        // Deletion and recreation keep the same directory watch alive.
+        std.sys.Fs.remove(cfg)?
+        assert w.poll_changed()
+        assert !w.poll_changed()
+        assert cfg_write_text(cfg, r#"{"layout":"tiling","gaps":{"inner":11}}"#)
+        assert w.poll_changed()
+        // Unrelated writes after recreation are still ignored.
+        assert cfg_write_text(other, r#"{"layout":"fr"}"#)
+        assert !w.poll_changed()
+
+        w.close()
+        assert w.inotify_fd < 0
+        assert w.watch_fd < 0
+        assert w.file_name == ""
+        cleanup_socket(cfg)
+        cleanup_socket(other)
     }
 }
