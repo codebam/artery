@@ -7597,6 +7597,278 @@ priv fn screencast_window_state_capturable(
     capture_allowed && mapped && visible && !minimized
 }
 
+/// True only for `SOURCE_WINDOW` streams, which route by view/surface identity.
+pub fn screencast_uses_isolated_window_capture(st: artery.services.ScreencastStream) -> bool {
+    st.source_type == artery.services.SOURCE_WINDOW
+}
+
+/// Which isolated capture backend produced a `SOURCE_WINDOW` frame.
+@derive(Copy, Eq)
+pub enum ScreencastWindowCapturePath {
+    Shm,
+    Gpu,
+    Redacted,
+}
+
+/// A complete isolated window frame ready for PipeWire SHM push.
+pub struct ScreencastWindowFrame {
+    pub pixels: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub origin_x: i32
+    pub origin_y: i32
+    pub path: ScreencastWindowCapturePath
+}
+
+@derive(Copy)
+priv struct ScreencastWindowTarget {
+    surface_id: u64
+    window_id: u64
+    src_x: i32
+    src_y: i32
+    width: i32
+    height: i32
+    origin_x: i32
+    origin_y: i32
+    mapped: bool
+    visible: bool
+    minimized: bool
+    capture_allowed: bool
+}
+
+/// Resolve a `SOURCE_WINDOW` stream's view to the isolated window capture geometry.
+/// Uses committed xdg_surface window geometry (source offset/size) when available,
+/// otherwise the view's live box rect, then the base buffer dimensions. Returns `.None`
+/// when the view is gone or has no positive bounded geometry.
+priv fn resolve_screencast_window_target(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    view_id: u32,
+) -> Option<ScreencastWindowTarget> {
+    if view_id == 0u32 {
+        return .None
+    }
+    let .Some(vidx) = state.views.find_index(view_id) else {
+        return .None
+    }
+    let v = state.views.items[vidx]
+    if v.surface_id == 0u64 {
+        return .None
+    }
+    let gx: i32 = 0i32
+    let gy: i32 = 0i32
+    let gw: i32 = v.box_rect.width
+    let gh: i32 = v.box_rect.height
+    let window_id: u64 = 0u64
+    for xsi in 0..rt.handlers.xdg.surfaces.len() {
+        let xs = rt.handlers.xdg.surfaces[xsi]
+        if xs.surface_id == v.surface_id {
+            if window_id == 0u64 && xs.window_id != 0u64 {
+                window_id = xs.window_id
+            }
+            if xs.geometry.width > 0i32 && xs.geometry.height > 0i32 {
+                gx = xs.geometry.x
+                gy = xs.geometry.y
+                gw = xs.geometry.width
+                gh = xs.geometry.height
+            }
+            break
+        }
+    }
+    if window_id == 0u64 {
+        for wi in 0..rt.space.windows.len() {
+            let w = rt.space.windows[wi]
+            if w.surface_id == v.surface_id {
+                window_id = w.id
+                break
+            }
+        }
+    }
+    if window_id == 0u64 && v.is_x11 && v.x11_win != 0u32 {
+        window_id = artery.runtime.x11_ft_win_id(v.x11_win)
+    }
+    if gw <= 0i32 || gh <= 0i32 {
+        if rt.find_surface_pixels(v.surface_id) is .Some(pi) {
+            gw = rt.surface_pixels[pi].width.to_i32()
+            gh = rt.surface_pixels[pi].height.to_i32()
+        } else if rt.dmabuf_surface_dims.get_cloned(v.surface_id) is .Some((dw, dh)) {
+            gw = dw.to_i32()
+            gh = dh.to_i32()
+        } else if rt.single_pixel_surfaces.get_cloned(v.surface_id).is_some() {
+            gw = 1i32
+            gh = 1i32
+        }
+    }
+    if gw <= 0i32 || gh <= 0i32 {
+        return .None
+    }
+    let wu = gw.to_u32()
+    let hu = gh.to_u32()
+    if wu == 0u32 || hu == 0u32
+        || wu > artery.services.MAX_STREAM_DIMENSION
+        || hu > artery.services.MAX_STREAM_DIMENSION
+    {
+        return .None
+    }
+    .Some(ScreencastWindowTarget {
+        surface_id: v.surface_id,
+        window_id,
+        src_x: gx,
+        src_y: gy,
+        width: gw,
+        height: gh,
+        origin_x: v.box_rect.x,
+        origin_y: v.box_rect.y,
+        mapped: v.mapped,
+        visible: v.visible,
+        minimized: v.minimized,
+        capture_allowed: v.capture_allowed,
+    })
+}
+
+priv fn redacted_screencast_window_frame(
+    target: ScreencastWindowTarget,
+) -> ScreencastWindowFrame needs { artery.sys.ArterySys } {
+    let w = target.width.to_u32()
+    let h = target.height.to_u32()
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = std.Vec.filled(total, 0u8)
+    artery.runtime_lock_clip.fill_rect_alpha(
+        mut pixels,
+        target.width,
+        target.height,
+        0i32,
+        0i32,
+        target.width,
+        target.height,
+        0u8,
+        0u8,
+        0u8,
+        255u8,
+    )
+    ScreencastWindowFrame {
+        pixels,
+        width: w,
+        height: h,
+        origin_x: target.origin_x,
+        origin_y: target.origin_y,
+        path: .Redacted,
+    }
+}
+
+/// Capture one isolated `SOURCE_WINDOW` frame from the target window's own surface
+/// tree and child popups instead of cropping the composited output/desktop. Returns
+/// an all-black `.Redacted` frame when locked/blanked or when the selected view has
+/// become private (`!capture_allowed`), `.None` when it is minimized/unmapped/closed
+/// or when isolated readback is unavailable, and never falls back to a desktop crop.
+pub fn capture_screencast_window_frame(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    st: artery.services.ScreencastStream,
+) -> Option<ScreencastWindowFrame> needs { artery.sys.ArterySys, vein.render.VeinRenderSys } {
+    if !screencast_uses_isolated_window_capture(st) {
+        return .None
+    }
+    let .Some(target) = resolve_screencast_window_target(rt, state, st.view_id) else {
+        return .None
+    }
+    let capturable = screencast_window_state_capturable(
+        target.capture_allowed, target.mapped, target.visible, target.minimized,
+    )
+    if !capturable {
+        // Only privacy (`capture_allowed == false`) can fail here after resolution;
+        // redact instead of skipping so the last streamed frame is cleared. Hidden,
+        // unmapped, or minimized views still fail the predicate above and return None.
+        let otherwise_visible = screencast_window_state_capturable(
+            true, target.mapped, target.visible, target.minimized,
+        )
+        if !otherwise_visible {
+            return .None
+        }
+        return .Some(redacted_screencast_window_frame(target))
+    }
+    if is_locked_any(rt, state) || state.lock_power.outputs_blanked {
+        return .Some(redacted_screencast_window_frame(target))
+    }
+    if target.width <= 0i32 || target.height <= 0i32 {
+        return .None
+    }
+    let tw = target.width.to_u32()
+    let th = target.height.to_u32()
+    if artery.runtime_lock_clip.composite_window_capture_with_popups(
+        rt,
+        target.window_id,
+        target.surface_id,
+        target.src_x,
+        target.src_y,
+        tw,
+        th,
+    ) is .Some(shm_pixels) {
+        return .Some(ScreencastWindowFrame {
+            pixels: shm_pixels,
+            width: tw,
+            height: th,
+            origin_x: target.origin_x,
+            origin_y: target.origin_y,
+            path: .Shm,
+        })
+    }
+    if rt.capture_window_gpu_buffer(
+        target.surface_id,
+        target.src_x,
+        target.src_y,
+        tw,
+        th,
+    ) is .Some(gpu_pixels) {
+        return .Some(ScreencastWindowFrame {
+            pixels: gpu_pixels,
+            width: tw,
+            height: th,
+            origin_x: target.origin_x,
+            origin_y: target.origin_y,
+            path: .Gpu,
+        })
+    }
+    .None
+}
+
+priv fn push_screencast_window_stream(
+    rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    st: artery.services.ScreencastStream,
+    now_ns: u64,
+) -> bool needs { artery.services.ArteryPwSys, artery.sys.ArterySys, vein.render.VeinRenderSys } {
+    let .Some(fr) = capture_screencast_window_frame(rt, state, st) else {
+        return false
+    }
+    if fr.width == 0u32 || fr.height == 0u32 {
+        return false
+    }
+    let cw = fr.width.to_i32()
+    let ch = fr.height.to_i32()
+    if !(fr.path is .Redacted) || is_locked_any(rt, state) {
+        push_stream_cursor(rt, state, st, fr.origin_x, fr.origin_y, cw, ch)
+    }
+    let eff = artery.services.ScreencastStream {
+        handle: st.handle,
+        node_id: st.node_id,
+        width: fr.width,
+        height: fr.height,
+        last_push_ns: st.last_push_ns,
+    }
+    let dmg: Vec<artery.services.PwDamageRaw> = [artery.services.PwDamageRaw {
+        x: 0i32,
+        y: 0i32,
+        w: cw,
+        h: ch,
+    }]
+    let prc = eff.push_shm(fr.pixels.view_of(), fr.width * 4u32, dmg.view_of(), now_ns)
+    if prc < 0i32 {
+        artery.sys.log_err("screencast: isolated window push_shm failed (rc=$prc) for node ${st.node_id}")
+    }
+    prc == 0i32
+}
+
 /// Compute `(lx, ly, cw, ch)` of the visible clip inside `(ox, oy, ow, oh)`.
 /// When the source origin precedes the output origin (`rx < ox` or `ry < oy`), the
 /// off-output overhang is subtracted from the requested size so capture is neither
@@ -7631,7 +7903,9 @@ priv fn screencast_output_clip(
 
 /// Push the current BGRA framebuffer to each active PipeWire ScreenCast stream,
 /// throttled to ~30fps (`SCREENCAST_MIN_INTERVAL_NS`) per stream.
-/// Redacts `!capture_allowed` windows (plus their subsurfaces and popups) on both Vulkan fast path and fallback readback path.
+/// `SOURCE_WINDOW` streams use the isolated per-window path (never desktop crops).
+/// Monitor/all-outputs streams redact `!capture_allowed` windows (plus their
+/// subsurfaces and popups) on both Vulkan fast path and fallback readback path.
 pub fn push_screencast_frames(
     mut rt: artery.runtime.ArteryRuntime,
     state: artery.state.ArteryState,
@@ -7679,25 +7953,17 @@ pub fn push_screencast_frames(
                 {
                     continue
                 }
+                if screencast_uses_isolated_window_capture(st) {
+                    if push_screencast_window_stream(rt, state, st, now_ns) {
+                        st.last_push_ns = now_ns
+                        rt.dbus_state.pw_streams[i] = st
+                    }
+                    continue
+                }
                 let rx_global: i32 = st.src_x
                 let ry_global: i32 = st.src_y
                 let rw_want: i32 = st.width.to_i32()
                 let rh_want: i32 = st.height.to_i32()
-                if st.source_type == artery.services.SOURCE_WINDOW && st.view_id != 0u32 {
-                    let ok_view = false
-                    if state.views.find_index(st.view_id) is .Some(vidx) {
-                        let v = state.views.items[vidx]
-                        if screencast_window_state_capturable(v.capture_allowed, v.mapped, v.visible, v.minimized) {
-                            rx_global = v.box_rect.x
-                            ry_global = v.box_rect.y
-                            rw_want = v.box_rect.width
-                            rh_want = v.box_rect.height
-                            ok_view = true
-                        }
-                    }
-                    // Never stream stale coordinates when the window vanished or is private/unmapped.
-                    if !ok_view { continue }
-                }
                 let found_oi: Option<u64> = .None
                 for oi in 0..rt.drm_outputs.len() {
                     let o = rt.drm_outputs[oi]
@@ -7711,7 +7977,6 @@ pub fn push_screencast_frames(
                     }
                     if rx_global >= ox && rx_global < ox + ow && ry_global >= oy && ry_global < oy + oh {
                         found_oi = .Some(oi)
-                        if st.source_type == artery.services.SOURCE_WINDOW { break }
                     }
                 }
                 if found_oi is .Some(oi) {
@@ -7773,14 +8038,35 @@ pub fn push_screencast_frames(
         return
     }
 
-    rt.capture_framebuffer(state, true)
-    if rt.fb_width == 0u32 || rt.fb_height == 0u32 {
-        return
+    // Isolated window streams never read the shared desktop framebuffer; only
+    // capture it when a due non-window (monitor/virtual) stream actually needs it.
+    let need_desktop = for i in 0..rt.dbus_state.pw_streams.len() {
+        let st = rt.dbus_state.pw_streams[i].clone()
+        if st.handle.is_null() { continue }
+        if st.last_push_ns != 0u64
+            && now_ns >= st.last_push_ns
+            && (now_ns - st.last_push_ns) < SCREENCAST_MIN_INTERVAL_NS
+        {
+            continue
+        }
+        if !screencast_uses_isolated_window_capture(st) {
+            break true
+        }
+    } else {
+        false
     }
-    let fb_stride = rt.fb_width.to_u64() * 4u64
-    let need = fb_stride * rt.fb_height.to_u64()
-    if rt.framebuffer.len() < need {
-        return
+    let fb_ready = false
+    let fb_stride: u64 = 0u64
+    if need_desktop {
+        rt.capture_framebuffer(state, true)
+        if rt.fb_width != 0u32 && rt.fb_height != 0u32 {
+            let stride_tmp = rt.fb_width.to_u64() * 4u64
+            let need = stride_tmp * rt.fb_height.to_u64()
+            if rt.framebuffer.len() >= need {
+                fb_stride = stride_tmp
+                fb_ready = true
+            }
+        }
     }
 
     for i in 0..rt.dbus_state.pw_streams.len() {
@@ -7792,24 +8078,20 @@ pub fn push_screencast_frames(
         {
             continue
         }
+        if screencast_uses_isolated_window_capture(st) {
+            if push_screencast_window_stream(rt, state, st, now_ns) {
+                st.last_push_ns = now_ns
+                rt.dbus_state.pw_streams[i] = st
+            }
+            continue
+        }
+        if !fb_ready {
+            continue
+        }
         let sx = st.src_x
         let sy = st.src_y
         let rw_want: i32 = st.width.to_i32()
         let rh_want: i32 = st.height.to_i32()
-        if st.source_type == artery.services.SOURCE_WINDOW && st.view_id != 0u32 {
-            let ok_view = false
-            if state.views.find_index(st.view_id) is .Some(vidx) {
-                let v = state.views.items[vidx]
-                if screencast_window_state_capturable(v.capture_allowed, v.mapped, v.visible, v.minimized) {
-                    sx = v.box_rect.x
-                    sy = v.box_rect.y
-                    rw_want = v.box_rect.width
-                    rh_want = v.box_rect.height
-                    ok_view = true
-                }
-            }
-            if !ok_view { continue }
-        }
         let rw_eff = if rw_want > 0i32 { rw_want } else { rt.fb_width.to_i32() }
         let rh_eff = if rh_want > 0i32 { rh_want } else { rt.fb_height.to_i32() }
         let (lx, ly, copy_w_i, copy_h_i) = screencast_output_clip(sx, sy, rw_eff, rh_eff, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32())
