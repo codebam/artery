@@ -279,6 +279,10 @@ pub struct ArteryRuntime {
     pub shell_overlay_open: bool = false
     pub libinput: Option<vein.backend.LibInputContext> = .None
     pub xkb: Option<vein.backend.XkbState> = .None
+    pub xkb_config: vein.backend.XkbConfig = vein.backend.XkbConfig.default()
+    pub xkb_repeat_rate: i32 = 25i32
+    pub xkb_repeat_delay: i32 = 600i32
+    pub xkb_keymap_generation: u32 = 0u32
     pub shell_bin: str = ""
     pub shell_ipc_socket: str = ""
     pub shell_runtime_dir: str = ""
@@ -592,6 +596,9 @@ pub fn ArteryRuntime.create(
         default_output_global_id: default_out_gid,
         bg_effect_global_id: bg_effect_global_id,
         xkb: move xkb_init,
+        xkb_config: vein.backend.XkbConfig.default(),
+        xkb_repeat_rate: 25i32,
+        xkb_repeat_delay: 600i32,
         framebuffer: fb,
         fb_width: width,
         fb_height: height,
@@ -3876,7 +3883,6 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
     }
 
     let li_opt = vein.backend.LibInputContext.create(seat.handle, seat_name)
-    let xkb_opt = vein.backend.XkbState.from_config(vein.backend.XkbConfig.default())
 
     rt.fb_width = total_w
     rt.fb_height = max_h
@@ -4052,7 +4058,6 @@ pub fn ArteryRuntime.init_drm(mut rt: ArteryRuntime, mut state: artery.state.Art
         }
         rt.udev = .Some(move um)
     }
-    rt.xkb = move xkb_opt
     rt.seat = .Some(move seat)
     rt.drm_dev_handle = opened_dev
     rt.drm = move opened_drm
@@ -7292,6 +7297,10 @@ pub fn ArteryRuntime.apply_pending_hardware(mut rt: ArteryRuntime, mut state: ar
             }
         }
     }
+    if state.pending_keyboard_config_dirty {
+        state.pending_keyboard_config_dirty = false
+        let _ = rt.apply_keyboard_config(mut state)
+    }
     if rt.handlers.input_ext.cursor_shape_dirty {
         rt.handlers.input_ext.cursor_shape_dirty = false
         let shape_name = vein.handlers.cursor_shape_name(rt.handlers.input_ext.cursor_shape_id)
@@ -7974,10 +7983,13 @@ priv fn ArteryRuntime.broadcast_keymap_xkb(rt: ArteryRuntime, xkb_handle: u64) n
     if rt.wl_keyboards.is_empty() {
         return
     }
-    let (fd, size) = rt.export_keymap_fd(xkb_handle)
-    if fd >= 0i32 {
-        for ki in 0..rt.wl_keyboards.len() {
-            let k = rt.wl_keyboards[ki]
+    // Export one memfd per wl_keyboard so each client's queued keymap event owns
+    // a descriptor that stays valid until that client is flushed; sharing one
+    // fd across keyboards left later clients without a readable keymap.
+    for ki in 0..rt.wl_keyboards.len() {
+        let k = rt.wl_keyboards[ki]
+        let (fd, size) = rt.export_keymap_fd(xkb_handle)
+        if fd >= 0i32 {
             vein.wl.post_event(
                 k,
                 vein.proto.EV_WL_KEYBOARD_KEYMAP,
@@ -7988,15 +8000,177 @@ priv fn ArteryRuntime.broadcast_keymap_xkb(rt: ArteryRuntime, xkb_handle: u64) n
                 ],
                 []
             )
+            let _ = artery.sys.ArterySys.fd_close(fd)
         }
-        // vein_wl_post_event -> wl_resource_post_event_array dups fd per resource.
-        let _ = artery.sys.ArterySys.fd_close(fd)
     }
 }
 
 priv fn ArteryRuntime.broadcast_seat_keymap(rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
     let seat_handle: u64 = if rt.xkb is .Some(xkb) { xkb.handle } else { 0u64 }
     rt.broadcast_keymap_xkb(seat_handle)
+}
+
+/// Post the seat's effective repeat settings to every bound wl_keyboard that
+/// advertises version 4 or newer (the event did not exist before v4).
+priv fn ArteryRuntime.broadcast_repeat_info(rt: ArteryRuntime) needs { vein.VeinSys } {
+    for ki in 0..rt.wl_keyboards.len() {
+        let k = rt.wl_keyboards[ki]
+        if vein.VeinSys.wl_obj_version(k) >= 4u32 {
+            vein.wl.post_event(
+                k,
+                vein.proto.EV_WL_KEYBOARD_REPEAT_INFO,
+                [vein.wl.RawArg.int(rt.xkb_repeat_rate), vein.wl.RawArg.int(rt.xkb_repeat_delay)],
+                []
+            )
+        }
+    }
+}
+
+/// Dispatch one queued IPC request and immediately validate/apply any keyboard
+/// config it changed, before the next request (including `artery.msg.barrier`)
+/// in the same batch is handled. A refused keymap therefore queues its error
+/// ahead of the barrier response, a following query/save sees only the last
+/// good settings, and a later request cannot overwrite the pending caller.
+pub fn ArteryRuntime.dispatch_ipc_line(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+    client_id: u64,
+    line: str,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    artery.ipc.server.dispatch_line(mut state, client_id, line)
+    if state.pending_keyboard_config_dirty {
+        let _ = rt.apply_keyboard_config(mut state)
+    }
+}
+
+/// Compile and install the seat's effective keyboard config/repeat settings.
+/// The candidate keymap is built before the working XkbState is replaced; an
+/// xkb refusal leaves the old map and repeat untouched, rewinds state to the
+/// installed settings, and reports an error to the originating IPC client.
+/// With a virtual-keyboard keymap active, clients keep that override and the
+/// new seat keymap is broadcast when the override ends.
+pub fn ArteryRuntime.apply_keyboard_config(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let desired = state.effective_xkb_config()
+    let desired_rate = state.effective_repeat_rate()
+    let desired_delay = state.effective_repeat_delay()
+    let map_changed = rt.xkb is .None || desired != rt.xkb_config
+    let repeat_changed = desired_rate != rt.xkb_repeat_rate || desired_delay != rt.xkb_repeat_delay
+    if !map_changed && !repeat_changed {
+        state.pending_keyboard_config_dirty = false
+        state.pending_keyboard_config_client = 0u64
+        state.pending_keyboard_config_context = ""
+        return true
+    }
+
+    let created: Option<vein.backend.XkbState> = .None
+    if map_changed {
+        match vein.backend.XkbState.from_config(desired) {
+            .Some(xkb_new) => { created = .Some(xkb_new) }
+            .None => {
+                let layout = desired.layout.clone()
+                artery.sys.log_err("keyboard: xkb refused keymap (rules='${desired.rules}', model='${desired.model}', layout='$layout', variant='${desired.variant}', options='${desired.options}'); keeping current keymap")
+                state.restore_applied_keyboard(rt.xkb_config, rt.xkb_repeat_rate, rt.xkb_repeat_delay)
+                let notify_client = state.pending_keyboard_config_client
+                if notify_client != 0u64 {
+                    let ctx = if state.pending_keyboard_config_context.is_empty() {
+                        "config.keyboard"
+                    } else {
+                        state.pending_keyboard_config_context.clone()
+                    }
+                    let msg_line = "${ctx}: xkb refused keymap layout '$layout'"
+                    state.ipc.send_to(
+                        notify_client,
+                        "{\"type\":\"error\",\"context\":\"${escape_json(ctx)}\",\"message\":\"${escape_json(msg_line)}\"}"
+                    )
+                }
+                state.pending_keyboard_config_dirty = false
+                state.pending_keyboard_config_client = 0u64
+                state.pending_keyboard_config_context = ""
+                return false
+            }
+        }
+    }
+    if map_changed {
+        if created is .Some(new_xkb) {
+            if rt.xkb is .Some(old_xkb) {
+                old_xkb.destroy()
+            }
+            rt.xkb = .Some(new_xkb)
+            rt.xkb_config = desired.clone()
+            rt.xkb_keymap_generation += 1u32
+        }
+    }
+    rt.xkb_repeat_rate = desired_rate
+    rt.xkb_repeat_delay = desired_delay
+
+    if map_changed {
+        if rt.active_vkb_keymap_obj == 0u64 {
+            rt.broadcast_seat_keymap()
+        }
+    }
+    if repeat_changed {
+        rt.broadcast_repeat_info()
+    }
+    if map_changed {
+        rt.reset_xkb_modifiers(mut state)
+    }
+    if map_changed || repeat_changed {
+        rt.display.flush()
+        state.needs_render = true
+    }
+    state.pending_keyboard_config_dirty = false
+    state.pending_keyboard_config_client = 0u64
+    state.pending_keyboard_config_context = ""
+    true
+}
+
+/// Clear all seat/evdev modifier trackers after a keymap replacement and tell
+/// focused clients (and RemoteDesktop EIS senders) that no modifiers are held.
+priv fn ArteryRuntime.reset_xkb_modifiers(
+    mut rt: ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) needs { vein.VeinSys, vein.backend.VeinBackendSys } {
+    let prev_logo = (rt.evdev_mods & artery.input.binding.MOD_LOGO) != 0u32
+        || (state.input.modifiers & artery.input.binding.MOD_LOGO) != 0u32
+    rt.last_xkb_dep = 0u32
+    rt.last_xkb_lat = 0u32
+    rt.last_xkb_lock = 0u32
+    rt.last_xkb_group = 0u32
+    rt.evdev_mods = 0u32
+    rt.evdev_mod_keys = 0u32
+    state.input.modifiers = 0u32
+    rt.pressed_keys = []
+    artery.runtime_dbus.broadcast_ei_keyboard_modifiers(mut rt.dbus_state, 0u32, 0u32, 0u32, 0u32)
+    let ser = rt.next_wl_serial
+    rt.next_wl_serial += 1u32
+    if rt.focused_wl_surface != 0u64 {
+        let fcid = rt.surface_client_id(rt.focused_wl_surface)
+        for ki in 0..rt.wl_keyboards.len() {
+            let k = rt.wl_keyboards[ki]
+            if fcid != 0u64 && rt.lc.kbd_clients.get_cloned(k) == .Some(fcid) {
+                vein.wl.post_event(
+                    k,
+                    vein.proto.EV_WL_KEYBOARD_MODIFIERS,
+                    [
+                        vein.wl.RawArg.uint(ser),
+                        vein.wl.RawArg.uint(0u32),
+                        vein.wl.RawArg.uint(0u32),
+                        vein.wl.RawArg.uint(0u32),
+                        vein.wl.RawArg.uint(0u32),
+                    ],
+                    []
+                )
+            }
+        }
+    }
+    if prev_logo {
+        state.ipc.broadcast("{\"type\":\"modifiers\",\"logo\":false}", false)
+    }
+    rt.mark_all_outputs_dirty()
+    state.needs_render = true
 }
 
 priv fn ArteryRuntime.restore_vkb_keymap(mut rt: ArteryRuntime) needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
@@ -8055,7 +8229,12 @@ priv fn ArteryRuntime.send_keyboard_keymap(rt: ArteryRuntime, kbd_obj: u64) need
         let _ = artery.sys.ArterySys.fd_close(fd)
     }
     if vein.VeinSys.wl_obj_version(kbd_obj) >= 4u32 {
-        vein.wl.post_event(kbd_obj, vein.proto.EV_WL_KEYBOARD_REPEAT_INFO, [vein.wl.RawArg.int(25i32), vein.wl.RawArg.int(600i32)], [])
+        vein.wl.post_event(
+            kbd_obj,
+            vein.proto.EV_WL_KEYBOARD_REPEAT_INFO,
+            [vein.wl.RawArg.int(rt.xkb_repeat_rate), vein.wl.RawArg.int(rt.xkb_repeat_delay)],
+            []
+        )
     }
 }
 

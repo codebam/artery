@@ -1,0 +1,460 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Seat keyboard configuration coverage: effective XKB config resolution,
+/// config file / IPC validation and readback, runtime keymap replacement,
+/// repeat preservation, frozen-keymap failure handling, and modifier reset.
+namespace artery.tests
+
+priv fn skc_new_runtime() -> artery.runtime.ArteryRuntime needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys } fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-seat-keyboard-config",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+    }
+}
+
+priv fn skc_destroy_runtime(move rt: artery.runtime.ArteryRuntime) needs { vein.VeinSys, vein.loop.VeinLoopSys } {
+    rt.event_loop.destroy()
+    rt.display.destroy()
+}
+
+test "seat keyboard config us and de key symbols differ" {
+    provide { vein.backend.VeinBackendSys } {
+        let us_cfg = vein.backend.XkbConfig {
+            rules: "",
+            model: "",
+            layout: "us",
+            variant: "",
+            options: "",
+        }
+        let de_cfg = vein.backend.XkbConfig {
+            rules: "",
+            model: "",
+            layout: "de",
+            variant: "",
+            options: "",
+        }
+        if vein.backend.XkbState.from_config(us_cfg) is .Some(us_xkb) {
+            if vein.backend.XkbState.from_config(de_cfg) is .Some(de_xkb) {
+                // evdev 21 is physical KEY_Y (QWERTY y / QWERTZ z).
+                if us_xkb.feed_key(21u32, true) is .Some(us_out) {
+                    if de_xkb.feed_key(21u32, true) is .Some(de_out) {
+                        assert us_out.keysym != de_out.keysym
+                        assert us_out.utf8 == "y"
+                        assert de_out.utf8 == "z"
+                    } else {
+                        assert false
+                    }
+                } else {
+                    assert false
+                }
+                let _ = us_xkb.feed_key(21u32, false)
+                let _ = de_xkb.feed_key(21u32, false)
+                de_xkb.destroy()
+            } else {
+                assert false
+                us_xkb.destroy()
+                return
+            }
+            us_xkb.destroy()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "seat keyboard config state validation readback and both ipc paths" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let eff0 = state.effective_xkb_config()
+        assert eff0.layout == "us"
+        assert eff0.variant == ""
+        assert eff0.rules == ""
+        assert eff0.model == ""
+        assert state.effective_repeat_rate() == 25i32
+        assert state.effective_repeat_delay() == 600i32
+
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"layout\":\"de\",\"variant\":\"nodeadkeys\",\"options\":\"ctrl:nocaps\",\"rules\":\"evdev\",\"model\":\"pc105\",\"repeat_rate\":40,\"repeat_delay\":250}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_client == client
+        assert state.pending_keyboard_config_context == "config.keyboard"
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.variant == .Some("nodeadkeys")
+        assert state.config.keyboard.options == .Some("ctrl:nocaps")
+        assert state.config.keyboard.rules == .Some("evdev")
+        assert state.config.keyboard.model == .Some("pc105")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+        assert state.config.keyboard.repeat_delay == .Some(250)
+        assert state.input_config.xkb_layout == .Some("de")
+        assert state.input_config.xkb_variant == .Some("nodeadkeys")
+        assert state.input_config.xkb_options == .Some("ctrl:nocaps")
+        assert state.input_config.xkb_rules == .Some("evdev")
+        assert state.input_config.xkb_model == .Some("pc105")
+        assert state.input_config.repeat_rate == .Some(40)
+        assert state.input_config.repeat_delay == .Some(250)
+        let eff1 = state.effective_xkb_config()
+        assert eff1.layout == "de"
+        assert eff1.variant == "nodeadkeys"
+        assert eff1.options == "ctrl:nocaps"
+        assert eff1.rules == "evdev"
+        assert eff1.model == "pc105"
+        assert state.effective_repeat_rate() == 40i32
+        assert state.effective_repeat_delay() == 250i32
+
+        let ev = artery.apply.config.format_config_event(state)
+        assert ev.contains("\"keyboard\":{")
+        assert ev.contains("\"layout\":\"de\"")
+        assert ev.contains("\"variant\":\"nodeadkeys\"")
+        assert ev.contains("\"repeat_rate\":40")
+        assert ev.contains("\"repeat_delay\":250")
+
+        // Partial update changes only the named field; empty string resets to xkb default.
+        state.pending_keyboard_config_dirty = false
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"variant\":\"\"}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_context == "config.keyboard"
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.variant == .Some("")
+        assert state.input_config.xkb_variant == .Some("")
+        assert state.config.keyboard.options == .Some("ctrl:nocaps")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+        assert state.effective_xkb_config().variant == ""
+        assert state.effective_xkb_config().layout == "de"
+
+        // Zero/negative repeat refuses the whole request including otherwise valid fields.
+        state.pending_keyboard_config_dirty = false
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"layout\":\"fr\",\"repeat_rate\":0}")
+        let err_rate = take_client_lines(mut state, client)
+        assert err_rate.len() == 1u64
+        assert err_rate[0].contains("\"type\":\"error\"")
+        assert err_rate[0].contains("\"context\":\"config.keyboard\"")
+        assert err_rate[0].contains("repeat_rate")
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+        assert state.input_config.xkb_layout == .Some("de")
+        assert !state.pending_keyboard_config_dirty
+
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"repeat_delay\":-5}")
+        let err_delay = take_client_lines(mut state, client)
+        assert err_delay.len() == 1u64
+        assert err_delay[0].contains("\"type\":\"error\"")
+        assert err_delay[0].contains("repeat_delay")
+        assert state.config.keyboard.repeat_delay == .Some(250)
+
+        // Control bytes / embedded NUL in XKB fields are refused whole.
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"layout\":\"de\\u0000x\"}")
+        let err_nul = take_client_lines(mut state, client)
+        assert err_nul.len() == 1u64
+        assert err_nul[0].contains("\"type\":\"error\"")
+        assert state.config.keyboard.layout == .Some("de")
+
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"layout\":123}")
+        let err_type = take_client_lines(mut state, client)
+        assert err_type.len() == 1u64
+        assert err_type[0].contains("\"type\":\"error\"")
+        assert state.config.keyboard.layout == .Some("de")
+
+        // Empty config.keyboard is a no-op success.
+        state.pending_keyboard_config_dirty = false
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\"}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert !state.pending_keyboard_config_dirty
+
+        // input.config keyboard fields feed the same effective state and runtime path.
+        dispatch_json(mut state, client, "{\"type\":\"input.config\",\"layout\":\"fr\",\"rules\":\"evdev\",\"model\":\"pc105\",\"repeat_rate\":35,\"repeat_delay\":300}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_client == client
+        assert state.pending_keyboard_config_context == "input.config"
+        assert state.config.keyboard.layout == .Some("fr")
+        assert state.config.keyboard.rules == .Some("evdev")
+        assert state.config.keyboard.model == .Some("pc105")
+        assert state.input_config.xkb_layout == .Some("fr")
+        assert state.input_config.xkb_rules == .Some("evdev")
+        assert state.input_config.xkb_model == .Some("pc105")
+        let eff2 = state.effective_xkb_config()
+        assert eff2.layout == "fr"
+        assert eff2.rules == "evdev"
+        assert eff2.model == "pc105"
+        assert state.effective_repeat_rate() == 35i32
+        assert state.effective_repeat_delay() == 300i32
+
+        // Config-file parser rejects non-positive repeat values and control bytes.
+        let parsed = artery.config.parse_config_json("{\"keyboard\":{\"layout\":\"de\",\"repeat_rate\":0,\"repeat_delay\":-1}}")
+        assert parsed is .Ok(_)
+        if parsed is .Ok(cfg) {
+            assert cfg.keyboard.layout == .Some("de")
+            assert cfg.keyboard.repeat_rate == .None
+            assert cfg.keyboard.repeat_delay == .None
+        }
+        let bad_kb = artery.config.parse_config_json("{\"keyboard\":{\"layout\":\"de\\u0000x\",\"variant\":\"intl\"}}")
+        assert bad_kb is .Ok(_)
+        if bad_kb is .Ok(cfg2) {
+            assert cfg2.keyboard.layout == .None
+            assert cfg2.keyboard.variant == .Some("intl")
+        }
+    }
+}
+
+test "seat keyboard config reload merges partial blocks and keeps omitted ones" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let cfg1 = artery.config.parse_config_json("{\"keyboard\":{\"layout\":\"de\",\"variant\":\"nodeadkeys\",\"repeat_rate\":40,\"repeat_delay\":250}}")
+        assert cfg1 is .Ok(_)
+        if cfg1 is .Ok(cfg) {
+            artery.apply.config.apply_config(mut state, cfg)
+        } else {
+            assert false
+            return
+        }
+        assert state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_client == 0u64
+        assert state.effective_xkb_config().layout == "de"
+        assert state.effective_xkb_config().variant == "nodeadkeys"
+        assert state.effective_repeat_rate() == 40i32
+        assert state.effective_repeat_delay() == 250i32
+
+        // Partial reload updates only named keyboard fields.
+        state.pending_keyboard_config_dirty = false
+        let cfg2 = artery.config.parse_config_json("{\"keyboard\":{\"layout\":\"fr\"}}")
+        assert cfg2 is .Ok(_)
+        if cfg2 is .Ok(cfg) {
+            artery.apply.config.apply_config(mut state, cfg)
+        } else {
+            assert false
+            return
+        }
+        assert state.pending_keyboard_config_dirty
+        assert state.effective_xkb_config().layout == "fr"
+        assert state.effective_xkb_config().variant == "nodeadkeys"
+        assert state.effective_repeat_rate() == 40i32
+        assert state.effective_repeat_delay() == 250i32
+
+        // Entirely omitted keyboard block leaves the effective block untouched.
+        state.pending_keyboard_config_dirty = false
+        let cfg3 = artery.config.parse_config_json("{\"layout\":\"scrolling\"}")
+        assert cfg3 is .Ok(_)
+        if cfg3 is .Ok(cfg) {
+            artery.apply.config.apply_config(mut state, cfg)
+        } else {
+            assert false
+            return
+        }
+        assert !state.pending_keyboard_config_dirty
+        assert state.effective_xkb_config().layout == "fr"
+        assert state.effective_xkb_config().variant == "nodeadkeys"
+        assert state.effective_repeat_rate() == 40i32
+        assert state.effective_repeat_delay() == 250i32
+
+        let ev = artery.apply.config.format_config_event(state)
+        assert ev.contains("\"keyboard\":{")
+        assert ev.contains("\"layout\":\"fr\"")
+        assert ev.contains("\"repeat_rate\":40")
+        assert ev.contains("\"repeat_delay\":250")
+    }
+}
+
+test "seat keyboard config runtime apply refresh failure and modifiers" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = skc_new_runtime()?
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+
+        // Default behavior is preserved: US layout and 25/600 repeat.
+        assert rt.apply_keyboard_config(mut state)
+        assert rt.xkb is .Some(_)
+        assert rt.xkb_config == vein.backend.XkbConfig.default()
+        assert rt.xkb_repeat_rate == 25i32
+        assert rt.xkb_repeat_delay == 600i32
+        assert rt.xkb_keymap_generation == 1u32
+        let handle_default: u64 = if rt.xkb is .Some(x) { x.handle } else { 0u64 }
+        assert handle_default != 0u64
+
+        // Hold Shift in the working XKB state before replacing the keymap.
+        if rt.xkb is .Some(x) {
+            let _ = x.feed_key(42u32, true)
+        }
+        rt.last_xkb_dep = 1u32
+        rt.evdev_mods = artery.input.binding.MOD_SHIFT
+        rt.evdev_mod_keys = 1u32
+        state.input.modifiers = artery.input.binding.MOD_SHIFT
+        rt.pressed_keys.push(42u32)
+
+        // Live config.keyboard change installs German layout and 40/250 repeat.
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"layout\":\"de\",\"repeat_rate\":40,\"repeat_delay\":250}")
+        assert state.pending_keyboard_config_dirty
+        assert rt.apply_keyboard_config(mut state)
+        assert !state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_client == 0u64
+        assert state.pending_keyboard_config_context == ""
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        assert rt.xkb_keymap_generation == 2u32
+        let handle_good: u64 = if rt.xkb is .Some(x) { x.handle } else { 0u64 }
+        assert handle_good != handle_default
+        // No stuck modifiers after refresh: trackers are cleared and QWERTZ z is lowercase.
+        assert rt.last_xkb_dep == 0u32
+        assert rt.last_xkb_lat == 0u32
+        assert rt.last_xkb_lock == 0u32
+        assert rt.last_xkb_group == 0u32
+        assert rt.evdev_mods == 0u32
+        assert rt.evdev_mod_keys == 0u32
+        assert state.input.modifiers == 0u32
+        assert rt.pressed_keys.is_empty()
+        if rt.xkb is .Some(x) {
+            if x.feed_key(21u32, true) is .Some(out) {
+                assert out.utf8 == "z"
+                assert out.mods.depressed == 0u32
+            } else {
+                assert false
+            }
+            let _ = x.feed_key(21u32, false)
+        } else {
+            assert false
+        }
+
+        // xkb refusal leaves the working map and repeat intact and reports the message.
+        state.pending_keyboard_config_dirty = false
+        dispatch_json(mut state, client, "{\"type\":\"config.keyboard\",\"layout\":\"zz_not_a_layout\",\"repeat_rate\":99,\"repeat_delay\":50}")
+        assert state.pending_keyboard_config_dirty
+        let attempt = rt.apply_keyboard_config(mut state)
+        assert !attempt
+        let errs = take_client_lines(mut state, client)
+        assert errs.len() == 1u64
+        assert errs[0].contains("\"type\":\"error\"")
+        assert errs[0].contains("\"context\":\"config.keyboard\"")
+        assert errs[0].contains("xkb refused keymap")
+        assert errs[0].contains("zz_not_a_layout")
+        assert !state.pending_keyboard_config_dirty
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        let handle_after_fail: u64 = if rt.xkb is .Some(x) { x.handle } else { 0u64 }
+        assert handle_after_fail == handle_good
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+        assert state.config.keyboard.repeat_delay == .Some(250)
+        assert state.input_config.xkb_layout == .Some("de")
+        assert state.input_config.repeat_rate == .Some(40)
+        assert state.input_config.repeat_delay == .Some(250)
+        if rt.xkb is .Some(x) {
+            if x.feed_key(21u32, true) is .Some(out) {
+                assert out.utf8 == "z"
+            } else {
+                assert false
+            }
+            let _ = x.feed_key(21u32, false)
+        } else {
+            assert false
+        }
+
+        // input.config path refuses keymap failures the same way.
+        dispatch_json(mut state, client, "{\"type\":\"input.config\",\"layout\":\"zz_other_bogus\",\"repeat_rate\":77}")
+        assert state.pending_keyboard_config_dirty
+        assert !rt.apply_keyboard_config(mut state)
+        let errs2 = take_client_lines(mut state, client)
+        assert errs2.len() == 1u64
+        assert errs2[0].contains("\"type\":\"error\"")
+        assert errs2[0].contains("\"context\":\"input.config\"")
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        assert rt.xkb_config.layout == "de"
+
+        skc_destroy_runtime(move rt)
+    }
+}
+
+test "seat keyboard config ipc batch barrier query and sequential callers" {
+    provide { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+        let rt = skc_new_runtime()?
+        let state = new_test_state()
+        let client_a = add_mock_ipc_client(mut state, true, true)
+        let client_b = add_mock_ipc_client(mut state, true, true)
+
+        assert rt.apply_keyboard_config(mut state)
+
+        // Establish the last good live settings through the real IPC path.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.keyboard\",\"layout\":\"de\",\"repeat_rate\":40,\"repeat_delay\":250}")
+        assert take_client_lines(mut state, client_a).is_empty()
+        assert !state.pending_keyboard_config_dirty
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        let handle_good: u64 = if rt.xkb is .Some(x) { x.handle } else { 0u64 }
+        assert handle_good != 0u64
+
+        // One batch: refused layout, query, then barrier. The refusal error must
+        // queue before the query reply and barrier response, and the query must
+        // observe only the last good settings.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.keyboard\",\"layout\":\"zz_not_a_layout\",\"repeat_rate\":99,\"repeat_delay\":50}")
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.query\"}")
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"artery.msg.barrier\"}")
+        let batch_lines = take_client_lines(mut state, client_a)
+        assert batch_lines.len() == 3u64
+        assert batch_lines[0].contains("\"type\":\"error\"")
+        assert batch_lines[0].contains("\"context\":\"config.keyboard\"")
+        assert batch_lines[0].contains("xkb refused keymap")
+        assert batch_lines[0].contains("zz_not_a_layout")
+        assert batch_lines[1].contains("\"type\":\"config\"")
+        assert batch_lines[1].contains("\"keyboard\":{\"layout\":\"de\",\"repeat_rate\":40,\"repeat_delay\":250}")
+        assert batch_lines[2].contains("\"context\":\"artery.msg.barrier\"")
+        assert !state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_client == 0u64
+        assert state.pending_keyboard_config_context == ""
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+        assert state.config.keyboard.repeat_delay == .Some(250)
+        assert state.input_config.xkb_layout == .Some("de")
+        assert state.input_config.repeat_rate == .Some(40)
+        assert state.input_config.repeat_delay == .Some(250)
+        let handle_after_refusal: u64 = if rt.xkb is .Some(x) { x.handle } else { 0u64 }
+        assert handle_after_refusal == handle_good
+
+        // input.config refuses the same way and its error also precedes the barrier.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"input.config\",\"layout\":\"zz_other_bogus\",\"repeat_rate\":77}")
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"artery.msg.barrier\"}")
+        let input_lines = take_client_lines(mut state, client_a)
+        assert input_lines.len() == 2u64
+        assert input_lines[0].contains("\"type\":\"error\"")
+        assert input_lines[0].contains("\"context\":\"input.config\"")
+        assert input_lines[0].contains("xkb refused keymap")
+        assert input_lines[1].contains("\"context\":\"artery.msg.barrier\"")
+        assert rt.xkb_config.layout == "de"
+        assert rt.xkb_repeat_rate == 40i32
+        assert rt.xkb_repeat_delay == 250i32
+        assert state.config.keyboard.layout == .Some("de")
+
+        // Sequential requests from different callers keep their own error
+        // target/context, while B's valid change applies immediately and its
+        // pointer setting remains deferred to apply_pending_hardware.
+        rt.dispatch_ipc_line(mut state, client_a, "{\"type\":\"config.keyboard\",\"layout\":\"zz_second_bad\",\"repeat_rate\":88}")
+        rt.dispatch_ipc_line(mut state, client_b, "{\"type\":\"input.config\",\"layout\":\"fr\",\"repeat_rate\":35,\"repeat_delay\":300,\"natural_scroll\":true}")
+        let errs_a = take_client_lines(mut state, client_a)
+        assert errs_a.len() == 1u64
+        assert errs_a[0].contains("\"type\":\"error\"")
+        assert errs_a[0].contains("\"context\":\"config.keyboard\"")
+        assert errs_a[0].contains("zz_second_bad")
+        assert take_client_lines(mut state, client_b).is_empty()
+        assert rt.xkb_config.layout == "fr"
+        assert rt.xkb_repeat_rate == 35i32
+        assert rt.xkb_repeat_delay == 300i32
+        assert state.config.keyboard.layout == .Some("fr")
+        assert state.config.keyboard.repeat_rate == .Some(35)
+        assert state.config.keyboard.repeat_delay == .Some(300)
+        assert state.input_config.natural_scroll == .Some(true)
+        assert state.pending_input_config_dirty
+        assert !state.pending_keyboard_config_dirty
+
+        skc_destroy_runtime(move rt)
+    }
+}
