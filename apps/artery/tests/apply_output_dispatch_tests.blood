@@ -641,3 +641,162 @@ test "apply_output format layout parity and direct answer/broadcast dispatch" {
     assert b_b[0].contains("\"type\":\"output.layout\"")
     assert b_b[0].contains("\"vrr_capable\":true")
 }
+
+priv fn aod_setup_mirror_group(mut state: artery.state.ArteryState, shell: u64) needs { artery.sys.ArterySys } {
+    dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+    let add2 = take_client_lines(mut state, shell)
+    assert add2.len() == 1
+    dispatch_json(mut state, shell, "{\"type\":\"output.test_add\",\"name\":\"DP-3\",\"width\":1920,\"height\":1080,\"refresh\":60000}")
+    let add3 = take_client_lines(mut state, shell)
+    assert add3.len() == 1
+    dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"mirror\":\"HEADLESS-1\",\"enabled\":true}")
+    let m2 = take_client_lines(mut state, shell)
+    assert m2.len() == 1 && !m2[0].contains("\"error\"")
+    assert state.outputs.confirm("")
+    dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-3\",\"mirror\":\"HEADLESS-1\",\"enabled\":true}")
+    let m3 = take_client_lines(mut state, shell)
+    assert m3.len() == 1 && !m3[0].contains("\"error\"")
+    assert state.outputs.confirm("")
+    assert state.outputs.provisional.is_empty()
+    assert state.outputs.list.len() == 3
+    assert state.outputs.list[0].active && state.outputs.list[0].primary
+    assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+    assert state.outputs.list[2].mirror_of == .Some("HEADLESS-1")
+}
+
+priv fn aod_assert_group_restored(state: artery.state.ArteryState) {
+    assert state.outputs.list.len() == 3
+    assert state.outputs.list[0].enabled
+    assert state.outputs.list[0].active && state.outputs.list[0].primary
+    assert state.outputs.list[0].mirror_of is .None
+    assert state.outputs.list[1].mirror_of == .Some("HEADLESS-1")
+    assert state.outputs.list[1].enabled
+    assert !state.outputs.list[1].active && !state.outputs.list[1].primary
+    assert state.outputs.list[2].mirror_of == .Some("HEADLESS-1")
+    assert state.outputs.list[2].enabled
+    assert !state.outputs.list[2].active && !state.outputs.list[2].primary
+    let (dw, dh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+    assert dw == 1920u32 && dh == 1080u32
+    let layout = artery.apply.output.format_output_layout(state)
+    assert layout.contains("\"name\":\"HEADLESS-1\"")
+    assert layout.contains("\"role\":\"mirror-source\"")
+    assert layout.split("\"mirror_source\":\"HEADLESS-1\"").len() == 3
+}
+
+priv fn aod_assert_promoted_group(state: artery.state.ArteryState) {
+    assert !state.outputs.list[0].enabled
+    assert state.outputs.list[1].mirror_of is .None
+    assert state.outputs.list[1].active && state.outputs.list[1].primary
+    assert state.outputs.list[2].mirror_of == .Some("DP-2")
+    assert !state.outputs.list[2].active && !state.outputs.list[2].primary
+    let layout = artery.apply.output.format_output_layout(state)
+    assert layout.contains("\"role\":\"mirror-source\"")
+    assert layout.contains("\"mirror_source\":\"DP-2\"")
+}
+
+test "apply_output mirror group rollback covers explicit revert expiry two edits and confirm" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        aod_setup_mirror_group(mut state, shell)
+
+        // Disabling the source promotes DP-2 and reparents DP-3 to DP-2.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let p1 = take_client_lines(mut state, shell)
+        assert p1.len() == 1 && !p1[0].contains("\"error\"")
+        aod_assert_promoted_group(state)
+        assert state.outputs.provisional.len() == 1
+
+        // Explicit revert restores the whole group, not just HEADLESS-1.
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"HEADLESS-1\"}")
+        let r1 = take_client_lines(mut state, shell)
+        assert r1.len() == 1 && r1[0].contains("\"type\":\"output.layout\"")
+        assert state.outputs.provisional.is_empty()
+        aod_assert_group_restored(state)
+        let power_on = false
+        for i in 0..state.pending_drm_power.len() {
+            if state.pending_drm_power[i].0 == "HEADLESS-1" && state.pending_drm_power[i].1 {
+                power_on = true
+            }
+        }
+        assert power_on
+
+        // Letting the timer expire restores the same topology automatically.
+        let t1 = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let p2 = take_client_lines(mut state, shell)
+        assert p2.len() == 1 && !p2[0].contains("\"error\"")
+        aod_assert_promoted_group(state)
+        state.tick_housekeeping(t1 + artery.state.outputs.PROVISIONAL_REVERT_MS + 5u64)
+        let r2 = take_client_lines(mut state, shell)
+        assert r2.len() == 1 && r2[0].contains("\"type\":\"output.layout\"")
+        assert state.outputs.provisional.is_empty()
+        aod_assert_group_restored(state)
+        let expiry_power_on = false
+        for i in 0..state.pending_drm_power.len() {
+            if state.pending_drm_power[i].0 == "HEADLESS-1" && state.pending_drm_power[i].1 {
+                expiry_power_on = true
+            }
+        }
+        assert expiry_power_on
+
+        // A second edit before expiry still reverts to the pre-preview state.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let _ = take_client_lines(mut state, shell)
+        aod_assert_promoted_group(state)
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-2\",\"x\":77}")
+        let s2 = take_client_lines(mut state, shell)
+        assert s2.len() == 1 && !s2[0].contains("\"error\"")
+        assert state.outputs.list[1].x == 77i32
+        assert state.outputs.provisional.len() == 1
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"DP-2\"}")
+        let r3 = take_client_lines(mut state, shell)
+        assert r3.len() == 1 && r3[0].contains("\"type\":\"output.layout\"")
+        assert state.outputs.provisional.is_empty()
+        aod_assert_group_restored(state)
+        assert state.outputs.list[1].x == 1920i32
+
+        // Confirming keeps the promoted layout past the revert deadline.
+        let t2 = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let _ = take_client_lines(mut state, shell)
+        aod_assert_promoted_group(state)
+        dispatch_json(mut state, shell, "{\"type\":\"output.confirm\",\"name\":\"DP-2\"}")
+        assert state.outputs.provisional.is_empty()
+        state.tick_housekeeping(t2 + artery.state.outputs.PROVISIONAL_REVERT_MS + 500u64)
+        aod_assert_promoted_group(state)
+        assert !state.outputs.list[0].enabled
+    }
+}
+
+test "apply_output unplugging mirror source during preview never resurrects or dangles" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+        aod_setup_mirror_group(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"enabled\":false}")
+        let p = take_client_lines(mut state, shell)
+        assert p.len() == 1 && !p[0].contains("\"error\"")
+        aod_assert_promoted_group(state)
+        assert state.outputs.provisional.len() == 1
+        dispatch_json(mut state, shell, "{\"type\":\"output.test_remove\",\"name\":\"HEADLESS-1\"}")
+        let rm = take_client_lines(mut state, shell)
+        assert rm.len() == 1 && !rm[0].contains("\"error\"")
+        assert state.outputs.find_index("HEADLESS-1") is .None
+        assert state.outputs.list.len() == 2
+        assert state.outputs.list[0].name == "DP-2"
+        assert state.outputs.list[0].mirror_of is .None
+        assert state.outputs.list[0].active && state.outputs.list[0].primary
+        assert state.outputs.list[1].name == "DP-3"
+        assert state.outputs.list[1].mirror_of == .Some("DP-2")
+        assert state.outputs.provisional.is_empty()
+        let expired = state.outputs.tick_provisional(999_999_999u64)
+        assert expired.is_empty()
+        assert state.outputs.find_index("HEADLESS-1") is .None
+        assert state.outputs.list[0].name == "DP-2"
+        assert state.outputs.list[0].active && state.outputs.list[0].primary
+        assert state.outputs.list[1].mirror_of == .Some("DP-2")
+        let layout = artery.apply.output.format_output_layout(state)
+        assert !layout.contains("HEADLESS-1")
+    }
+}

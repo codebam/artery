@@ -68,10 +68,21 @@ pub struct OutputSnapshot {
     pub active: bool
     pub primary: bool
 }
+/// One output captured in a provisional preview group, before the first
+/// configure that touched the group.
+pub struct ProvisionalOutput {
+    pub output_name: str
+    pub previous: OutputSnapshot
+}
+
 pub struct ProvisionalChange {
     pub output_name: str
     pub previous: OutputSnapshot
     pub deadline_ms: u64
+    /// Every output in the affected mirror component, snapshotted at its
+    /// earliest pre-preview state so a rollback restores indirect changes
+    /// (promoted sinks, reparented siblings and the active desktop).
+    pub group: Vec<ProvisionalOutput> = []
 }
 
 pub const PROVISIONAL_REVERT_MS: u64 = 15_000
@@ -787,6 +798,51 @@ pub fn outputs_have_mirror_sinks(list: [OutputInfo], source_name: str) -> bool {
     false
 }
 
+/// Root source name for `name` in `list`: follows `mirror_of` links until an
+/// independent head, a missing/dangling source, or a cycle (falling back to
+/// `name`). Used to group a source and all of its direct/indirect sinks.
+pub fn mirror_root_name(list: [OutputInfo], name: str) -> str {
+    let visited: Vec<str> = []
+    let cur = name.clone()
+    let steps: u64 = 0
+    while steps <= list.len() {
+        if visited.contains(cur) {
+            return name.clone()
+        }
+        visited.push(cur.clone())
+        let idx = match find_output_index_in_list(list, cur) {
+            .Some(i) => i,
+            .None => return cur,
+        }
+        match list[idx].mirror_of.clone() {
+            .Some(src) => {
+                cur = src
+                steps += 1
+            }
+            .None => return cur,
+        }
+    }
+    name.clone()
+}
+
+/// Names of every output in `name`'s mirror component (the shared root source
+/// plus all sinks following it, in list order). An independent output returns
+/// just itself; a missing output returns an empty list.
+pub fn mirror_group_names(list: [OutputInfo], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find_output_index_in_list(list, name) is .None {
+        return out
+    }
+    let root = mirror_root_name(list, name)
+    for i in 0..list.len() {
+        let on = list[i].name.clone()
+        if on == name || mirror_root_name(list, on.clone()) == root {
+            out.push(on)
+        }
+    }
+    out
+}
+
 /// Published topology role for one physical head.
 pub fn OutputInfo.mirror_role_name(r#self: OutputInfo, list: [OutputInfo]) -> str {
     if r#self.mirror_of is .Some(_) {
@@ -1043,98 +1099,351 @@ pub fn OutputManager.ensure_active_desktop(mut r#self: OutputManager) -> bool {
     false
 }
 
+/// Begin (or extend) the provisional preview for `name`. Captures every output
+/// in `name`'s current mirror component and any `related` mirror component so a
+/// rollback restores promoted sinks, reparented siblings and active/primary
+/// roles together with the named output.
 pub fn OutputManager.begin_provisional(mut r#self: OutputManager, name: str, now_ms: u64) {
-    let idx = match r#self.find_index(name) {
-        .Some(i) => i
-        .None => return,
+    r#self.begin_provisional_for(name, [], now_ms)
+}
+
+pub fn OutputManager.begin_provisional_for(
+    mut r#self: OutputManager,
+    name: str,
+    related: [str],
+    now_ms: u64,
+) {
+    if r#self.find_index(name) is .None {
+        return
     }
-    let deadline = now_ms + r#self.revert_ms
-    for i in 0..r#self.provisional.len() {
-        if r#self.provisional[i].output_name == name {
-            // Keep the earliest snapshot so stacked provisional configures
-            // revert to the pre-configure state, but restart the timeout.
-            r#self.provisional[i].deadline_ms = deadline
-            return
+    let group_names = mirror_group_names(r#self.list.view_of(), name)
+    if !group_names.contains(name) {
+        group_names.push(name.clone())
+    }
+    for ri in 0..related.len() {
+        let rn = related[ri]
+        if r#self.find_index(rn) is .None {
+            continue
+        }
+        let comp = mirror_group_names(r#self.list.view_of(), rn)
+        for ci in 0..comp.len() {
+            if !group_names.contains(comp[ci]) {
+                group_names.push(comp[ci].clone())
+            }
         }
     }
-    let snap = r#self.list[idx].snapshot()
+    let deadline = now_ms + r#self.revert_ms
+    let existing_idx: Option<u64> = .None
+    for pi in 0..r#self.provisional.len() {
+        let matches = r#self.provisional[pi].output_name == name
+        if !matches {
+            for gi in 0..r#self.provisional[pi].group.len() {
+                let gn = r#self.provisional[pi].group[gi].output_name.clone()
+                if gn == name || group_names.contains(gn) {
+                    matches = true
+                    break
+                }
+            }
+        }
+        if matches {
+            existing_idx = .Some(pi)
+            break
+        }
+    }
+    if existing_idx is .Some(pi) {
+        r#self.provisional[pi].deadline_ms = deadline
+        // Append snapshots for outputs newly pulled into this preview group.
+        // Existing members keep their earliest pre-preview snapshot.
+        for gi in 0..group_names.len() {
+            let gn = group_names[gi].clone()
+            let covered = r#self.provisional[pi].output_name == gn
+            if !covered {
+                for k in 0..r#self.provisional[pi].group.len() {
+                    if r#self.provisional[pi].group[k].output_name == gn {
+                        covered = true
+                        break
+                    }
+                }
+            }
+            if !covered {
+                if r#self.find_index(gn) is .Some(idx) {
+                    let snap = r#self.list[idx].snapshot()
+                    r#self.provisional[pi].group.push(ProvisionalOutput {
+                        output_name: gn.clone(),
+                        previous: snap,
+                    })
+                }
+            }
+        }
+        let has_named = false
+        for k in 0..r#self.provisional[pi].group.len() {
+            if r#self.provisional[pi].group[k].output_name == name {
+                has_named = true
+                break
+            }
+        }
+        if !has_named {
+            let prev = r#self.provisional[pi].previous.clone()
+            r#self.provisional[pi].group.push(ProvisionalOutput {
+                output_name: name.clone(),
+                previous: prev,
+            })
+        }
+        return
+    }
+    let named_idx = match r#self.find_index(name) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let group_snaps: Vec<ProvisionalOutput> = []
+    for gi in 0..group_names.len() {
+        let gn = group_names[gi].clone()
+        if r#self.find_index(gn.clone()) is .Some(idx) {
+            let snap = r#self.list[idx].snapshot()
+            group_snaps.push(ProvisionalOutput { output_name: gn, previous: snap })
+        }
+    }
+    let snap = r#self.list[named_idx].snapshot()
     r#self.provisional.push(ProvisionalChange {
         output_name: name.clone(),
         previous: snap,
         deadline_ms: deadline,
+        group: move group_snaps,
     })
+}
+
+/// Drop provisional state for an output removed by unplug/test removal so an
+/// expired preview can never resurrect it or restore a relation to it.
+pub fn OutputManager.forget_output(mut r#self: OutputManager, name: str) {
+    let keep: Vec<ProvisionalChange> = []
+    for i in 0..r#self.provisional.len() {
+        let p = r#self.provisional[i].clone()
+        if p.output_name == name {
+            continue
+        }
+        // If a remaining snapshot followed the removed output, repoint it at
+        // the first surviving enabled sibling (matching live promotion) or
+        // clear it when none remain.
+        let promoted: Option<str> = .None
+        for gi in 0..p.group.len() {
+            let g = p.group[gi]
+            if g.output_name == name {
+                continue
+            }
+            if g.previous.enabled && g.previous.mirror_of is .Some(src) && src == name {
+                match promoted.clone() {
+                    .None => promoted = .Some(g.output_name.clone()),
+                    .Some(cur) => {
+                        if mirror_name_less(g.output_name, cur) {
+                            promoted = .Some(g.output_name.clone())
+                        }
+                    }
+                }
+            }
+        }
+        let kept_group: Vec<ProvisionalOutput> = []
+        for gi in 0..p.group.len() {
+            let g = p.group[gi]
+            if g.output_name == name {
+                continue
+            }
+            let snap = g.previous.clone()
+            if snap.mirror_of is .Some(src) && src == name {
+                match promoted.clone() {
+                    .Some(pn) => {
+                        if g.output_name != pn {
+                            snap.mirror_of = .Some(pn.clone())
+                        } else {
+                            snap.mirror_of = .None
+                        }
+                    }
+                    .None => snap.mirror_of = .None
+                }
+            }
+            kept_group.push(ProvisionalOutput {
+                output_name: g.output_name.clone(),
+                previous: snap,
+            })
+        }
+        p.group = move kept_group
+        for gi in 0..p.group.len() {
+            if p.group[gi].output_name == p.output_name {
+                p.previous = p.group[gi].previous.clone()
+                break
+            }
+        }
+        keep.push(move p)
+    }
+    r#self.provisional = keep
+}
+
+/// Clear any restored mirror link whose source disappeared, was disabled, or
+/// became a sink while the preview was active. Promotes surviving siblings the
+/// same way live mirror-loss reconciliation does instead of leaving a dangling
+/// `mirror_of`.
+priv fn OutputManager.reconcile_restored_mirror_sources(mut r#self: OutputManager, restored: [str]) {
+    let bad_sources: Vec<str> = []
+    for i in 0..r#self.list.len() {
+        let src = match r#self.list[i].mirror_of.clone() {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let in_restored = false
+        for ri in 0..restored.len() {
+            if restored[ri] == src {
+                in_restored = true
+                break
+            }
+        }
+        if !in_restored {
+            continue
+        }
+        let bad = true
+        match r#self.find_index(src.clone()) {
+            .Some(ti) => {
+                if ti == i {
+                    bad = false
+                } else if r#self.list[ti].enabled && r#self.list[ti].mirror_of.is_none() {
+                    bad = false
+                }
+            }
+            .None => {}
+        }
+        if bad && !bad_sources.contains(src.clone()) {
+            bad_sources.push(src)
+        }
+    }
+    for bi in 0..bad_sources.len() {
+        let lost = bad_sources[bi].clone()
+        let _ = reconcile_mirror_loss(mut r#self.list, lost)
+    }
 }
 
 pub fn OutputManager.confirm(mut r#self: OutputManager, name: str) -> bool {
     let keep: Vec<ProvisionalChange> = []
     let confirmed: bool = false
     for i in 0..r#self.provisional.len() {
-        if name.is_empty() || r#self.provisional[i].output_name == name {
+        let p = r#self.provisional[i].clone()
+        let matches = name.is_empty() || p.output_name == name
+        if !matches {
+            for gi in 0..p.group.len() {
+                if p.group[gi].output_name == name {
+                    matches = true
+                    break
+                }
+            }
+        }
+        if matches {
             confirmed = true
         } else {
-            keep.push(r#self.provisional[i].clone())
+            keep.push(move p)
         }
     }
     r#self.provisional = keep
     confirmed
 }
 
-pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
+/// Revert the selected provisional preview(s) and return the names restored
+/// (earliest snapshot wins when multiple previews touch the same output).
+pub fn OutputManager.revert_report(mut r#self: OutputManager, name: str) -> Vec<str> {
     let keep: Vec<ProvisionalChange> = []
     let restored: Vec<str> = []
-    let reverted: bool = false
+    let selected_any: bool = false
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
-        if name.is_empty() || p.output_name == name {
-            // Defensive: if duplicate snapshots exist, the earliest one wins.
-            let already = false
-            for k in 0..restored.len() {
-                if restored[k] == p.output_name {
-                    already = true
+        let selected = name.is_empty() || p.output_name == name
+        if !selected {
+            for gi in 0..p.group.len() {
+                if p.group[gi].output_name == name {
+                    selected = true
+                    break
                 }
             }
-            if !already {
-                if r#self.find_index(p.output_name) is .Some(idx) {
-                    r#self.list[idx].restore(p.previous)
+        }
+        if selected {
+            selected_any = true
+            if p.group.is_empty() {
+                if !restored.contains(p.output_name.clone()) {
+                    restored.push(p.output_name.clone())
+                    if r#self.find_index(p.output_name) is .Some(idx) {
+                        r#self.list[idx].restore(p.previous)
+                    }
                 }
-                restored.push(p.output_name.clone())
+            } else {
+                for gi in 0..p.group.len() {
+                    let g = p.group[gi].clone()
+                    if restored.contains(g.output_name.clone()) {
+                        continue
+                    }
+                    restored.push(g.output_name.clone())
+                    if r#self.find_index(g.output_name) is .Some(idx) {
+                        r#self.list[idx].restore(g.previous)
+                    }
+                }
             }
-            reverted = true
         } else {
             keep.push(move p)
         }
     }
     r#self.provisional = keep
-    reverted
+    if selected_any {
+        r#self.reconcile_restored_mirror_sources(restored.view_of())
+    }
+    restored
+}
+
+pub fn OutputManager.revert(mut r#self: OutputManager, name: str) -> bool {
+    let restored = r#self.revert_report(name)
+    !restored.is_empty()
 }
 
 pub fn OutputManager.tick_provisional(mut r#self: OutputManager, now_ms: u64) -> Vec<str> {
+    let report = r#self.tick_provisional_report(now_ms)
+    report.0
+}
+
+/// Expire due previews, returning `(expired_entry_names, restored_output_names)`
+/// so callers can queue hardware/power updates for every restored group member.
+pub fn OutputManager.tick_provisional_report(mut r#self: OutputManager, now_ms: u64) -> (Vec<str>, Vec<str>) {
     let expired: Vec<str> = []
-    let keep: Vec<ProvisionalChange> = []
     let restored: Vec<str> = []
+    let keep: Vec<ProvisionalChange> = []
+    let any_expired: bool = false
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
         if now_ms >= p.deadline_ms {
-            // Defensive: if duplicate snapshots exist, the earliest one wins.
-            let already = false
-            for k in 0..restored.len() {
-                if restored[k] == p.output_name {
-                    already = true
-                }
+            any_expired = true
+            if !expired.contains(p.output_name.clone()) {
+                expired.push(p.output_name.clone())
             }
-            if !already {
-                if r#self.find_index(p.output_name) is .Some(idx) {
-                    r#self.list[idx].restore(p.previous)
+            if p.group.is_empty() {
+                if !restored.contains(p.output_name.clone()) {
+                    restored.push(p.output_name.clone())
+                    if r#self.find_index(p.output_name) is .Some(idx) {
+                        r#self.list[idx].restore(p.previous)
+                    }
                 }
-                restored.push(p.output_name.clone())
-                expired.push(p.output_name)
+            } else {
+                for gi in 0..p.group.len() {
+                    let g = p.group[gi].clone()
+                    if restored.contains(g.output_name.clone()) {
+                        continue
+                    }
+                    restored.push(g.output_name.clone())
+                    if r#self.find_index(g.output_name) is .Some(idx) {
+                        r#self.list[idx].restore(g.previous)
+                    }
+                }
             }
         } else {
             keep.push(move p)
         }
     }
     r#self.provisional = keep
-    expired
+    if any_expired {
+        r#self.reconcile_restored_mirror_sources(restored.view_of())
+    }
+    (expired, restored)
 }
 
 pub fn OutputManager.desired_vrr(r#self: OutputManager, name: str, views: [artery.state.views.View]) -> bool {

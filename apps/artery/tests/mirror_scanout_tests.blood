@@ -831,3 +831,215 @@ test "mirror scanout software region follows the source for both heads" {
         ms_drop_rt(move rt)
     }
 }
+
+priv fn ms_three_head_state(w: u32, h: u32) -> artery.state.ArteryState {
+    let state = artery.state.ArteryState.new(w, h)
+    state.corner_radius = 0i32
+    state.outputs.list = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: w, height: h, refresh_mhz: 60000u32,
+            x: 0i32, y: 0i32, active: true, primary: true, gpu_index: 0u64,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: w, height: h, refresh_mhz: 60000u32,
+            x: w.to_i32(), y: 0i32, mirror_of: .Some("DP-1"), gpu_index: 0u64,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-3", width: w, height: h, refresh_mhz: 60000u32,
+            x: (w * 2u32).to_i32(), y: 0i32, mirror_of: .Some("DP-1"), gpu_index: 0u64,
+        },
+    ]
+    state
+}
+
+priv fn ms_assert_three_group_restored(state: artery.state.ArteryState) {
+    assert state.outputs.list.len() == 3
+    assert state.outputs.list[0].name == "DP-1"
+    assert state.outputs.list[0].enabled && state.outputs.list[0].active && state.outputs.list[0].primary
+    assert state.outputs.list[0].mirror_of is .None
+    assert state.outputs.list[1].name == "DP-2"
+    assert state.outputs.list[1].mirror_of == .Some("DP-1")
+    assert !state.outputs.list[1].active && !state.outputs.list[1].primary
+    assert state.outputs.list[2].name == "DP-3"
+    assert state.outputs.list[2].mirror_of == .Some("DP-1")
+    assert !state.outputs.list[2].active && !state.outputs.list[2].primary
+    assert state.outputs.active_name() == .Some("DP-1")
+    let (dw, dh) = artery.state.outputs.outputs_desktop_bounds(state.outputs.list.view_of())
+    assert dw == state.outputs.list[0].width && dh == state.outputs.list[0].height
+}
+
+priv fn ms_assert_three_group_promoted(state: artery.state.ArteryState) {
+    assert state.outputs.list.len() == 3
+    assert !state.outputs.list[0].enabled
+    assert state.outputs.list[1].name == "DP-2"
+    assert state.outputs.list[1].mirror_of is .None
+    assert state.outputs.list[1].active && state.outputs.list[1].primary
+    assert state.outputs.list[2].name == "DP-3"
+    assert state.outputs.list[2].mirror_of == .Some("DP-2")
+    assert !state.outputs.list[2].active && !state.outputs.list[2].primary
+    assert state.outputs.active_name() == .Some("DP-2")
+}
+
+test "mirror scanout three-head group disable revert and expiry restore driver scanout targets" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys, vein.render.VeinRenderSys,
+        artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+    } {
+        let rt = ms_rt()?
+        let d = vein.backend.DrmDevice { handle: 0u64, fd: -1i32 }
+        rt.drm = .Some(d)
+        rt.drm_sim.enabled = true
+
+        let w: u32 = 160u32
+        let h: u32 = 90u32
+        let state = ms_three_head_state(w, h)
+        ms_add_head(mut rt, d, 1u64, "DP-1", 10u32, 20u32, 0i32, w, h)
+        ms_add_head(mut rt, d, 2u64, "DP-2", 11u32, 21u32, w.to_i32(), w, h)
+        ms_add_head(mut rt, d, 3u64, "DP-3", 12u32, 22u32, (w * 2u32).to_i32(), w, h)
+        rt.fb_width = w * 3u32
+        rt.fb_height = h
+        rt.framebuffer = std.Vec.filled(rt.fb_width.to_u64() * rt.fb_height.to_u64() * 4u64, 0u8)
+
+        let shell = add_mock_ipc_client(mut state, true, true)
+        let _ = state.outputs.confirm("")
+        assert artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        assert rt.space.outputs[1].usable_rect.width == 0i32 && rt.space.outputs[1].usable_rect.height == 0i32
+        assert rt.space.outputs[2].usable_rect.width == 0i32 && rt.space.outputs[2].usable_rect.height == 0i32
+
+        // Baseline: B and C present A's scene region on their own CRTCs.
+        let a_t0 = rt.mirror_frame_target(state, "DP-1", 0i32, 0i32, w.to_i32(), h.to_i32())
+        assert !a_t0.is_mirror && a_t0.src_x == 0i32 && a_t0.out_w == w.to_i32()
+        let b_t0 = rt.mirror_frame_target(state, "DP-2", w.to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert b_t0.is_mirror && b_t0.src_x == 0i32 && b_t0.out_w == w.to_i32()
+        assert b_t0.source_name == "DP-1" && b_t0.source_output_id == 1u64
+        let c_t0 = rt.mirror_frame_target(state, "DP-3", (w * 2u32).to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert c_t0.is_mirror && c_t0.src_x == 0i32 && c_t0.out_w == w.to_i32()
+        assert c_t0.source_name == "DP-1" && c_t0.source_output_id == 1u64
+
+        rt.all_outputs_dirty = true
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid0 = rt.last_present_frame_id
+        let d0 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 20u32, fid0) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let d1 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 21u32, fid0) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let d2 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 22u32, fid0) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        assert d0.src_x == 0u32 && d1.src_x == 0u32 && d2.src_x == 0u32
+        assert d0.connector_id == 10u32 && d1.connector_id == 11u32 && d2.connector_id == 12u32
+        assert d0.width == w && d1.width == w && d2.width == w
+        assert d0.frame_id == d1.frame_id && d1.frame_id == d2.frame_id
+
+        // Disable A: B is promoted to its own target and C scans out B's region.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-1\",\"enabled\":false}")
+        let p_lines = take_client_lines(mut state, shell)
+        assert p_lines.len() == 1 && !p_lines[0].contains("\"error\"")
+        ms_assert_three_group_promoted(state)
+        let b_t1 = rt.mirror_frame_target(state, "DP-2", w.to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert !b_t1.is_mirror && b_t1.src_x == w.to_i32() && b_t1.out_w == w.to_i32()
+        let c_t1 = rt.mirror_frame_target(state, "DP-3", (w * 2u32).to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert c_t1.is_mirror && c_t1.src_x == w.to_i32() && c_t1.out_w == w.to_i32()
+        assert c_t1.source_name == "DP-2" && c_t1.source_output_id == 2u64
+        assert artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        assert rt.space.outputs[1].usable_rect.width == w.to_i32() && rt.space.outputs[1].usable_rect.height == h.to_i32()
+        assert rt.space.outputs[2].usable_rect.width == 0i32 && rt.space.outputs[2].usable_rect.height == 0i32
+
+        rt.all_outputs_dirty = true
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid1 = rt.last_present_frame_id
+        let p1 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 21u32, fid1) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let p2 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 22u32, fid1) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        assert p1.src_x == w && p1.connector_id == 11u32 && p1.crtc_id == 21u32
+        assert p2.src_x == w && p2.connector_id == 12u32 && p2.crtc_id == 22u32
+        assert p1.width == w && p1.height == h && p2.width == w && p2.height == h
+        assert p1.frame_id == p2.frame_id && p1.frame_id == fid1
+
+        // Explicit revert restores A as the sole desktop and B/C scanning out A.
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"DP-1\"}")
+        let r_lines = take_client_lines(mut state, shell)
+        assert r_lines.len() == 1 && r_lines[0].contains("\"type\":\"output.layout\"")
+        assert state.outputs.provisional.is_empty()
+        ms_assert_three_group_restored(state)
+        let b_t2 = rt.mirror_frame_target(state, "DP-2", w.to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert b_t2.is_mirror && b_t2.src_x == 0i32 && b_t2.source_name == "DP-1" && b_t2.source_output_id == 1u64
+        let c_t2 = rt.mirror_frame_target(state, "DP-3", (w * 2u32).to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert c_t2.is_mirror && c_t2.src_x == 0i32 && c_t2.source_name == "DP-1" && c_t2.source_output_id == 1u64
+        assert artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        assert rt.space.outputs[1].usable_rect.width == 0i32 && rt.space.outputs[2].usable_rect.width == 0i32
+
+        rt.all_outputs_dirty = true
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid2 = rt.last_present_frame_id
+        let q1 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 21u32, fid2) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let q2 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 22u32, fid2) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        assert q1.src_x == 0u32 && q2.src_x == 0u32
+        assert q1.connector_id == 11u32 && q2.connector_id == 12u32
+        assert q1.frame_id == fid2 && q2.frame_id == fid2
+
+        // Timer expiry repeats the same automatic restoration without another input.
+        let t_ms = artery.sys.ArterySys.monotonic_ns() / 1_000_000u64
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"DP-1\",\"enabled\":false}")
+        let _ = take_client_lines(mut state, shell)
+        ms_assert_three_group_promoted(state)
+        let b_t3 = rt.mirror_frame_target(state, "DP-2", w.to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert !b_t3.is_mirror && b_t3.src_x == w.to_i32()
+        let c_t3 = rt.mirror_frame_target(state, "DP-3", (w * 2u32).to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert c_t3.is_mirror && c_t3.src_x == w.to_i32() && c_t3.source_name == "DP-2"
+        assert artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        assert rt.space.outputs[1].usable_rect.width == w.to_i32() && rt.space.outputs[1].usable_rect.height == h.to_i32()
+        state.tick_housekeeping(t_ms + artery.state.outputs.PROVISIONAL_REVERT_MS + 50u64)
+        let exp_lines = take_client_lines(mut state, shell)
+        assert exp_lines.len() == 1 && exp_lines[0].contains("\"type\":\"output.layout\"")
+        assert state.outputs.provisional.is_empty()
+        ms_assert_three_group_restored(state)
+        let b_t4 = rt.mirror_frame_target(state, "DP-2", w.to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert b_t4.is_mirror && b_t4.src_x == 0i32 && b_t4.source_name == "DP-1" && b_t4.source_output_id == 1u64
+        let c_t4 = rt.mirror_frame_target(state, "DP-3", (w * 2u32).to_i32(), 0i32, w.to_i32(), h.to_i32())
+        assert c_t4.is_mirror && c_t4.src_x == 0i32 && c_t4.source_name == "DP-1" && c_t4.source_output_id == 1u64
+        assert artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        assert rt.space.outputs[1].usable_rect.width == 0i32 && rt.space.outputs[2].usable_rect.width == 0i32
+
+        rt.all_outputs_dirty = true
+        rt.drm_sim.calls = []
+        assert rt.present_drm(state) == .Done
+        let fid3 = rt.last_present_frame_id
+        let u0 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 20u32, fid3) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let u1 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 21u32, fid3) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        let u2 = match ms_dumb_call(rt.drm_sim.calls.view_of(), 22u32, fid3) {
+            .Some(c) => c,
+            .None => { assert false; artery.runtime.DrmSimCall {} }
+        }
+        assert u0.src_x == 0u32 && u1.src_x == 0u32 && u2.src_x == 0u32
+        assert u0.connector_id == 10u32 && u1.connector_id == 11u32 && u2.connector_id == 12u32
+        assert u0.frame_id == fid3 && u1.frame_id == fid3 && u2.frame_id == fid3
+
+        ms_drop_rt(move rt)
+    }
+}
