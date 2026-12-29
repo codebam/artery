@@ -257,6 +257,7 @@ pub fn apply_config(mut state: artery.state.ArteryState, cfg: artery.config.Conf
     // wildcard profile/default. Connected devices are reapplied by runtime.
     state.pending_input_config_dirty = true
     state.input_warnings_pending = !state.config.input_unsupported.is_empty()
+    state.reapply_layer_rules()
     state.needs_render = true
 }
 
@@ -563,6 +564,8 @@ priv fn live_config_event_key(key: str) -> bool {
         || key == "wallpaper_extensions"
         || key == "binds"
         || key == "keyboard"
+        || key == "rules"
+        || key == "layer_rules"
 }
 
 /// Format the full `config` event JSON carried by `config.query` and `view.query`.
@@ -645,6 +648,38 @@ pub fn format_config_event(state: artery.state.ArteryState) -> str {
         binds.push(BindJson { chord: pair.0.clone(), action: pair.1.clone() })
     }
     w.field("binds", binds)
+    // Effective live rule sets: matching is evaluated against these, so a
+    // runtime replacement or disk reload reads back as the active policy.
+    w.field("rules", state.config.rules)
+    w.key("layer_rules")
+    w.begin_array()
+    for i in 0..state.config.layer_rules.len() {
+        let lr = state.config.layer_rules[i]
+        w.begin_object()
+        w.field_str("namespace_pattern", lr.namespace_pattern)
+        if lr.match_value is .Some(mv) {
+            w.field("match", mv.clone())
+        } else if lr.namespace_match is .Some(cond) {
+            w.key("namespace")
+            w.begin_object()
+            match cond.kind {
+                .Equals => w.field_str("equals", cond.pattern),
+                .Contains => w.field_str("contains", cond.pattern),
+                .Regex => {
+                    w.field_str("regex", cond.pattern)
+                    if !cond.flags.is_empty() {
+                        w.field_str("flags", cond.flags)
+                    }
+                }
+            }
+            w.end_object()
+        }
+        w.field_bool("blur", lr.blur)
+        w.field_f64("ignore_alpha", lr.ignore_alpha.to_f64())
+        w.field_bool("xray", lr.xray)
+        w.end_object()
+    }
+    w.end_array()
     // Current effective seat keyboard settings, mirroring the `keyboard`
     // block shape carried by `Config` snapshots.
     let live_kb = state.config.keyboard.clone()
@@ -1180,6 +1215,38 @@ pub fn dispatch(
             state.pending_keyboard_config_client = client_id
             state.pending_keyboard_config_context = "config.keyboard"
             state.needs_render = true
+        }
+        "config.rules" => {
+            let field_opt = cur.opt_field("value") catch { std.json.Bad { .. } => {
+                send_err(mut state, client_id, "config.rules", "config.rules: malformed value field")
+                return
+            } }
+            if field_opt is .Some(fcur) {
+                match artery.config.rules.parse_window_rules_cursor(fcur) {
+                    .Ok(rules) => {
+                        state.config.rules = move rules
+                        state.pending_config_rules_reapply = true
+                        state.needs_render = true
+                    }
+                    .Err(e) => send_err(mut state, client_id, "config.rules", "config.rules: $e"),
+                }
+            }
+        }
+        "config.layer_rules" => {
+            let field_opt = cur.opt_field("rules") catch { std.json.Bad { .. } => {
+                send_err(mut state, client_id, "config.layer_rules", "config.layer_rules: malformed rules field")
+                return
+            } }
+            if field_opt is .Some(fcur) {
+                match artery.config.rules.parse_layer_rules_cursor(fcur) {
+                    .Ok(rules) => {
+                        state.config.layer_rules = move rules
+                        state.reapply_layer_rules()
+                        state.needs_render = true
+                    }
+                    .Err(e) => send_err(mut state, client_id, "config.layer_rules", "config.layer_rules: $e"),
+                }
+            }
         }
         "config.reload" => {
             let path_opt = state.config_path.clone()

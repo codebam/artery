@@ -4,6 +4,45 @@
 /// and policy adoption on config reload without remapping.
 namespace artery.tests
 
+priv fn live_rule_runtime() -> artery.runtime.ArteryRuntime {
+    artery.runtime.ArteryRuntime {
+        display: vein.wl.Display { handle: 0u64 },
+        socket_name: "live-rule-replacement-test",
+        space: vein.desktop.Space.new(),
+        compositor: vein.compositor.CompositorState.new(0u64),
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: vein.loop.EventLoop {
+            epfd: -1i32,
+            timer_fd: -1i32,
+            signal_fd: -1i32,
+            wake_fd: -1i32,
+            next_token: 0u64,
+            registered: [],
+            scratch: std.Vec.filled(vein.loop.POLL_BATCH, vein.loop.RawLoopEvent.zero()),
+        },
+    }
+}
+
+priv fn config_event_array_len(msg: str, key: str) -> u64 {
+    let b = std.bytes.of_str(msg)
+    let root = std.json.Cursor.new(b.view_of())
+    let field_opt = root.opt_field(key) catch { std.json.Bad { .. } => return 999u64 }
+    match field_opt {
+        .None => 999u64,
+        .Some(fc) => {
+            let arr = fc
+            let n = 0u64
+            loop {
+                match (arr.next_elem() catch { std.json.Bad { .. } => return 999u64 }) {
+                    .Some(_) => { n = n + 1u64 }
+                    .None => break,
+                }
+            }
+            n
+        }
+    }
+}
+
 test "layer rules apply blur by namespace pattern and respect per-frame budget" {
     let state = new_test_state()
     state.config.layer_rules.push(artery.config.rules.LayerRule {
@@ -74,13 +113,15 @@ test "reloading layer rules updates existing mapped layer policy without remappi
     })
     artery.apply.config.apply_config(mut state, new_cfg)
 
-    // Re-evaluate existing mapped layers in place against reloaded rules.
-    for i in 0..state.layers.len() {
-        if artery.config.rules.layer_blur_for(state.config.layer_rules.view_of(), state.layers[i].namespace_name) is .Some(r) {
-            state.layers[i].blur = r.blur
-        }
-    }
+    // apply_config re-evaluates existing mapped layers in place against reloaded rules.
     assert state.layers[0].blur
+    assert state.layers[0].mapped
+    assert state.layers[0].surface_id == 600
+
+    // A reload that drops the rule clears its blur effect without remapping.
+    artery.apply.config.apply_config(mut state, artery.config.ConfigFile {})
+    assert !state.layers[0].blur
+    assert state.layers.len() == 1
     assert state.layers[0].mapped
     assert state.layers[0].surface_id == 600
 }
@@ -259,4 +300,200 @@ test "layer_rules window rule match object decodes and globs apply" {
         r#"{"app_id":"firefox*"}"#)?
     assert artery.config.rules.window_rule_matches(glob_rule, "firefox-esr", "")
     assert !artery.config.rules.window_rule_matches(glob_rule, "my-firefox", "")
+}
+
+test "live rule replacement updates open windows and mapped layers in place with atomic rollback and query readback" {
+    provide { artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, true)
+        let observer = add_mock_ipc_client(mut state, true, true)
+        state.config.gaps_inner = 7
+        state.corner_radius = 11
+        // Stale raw config keys must never shadow the effective live sets.
+        state.config.raw_json = "{\"rules\":[{\"app_id\":\"stale.app\"}],\"layer_rules\":[{\"namespace_pattern\":\"stale\"}]}"
+
+        // Existing window mapped under an old rule that names every effect.
+        state.config.rules.push(artery.config.rules.WindowRule {
+            app_id_pattern: .Some("dock.app"),
+            opacity: .Some(0.4f32),
+            capture_allowed: .Some(false),
+            tearing: .Some(true),
+            blur: .Some(true),
+            idle_inhibit: .Some(true),
+            confine_pointer: .Some(true),
+            decorate: .Some(false),
+        })
+        let vid = artery.handlers.on_xdg_toplevel_mapped(mut state, 7000u64, "dock.app", "Panel", .None)
+        let vidx = state.views.find_index(vid) ?? 9999u64
+        assert vidx != 9999u64
+        assert state.views.items[vidx].capture_resolved
+        assert !state.views.items[vidx].capture_allowed
+        assert state.views.items[vidx].rule_blur
+        assert state.views.items[vidx].rule_tearing
+        assert state.views.items[vidx].rule_idle_inhibit
+        assert state.views.items[vidx].rule_confine_pointer
+        assert state.views.items[vidx].rule_decorate == .Some(false)
+        state.views.items[vidx].opacity = 0.8f32
+        state.auto_hdr_pending = false
+
+        // Existing layer mapped before any layer rule matched.
+        artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 7100u64,
+            output_name: "HEADLESS-1",
+            namespace_name: "dock",
+            level: 2,
+            rect: artery.state.views.Rect { x: 0, y: 1000, width: 1920, height: 40 },
+            blur: false,
+            mapped: true,
+        })
+        assert state.layers.len() == 1
+        assert !state.layers[0].blur
+
+        let rt = live_rule_runtime()
+        state.needs_render = false
+
+        // config.rules replaces the set; production main-loop flush rematches views.
+        dispatch_json(mut state, client, "{\"type\":\"config.rules\",\"value\":[{\"app_id\":\"dock.app\",\"opacity\":0.5,\"blur\":true,\"capture\":true,\"tearing\":false,\"decorate\":true}]}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.config.rules.len() == 1
+        assert state.config.rules[0].blur == .Some(true)
+        assert state.pending_config_rules_reapply
+        artery.runtime_dbus.flush_config_reload_effects(mut rt, mut state, 1000u64)
+        assert !state.pending_config_rules_reapply
+        assert state.views.items[vidx].id == vid
+        assert state.views.items[vidx].surface_id == 7000u64
+        assert state.views.items[vidx].app_id == "dock.app"
+        assert state.views.items[vidx].rule_opacity == 0.5f32
+        assert state.views.items[vidx].rule_blur
+        assert !state.views.items[vidx].rule_tearing
+        assert !state.views.items[vidx].rule_idle_inhibit
+        assert !state.views.items[vidx].rule_confine_pointer
+        assert state.views.items[vidx].rule_decorate == .Some(true)
+        // Unrelated per-view and config overrides survive, and the explicit
+        // capture answer is not re-derived over by the new capture=true rule.
+        assert state.views.items[vidx].opacity == 0.8f32
+        assert state.views.items[vidx].capture_resolved
+        assert !state.views.items[vidx].capture_allowed
+        assert state.config.gaps_inner == 7
+        assert state.corner_radius == 11
+
+        // Query readback carries the effective live rule sets.
+        dispatch_json(mut state, client, "{\"type\":\"config.query\"}")
+        let q1 = take_client_lines(mut state, client)
+        assert q1.len() == 1
+        assert config_event_array_len(q1[0], "rules") == 1
+        assert config_event_array_len(q1[0], "layer_rules") == 0
+        assert q1[0].contains("\"app_id\":\"dock.app\"")
+        assert q1[0].contains("\"blur\":true")
+        assert q1[0].contains("\"capture\":true")
+        assert !q1[0].contains("stale")
+
+        // Mixed valid/invalid replacements refuse whole and keep prior policy.
+        dispatch_json(mut state, client, "{\"type\":\"config.rules\",\"value\":[{\"app_id\":\"dock.app\",\"blur\":false},{\"app_id\":123}]}")
+        let w_errs = take_client_lines(mut state, client)
+        assert w_errs.len() == 1
+        assert w_errs[0].contains("\"type\":\"error\"")
+        assert w_errs[0].contains("\"context\":\"config.rules\"")
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.config.rules.len() == 1
+        assert state.config.rules[0].blur == .Some(true)
+        assert !state.pending_config_rules_reapply
+        assert state.views.items[vidx].rule_blur
+        assert state.views.items[vidx].rule_opacity == 0.5f32
+
+        // An empty window rule list clears the set and its removed rule effects.
+        dispatch_json(mut state, client, "{\"type\":\"config.rules\",\"value\":[]}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert state.config.rules.is_empty()
+        assert state.pending_config_rules_reapply
+        artery.runtime_dbus.flush_config_reload_effects(mut rt, mut state, 2000u64)
+        assert !state.pending_config_rules_reapply
+        assert state.views.items[vidx].id == vid
+        assert !state.views.items[vidx].rule_blur
+        assert state.views.items[vidx].rule_opacity == 1.0f32
+        assert !state.views.items[vidx].rule_tearing
+        assert !state.views.items[vidx].rule_idle_inhibit
+        assert !state.views.items[vidx].rule_confine_pointer
+        assert state.views.items[vidx].rule_decorate is .None
+        assert !state.views.items[vidx].capture_allowed
+        assert state.views.items[vidx].opacity == 0.8f32
+        dispatch_json(mut state, client, "{\"type\":\"config.query\"}")
+        let q2 = take_client_lines(mut state, client)
+        assert q2.len() == 1
+        assert config_event_array_len(q2[0], "rules") == 0
+        assert q2[0].contains("\"rules\":[]")
+
+        // A subsequent mapping uses the newly replaced window rules.
+        dispatch_json(mut state, client, "{\"type\":\"config.rules\",\"value\":[{\"app_id\":\"new.app\",\"blur\":true,\"opacity\":0.25}]}")
+        assert take_client_lines(mut state, client).is_empty()
+        let new_vid = artery.handlers.on_xdg_toplevel_mapped(mut state, 7001u64, "new.app", "New", .None)
+        let new_idx = state.views.find_index(new_vid) ?? 9999u64
+        assert new_idx != 9999u64
+        assert state.views.items[new_idx].rule_blur
+        assert state.views.items[new_idx].rule_opacity == 0.25f32
+        artery.runtime_dbus.flush_config_reload_effects(mut rt, mut state, 3000u64)
+        assert !state.pending_config_rules_reapply
+
+        // config.layer_rules replaces the set and rematches mapped layers in place.
+        dispatch_json(mut state, client, "{\"type\":\"config.layer_rules\",\"rules\":[{\"namespace_pattern\":\"dock\",\"blur\":true,\"ignore_alpha\":0.25}]}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.config.layer_rules.len() == 1
+        assert state.config.layer_rules[0].blur
+        assert state.layers.len() == 1
+        assert state.layers[0].surface_id == 7100u64
+        assert state.layers[0].mapped
+        assert state.layers[0].blur
+        dispatch_json(mut state, client, "{\"type\":\"config.query\"}")
+        let q3 = take_client_lines(mut state, client)
+        assert q3.len() == 1
+        assert config_event_array_len(q3[0], "layer_rules") == 1
+        assert config_event_array_len(q3[0], "rules") == 1
+        assert q3[0].contains("\"namespace_pattern\":\"dock\"")
+        assert q3[0].contains("\"ignore_alpha\":0.25")
+
+        // Mixed valid/invalid layer rules refuse whole and keep prior policy.
+        dispatch_json(mut state, client, "{\"type\":\"config.layer_rules\",\"rules\":[{\"namespace\":\"newpanel\",\"blur\":true},{\"blur\":true}]}")
+        let l_errs = take_client_lines(mut state, client)
+        assert l_errs.len() == 1
+        assert l_errs[0].contains("\"type\":\"error\"")
+        assert l_errs[0].contains("\"context\":\"config.layer_rules\"")
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.config.layer_rules.len() == 1
+        assert state.config.layer_rules[0].blur
+        assert state.layers[0].blur
+
+        // An empty layer rule list clears the set and the removed blur effect.
+        dispatch_json(mut state, client, "{\"type\":\"config.layer_rules\",\"rules\":[]}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert state.config.layer_rules.is_empty()
+        assert state.layers.len() == 1
+        assert state.layers[0].surface_id == 7100u64
+        assert state.layers[0].mapped
+        assert !state.layers[0].blur
+        dispatch_json(mut state, client, "{\"type\":\"config.query\"}")
+        let q4 = take_client_lines(mut state, client)
+        assert q4.len() == 1
+        assert config_event_array_len(q4[0], "layer_rules") == 0
+        assert q4[0].contains("\"layer_rules\":[]")
+
+        // A subsequent layer mapping uses the newly replaced layer rules.
+        dispatch_json(mut state, client, "{\"type\":\"config.layer_rules\",\"rules\":[{\"namespace\":\"newpanel\",\"blur\":true,\"ignore_alpha\":0.5}]}")
+        assert take_client_lines(mut state, client).is_empty()
+        artery.handlers.on_layer_surface_mapped(mut state, move artery.state.render_frame.LayerSurfaceItem {
+            surface_id: 7101u64,
+            output_name: "HEADLESS-1",
+            namespace_name: "newpanel",
+            level: 2,
+            rect: artery.state.views.Rect { x: 10, y: 10, width: 200, height: 40 },
+            blur: false,
+            mapped: true,
+        })
+        assert state.layers.len() == 2
+        assert state.layers[1].surface_id == 7101u64
+        assert state.layers[1].blur
+        assert !state.layers[0].blur
+        assert state.layers[0].surface_id == 7100u64
+    }
 }
