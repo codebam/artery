@@ -403,6 +403,8 @@ pub fn dispatch(
             let cur_refresh = state.outputs.list[idx].refresh_mhz
             let cur_scale = state.outputs.list[idx].scale
             let cur_transform = state.outputs.list[idx].transform.clone()
+            let cur_x = state.outputs.list[idx].x
+            let cur_y = state.outputs.list[idx].y
             let req_enabled: Option<bool> = cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }
             // The last-screen guard counts every surviving enabled head: mirror
             // sinks are promoted to independent desktops when their source goes off.
@@ -449,18 +451,36 @@ pub fn dispatch(
                 _ => .None,
             }
             // Proposed values after this request, used to validate the resulting pair
-            // before any field is committed.
+            // and to drive the runtime connector-mode submission before any field is committed.
             let prop_width = cur_width
             let prop_height = cur_height
             let prop_refresh = cur_refresh
+            let req_width: Option<u32> = .None
+            let req_height: Option<u32> = .None
+            let req_refresh: Option<u32> = .None
+            let mode_present = (cur.opt_field("mode") catch { std.json.Bad { .. } => .None }) is .Some(_)
+            let mode_label: str = ""
             if (cur.opt_field("mode") catch { std.json.Bad { .. } => .None }) is .Some(mode_obj) {
-                if (mode_obj.opt_u64("width") catch { std.json.Bad { .. } => .None }) is .Some(w) { if w > 0 && w <= 4_294_967_295 { prop_width = w.to_u32() } }
-                if (mode_obj.opt_u64("height") catch { std.json.Bad { .. } => .None }) is .Some(h) { if h > 0 && h <= 4_294_967_295 { prop_height = h.to_u32() } }
-                if (mode_obj.opt_u64("refresh") catch { std.json.Bad { .. } => .None }) is .Some(r) { if r > 0 && r <= 4_294_967_295 { prop_refresh = r.to_u32() } }
+                let raw_w: Option<u64> = mode_obj.opt_u64("width") catch { std.json.Bad { .. } => .None }
+                let raw_h: Option<u64> = mode_obj.opt_u64("height") catch { std.json.Bad { .. } => .None }
+                let raw_r: Option<u64> = mode_obj.opt_u64("refresh") catch { std.json.Bad { .. } => .None }
+                if raw_w is .Some(w) { if w > 0 && w <= 4_294_967_295 { prop_width = w.to_u32(); req_width = .Some(w.to_u32()) } }
+                if raw_h is .Some(h) { if h > 0 && h <= 4_294_967_295 { prop_height = h.to_u32(); req_height = .Some(h.to_u32()) } }
+                if raw_r is .Some(r) { if r > 0 && r <= 4_294_967_295 { prop_refresh = r.to_u32(); req_refresh = .Some(r.to_u32()) } }
+                let wl: str = match raw_w { .Some(v) => "$v", .None => "?" }
+                let hl: str = match raw_h { .Some(v) => "$v", .None => "?" }
+                let rl: str = match raw_r { .Some(v) => "$v", .None => "?" }
+                mode_label = "${wl}x${hl}@${rl}"
             }
             let prop_scale: f64 = req_scale ?? cur_scale
             let prop_transform: str = req_transform.clone() ?? cur_transform.clone()
             let prop_enabled: bool = req_enabled ?? cur_enabled
+            let req_x_raw: Option<i64> = cur.opt_i64("x") catch { std.json.Bad { .. } => .None }
+            let req_x: Option<i32> = match req_x_raw { .Some(x) => .Some(x.to_i32()), .None => .None }
+            let req_y_raw: Option<i64> = cur.opt_i64("y") catch { std.json.Bad { .. } => .None }
+            let req_y: Option<i32> = match req_y_raw { .Some(y) => .Some(y.to_i32()), .None => .None }
+            let prop_x: i32 = req_x ?? cur_x
+            let prop_y: i32 = req_y ?? cur_y
             let has_sinks = state.outputs.has_mirror_sinks(name)
             let mirror_current = state.outputs.list[idx].clone()
             let mirror_proposed = mirror_current.clone()
@@ -505,22 +525,20 @@ pub fn dispatch(
                     return
                 }
             }
-            let req_hdr = cur.opt_bool("hdr") catch { std.json.Bad { .. } => .None }
+            let req_hdr: Option<bool> = cur.opt_bool("hdr") catch { std.json.Bad { .. } => .None }
             let req_adaptive_sync: Option<bool> = cur.opt_bool("adaptive_sync") catch { std.json.Bad { .. } => .None }
-            let req_x: Option<i64> = cur.opt_i64("x") catch { std.json.Bad { .. } => .None }
-            let req_y: Option<i64> = cur.opt_i64("y") catch { std.json.Bad { .. } => .None }
             if req_hdr == .Some(true) && !state.outputs.list[idx].hdr_capable {
                 send_err(mut state, client_id, "output.configure", "output.configure: output $name is not HDR capable")
                 return
             }
             let req_vrr: Option<artery.state.outputs.VrrMode> = match (cur.opt_str("vrr") catch { std.json.Bad { .. } => .None }) {
                 .Some(v) => match artery.state.outputs.VrrMode.parse_strict(v) {
-                    .Some(m) => .Some(m)
+                    .Some(m) => .Some(m),
                     .None => {
                         send_err(mut state, client_id, "output.configure", "output.configure: unknown vrr mode $v")
                         return
                     }
-                }
+                },
                 .None => .None
             }
             if req_vrr is .Some(vm) {
@@ -529,132 +547,193 @@ pub fn dispatch(
                     return
                 }
             }
+
             if req_adaptive_sync == .Some(true) && !state.outputs.list[idx].vrr_capable {
                 send_err(mut state, client_id, "output.configure", "output.configure: output $name is not VRR capable")
                 return
             }
-            let has_enabled = req_enabled.is_some()
-            let has_scale = req_scale.is_some()
-            let has_transform = req_transform.is_some()
-            let has_hdr = req_hdr.is_some()
-            let has_vrr = req_vrr.is_some()
-            let has_x = req_x.is_some()
-            let has_y = req_y.is_some()
-            let has_adaptive = req_adaptive_sync.is_some()
-            let has_icc = (cur.opt_str("icc") catch { std.json.Bad { .. } => .None }).is_some()
-            let has_mirror_req = (cur.opt_str("mirror") catch { std.json.Bad { .. } => .None }).is_some()
-            let related: Vec<str> = []
-            if attach_target.clone() is .Some(t) {
-                related.push(t)
-            }
-            state.outputs.begin_provisional_for(name, related.view_of(), now_ms)
-            if req_enabled is .Some(en) {
-                state.outputs.list[idx].enabled = en
-                state.outputs.list[idx].power = en
-                state.queue_drm_power(state.outputs.list[idx].name, en)
-            }
-            if req_hdr is .Some(hdr) {
-                state.outputs.list[idx].hdr = hdr
-                state.queue_drm_hdr(state.outputs.list[idx].name, hdr)
-            }
-            if req_scale is .Some(sc) { state.outputs.list[idx].scale = sc }
-            if req_transform is .Some(tr) { state.outputs.list[idx].transform = tr }
-            if req_x is .Some(x) { state.outputs.list[idx].x = x.to_i32() }
-            if req_y is .Some(y) { state.outputs.list[idx].y = y.to_i32() }
-            if req_vrr is .Some(vm) {
-                state.outputs.list[idx].vrr = vm
-                state.vrr_sync_pending = true
-            } else if req_adaptive_sync is .Some(as_on) {
+            let req_icc: Option<str> = cur.opt_str("icc") catch { std.json.Bad { .. } => .None }
+            // Stage the fully parsed proposal for the runtime to validate against
+            // connector modes and submit before any state, position or revert
+            // snapshot changes.
+            state.outputs.pending_configure = .Some(artery.state.outputs.PendingIpcOutputConfigure {
+                client_id,
+                name: name.clone(),
+                now_ms,
+                req_enabled,
+                req_hdr,
+                req_scale,
+                req_transform: req_transform.clone(),
+                req_x,
+                req_y,
+                req_vrr,
+                req_adaptive_sync,
+                req_mirror: req_mirror.clone(),
+                req_icc,
+                req_width,
+                req_height,
+                req_refresh,
+                proposed_width: prop_width,
+                proposed_height: prop_height,
+                proposed_refresh_mhz: prop_refresh,
+                proposed_scale: prop_scale,
+                proposed_transform: prop_transform.clone(),
+                proposed_enabled: prop_enabled,
+                proposed_x: prop_x,
+                proposed_y: prop_y,
+                mode_present,
+                mode_label: mode_label.clone(),
+            })
+        }
+        _ => {}
+    }
+}
+
+/// Report a runtime-refused staged output configure back to its sender.
+pub fn reject_configure(mut state: artery.state.ArteryState, client_id: u64, message: str) {
+    send_err(mut state, client_id, "output.configure", message)
+}
+
+/// Apply one validated staged configure to state records, arm its provisional
+/// revert snapshot, and optionally broadcast the layout. Runtime callers pass
+/// do_broadcast false and follow with connector slot submission and
+/// finish_wlr_output_apply, which broadcasts once after slots and state agree.
+pub fn commit_staged_configure(
+    mut state: artery.state.ArteryState,
+    req: artery.state.outputs.PendingIpcOutputConfigure,
+    do_broadcast: bool,
+) {
+    let idx = match state.outputs.find_index(req.name.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let cur_enabled = state.outputs.list[idx].enabled
+    let attach_target: Option<str> = match req.req_mirror.clone() {
+        .Some(m) if !m.is_empty() => .Some(m),
+        _ => .None,
+    }
+    let related: Vec<str> = []
+    if attach_target.clone() is .Some(t) {
+        related.push(t)
+    }
+    state.outputs.begin_provisional_for(req.name.clone(), related.view_of(), req.now_ms)
+    if req.req_enabled is .Some(en) {
+        state.outputs.list[idx].enabled = en
+        state.outputs.list[idx].power = en
+        state.queue_drm_power(state.outputs.list[idx].name, en)
+    }
+    if req.req_hdr is .Some(hdr) {
+        state.outputs.list[idx].hdr = hdr
+        state.queue_drm_hdr(state.outputs.list[idx].name, hdr)
+    }
+    if req.req_scale is .Some(sc) { state.outputs.list[idx].scale = sc }
+    match req.req_transform.clone() {
+        .Some(tr) => { state.outputs.list[idx].transform = tr },
+        .None => {}
+    }
+    if req.req_x is .Some(x) { state.outputs.list[idx].x = x }
+    if req.req_y is .Some(y) { state.outputs.list[idx].y = y }
+    let has_vrr_req = req.req_vrr.is_some()
+    match req.req_vrr {
+        .Some(vm) => {
+            state.outputs.list[idx].vrr = vm
+            state.vrr_sync_pending = true
+        },
+        .None => match req.req_adaptive_sync {
+            .Some(as_on) => {
                 let vm: artery.state.outputs.VrrMode = if as_on { .Always } else { .Off }
                 state.outputs.list[idx].vrr = vm
                 state.vrr_sync_pending = true
-            }
-            if req_mirror is .Some(m) {
-                state.outputs.list[idx].mirror_of = if m.is_empty() { .None } else { .Some(m) }
-            }
-            if (cur.opt_str("icc") catch { std.json.Bad { .. } => .None }) is .Some(icc) {
-                let next_icc: Option<str> = if icc.is_empty() { .None } else { .Some(icc.clone()) }
-                if state.outputs.list[idx].icc_path != next_icc {
-                    state.outputs.list[idx].icc_path = next_icc
-                    state.outputs.list[idx].icc_generation += 1
-                }
-            }
-            let req_mode_valid = false
-            if (cur.opt_field("mode") catch { std.json.Bad { .. } => .None }) is .Some(mode_obj) {
-                if (mode_obj.opt_u64("width") catch { std.json.Bad { .. } => .None }) is .Some(w) {
-                    if w > 0 && w <= 4_294_967_295 {
-                        state.outputs.list[idx].width = w.to_u32()
-                        req_mode_valid = true
-                    }
-                }
-                if (mode_obj.opt_u64("height") catch { std.json.Bad { .. } => .None }) is .Some(h) {
-                    if h > 0 && h <= 4_294_967_295 {
-                        state.outputs.list[idx].height = h.to_u32()
-                        req_mode_valid = true
-                    }
-                }
-                if (mode_obj.opt_u64("refresh") catch { std.json.Bad { .. } => .None }) is .Some(r) {
-                    if r > 0 && r <= 4_294_967_295 {
-                        state.outputs.list[idx].refresh_mhz = r.to_u32()
-                        req_mode_valid = true
-                    }
-                }
-            }
-            let choice: artery.config.OutputConfig = artery.config.OutputConfig {}
-            if has_enabled { choice.enabled = .Some(state.outputs.list[idx].enabled) }
-            if req_mode_valid {
-                choice.mode = .Some(artery.state.outputs.format_output_mode(
-                    state.outputs.list[idx].width,
-                    state.outputs.list[idx].height,
-                    state.outputs.list[idx].refresh_mhz,
-                ))
-            }
-            if has_scale { choice.scale = .Some(state.outputs.list[idx].scale) }
-            if has_transform { choice.transform = .Some(state.outputs.list[idx].transform.clone()) }
-            if has_hdr { choice.hdr = .Some(state.outputs.list[idx].hdr) }
-            if has_x { choice.x = .Some(state.outputs.list[idx].x) }
-            if has_y { choice.y = .Some(state.outputs.list[idx].y) }
-            if has_vrr || has_adaptive { choice.vrr = .Some(state.outputs.list[idx].vrr.wire_name()) }
-            if has_mirror_req {
-                choice.mirror = .Some(match state.outputs.list[idx].mirror_of {
-                    .Some(mo) => mo.clone(),
-                    .None => "",
-                })
-            }
-            if has_icc {
-                choice.icc = .Some(match state.outputs.list[idx].icc_path {
-                    .Some(ip) => ip.clone(),
-                    .None => "",
-                })
-            }
-            state.outputs.record_pending_output(name.clone(), choice)
-            // A mirror sink never owns the active/primary desktop; attaching one
-            // moves the active role to its source when the sink held it.
-            if attach_target is .Some(m) {
-                let sink_was_active = state.outputs.list[idx].active || state.outputs.list[idx].primary
-                state.outputs.list[idx].active = false
-                state.outputs.list[idx].primary = false
-                if sink_was_active {
-                    let _ = state.outputs.set_active(m.clone())
-                }
-            }
-            // If an enabled source is disabled, promote the first surviving sink
-            // and keep the remaining sinks following it.
-            if req_enabled == .Some(false) && cur_enabled {
-                let _ = artery.state.outputs.reconcile_mirror_loss(mut state.outputs.list, name.clone())
-            }
-            // Re-elect an enabled independent active output after disable/mirror changes.
-            if req_enabled == .Some(false) {
-                if state.outputs.list[idx].active {
-                    state.outputs.list[idx].active = false
-                    state.outputs.list[idx].primary = false
-                }
-            }
-            let _ = state.outputs.ensure_active_desktop()
-            state.auto_hdr_pending = true
-            state.needs_render = true
-            broadcast_output_layout(mut state)
+            },
+            .None => {}
         }
-        _ => {}
+    }
+    match req.req_mirror.clone() {
+        .Some(m) => {
+            state.outputs.list[idx].mirror_of = if m.is_empty() { .None } else { .Some(m) }
+        },
+        .None => {}
+    }
+    match req.req_icc.clone() {
+        .Some(icc) => {
+            let next_icc: Option<str> = if icc.is_empty() { .None } else { .Some(icc.clone()) }
+            if state.outputs.list[idx].icc_path != next_icc {
+                state.outputs.list[idx].icc_path = next_icc
+                state.outputs.list[idx].icc_generation += 1
+            }
+        },
+        .None => {}
+    }
+    if req.req_width is .Some(w) { state.outputs.list[idx].width = w }
+    if req.req_height is .Some(h) { state.outputs.list[idx].height = h }
+    if req.req_refresh is .Some(r) { state.outputs.list[idx].refresh_mhz = r }
+    let choice: artery.config.OutputConfig = artery.config.OutputConfig {}
+    if req.req_enabled.is_some() { choice.enabled = .Some(state.outputs.list[idx].enabled) }
+    if req.req_width.is_some() || req.req_height.is_some() || req.req_refresh.is_some() {
+        choice.mode = .Some(artery.state.outputs.format_output_mode(
+            state.outputs.list[idx].width,
+            state.outputs.list[idx].height,
+            state.outputs.list[idx].refresh_mhz,
+        ))
+    }
+    if req.req_scale.is_some() { choice.scale = .Some(state.outputs.list[idx].scale) }
+    if req.req_transform.is_some() { choice.transform = .Some(state.outputs.list[idx].transform.clone()) }
+    if req.req_hdr.is_some() { choice.hdr = .Some(state.outputs.list[idx].hdr) }
+    if req.req_x.is_some() { choice.x = .Some(state.outputs.list[idx].x) }
+    if req.req_y.is_some() { choice.y = .Some(state.outputs.list[idx].y) }
+    if has_vrr_req || req.req_adaptive_sync.is_some() {
+        choice.vrr = .Some(state.outputs.list[idx].vrr.wire_name())
+    }
+    if req.req_mirror.is_some() {
+        choice.mirror = .Some(match state.outputs.list[idx].mirror_of {
+            .Some(mo) => mo.clone(),
+            .None => "",
+        })
+    }
+    if req.req_icc.is_some() {
+        choice.icc = .Some(match state.outputs.list[idx].icc_path {
+            .Some(ip) => ip.clone(),
+            .None => "",
+        })
+    }
+    state.outputs.record_pending_output(req.name.clone(), choice)
+    // A mirror sink never owns the active/primary desktop; attaching one
+    // moves the active role to its source when the sink held it.
+    if attach_target is .Some(m) {
+        let sink_was_active = state.outputs.list[idx].active || state.outputs.list[idx].primary
+        state.outputs.list[idx].active = false
+        state.outputs.list[idx].primary = false
+        if sink_was_active {
+            let _ = state.outputs.set_active(m)
+        }
+    }
+    // If an enabled source is disabled, promote the first surviving sink
+    // and keep the remaining sinks following it.
+    if req.req_enabled == .Some(false) && cur_enabled {
+        let _ = artery.state.outputs.reconcile_mirror_loss(mut state.outputs.list, req.name.clone())
+    }
+    // Re-elect an enabled independent active output after disable/mirror changes.
+    if req.req_enabled == .Some(false) {
+        if state.outputs.list[idx].active {
+            state.outputs.list[idx].active = false
+            state.outputs.list[idx].primary = false
+        }
+    }
+    let _ = state.outputs.ensure_active_desktop()
+    state.auto_hdr_pending = true
+    state.needs_render = true
+    if do_broadcast {
+        broadcast_output_layout(mut state)
+    }
+}
+
+/// State-only test harness entry: commit a staged configure without runtime
+/// connector validation. Production and runtime tests dispatch via
+/// ArteryRuntime.dispatch_ipc_line.
+pub fn commit_pending_configure_state(mut state: artery.state.ArteryState) {
+    let pending = std.mem.take(mut state.outputs.pending_configure)
+    match pending {
+        .Some(req) => commit_staged_configure(mut state, req, true),
+        .None => {}
     }
 }

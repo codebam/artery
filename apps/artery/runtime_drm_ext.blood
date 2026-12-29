@@ -166,7 +166,7 @@ priv fn find_slot_by_name(slots: [artery.runtime.DrmOutputSlot], name: str) -> O
     .None
 }
 
-priv fn build_space_modes(modes: [vein.backend.DrmMode], eff_w: u32, eff_h: u32, eff_r: u32) -> Vec<vein.desktop.Mode> {
+pub fn build_space_modes(modes: [vein.backend.DrmMode], eff_w: u32, eff_h: u32, eff_r: u32) -> Vec<vein.desktop.Mode> {
     let out: Vec<vein.desktop.Mode> = []
     for i in 0..modes.len() {
         let m = modes[i]
@@ -190,7 +190,7 @@ priv fn build_space_modes(modes: [vein.backend.DrmMode], eff_w: u32, eff_h: u32,
     out
 }
 
-priv fn space_current_mode_index(modes: [vein.desktop.Mode], w: u32, h: u32, r: u32) -> Option<u64> {
+pub fn space_current_mode_index(modes: [vein.desktop.Mode], w: u32, h: u32, r: u32) -> Option<u64> {
     let cw = w.to_i32()
     let ch = h.to_i32()
     let cr = if r > 0u32 { r.to_i32() } else { 60000i32 }
@@ -2368,6 +2368,203 @@ pub fn apply_wlr_output_configs(
         rt.handlers.output_mgmt.complete_output_config_apply(cfg_id, cid, rt.space, requests[ri].serial)
         finish_wlr_output_apply(mut rt, mut state)
     }
+}
+
+/// True when the proposed mode resolves against both the logical head's
+/// advertised modes and, when DRM is active, the connector's hardware mode list.
+priv fn ipc_output_mode_resolvable(
+    rt: artery.runtime.ArteryRuntime,
+    oi: u64,
+    cfg: vein.handlers.PendingOutputConfig,
+) -> bool needs { vein.backend.VeinBackendSys } {
+    if find_output_mode_index(rt.space.outputs[oi].modes.view_of(), cfg.width, cfg.height, cfg.refresh_mhz) is .None {
+        return false
+    }
+    if rt.drm is .Some(d) {
+        let oi_name = rt.space.outputs[oi].name.clone()
+        let di = match find_drm_slot_index(rt, cfg.output_id, oi_name) {
+            .Some(i) => i,
+            .None => return true,
+        }
+        let conn_id = rt.drm_outputs[di].connector_id
+        if conn_id == 0u32 {
+            return false
+        }
+        let hw_modes = rt.drm_connector_modes(d, conn_id)
+        if find_drm_mode_index(hw_modes.view_of(), cfg.width, cfg.height, cfg.refresh_mhz) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate and submit a staged IPC output.configure through the same
+/// connector-mode validation and slot submission helpers used by Wayland
+/// output-management requests. Refusals report an error to the caller and
+/// leave rt and state unchanged; success follows the shared output-layout
+/// finish/broadcast path rather than a parallel hardware path.
+pub fn apply_ipc_output_configure(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let pending = std.mem.take(mut state.outputs.pending_configure)
+    let req = match pending {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let oi_opt: Option<u64> = .None
+    for oi in 0..rt.space.outputs.len() {
+        if rt.space.outputs[oi].name == req.name {
+            oi_opt = .Some(oi)
+            break
+        }
+    }
+    let oi = match oi_opt {
+        .Some(i) => i,
+        .None => {
+            let msg = "output.configure: unknown output ${req.name}"
+            artery.apply.output.reject_configure(mut state, req.client_id, msg.clone())
+            return false
+        }
+    }
+    if req.proposed_width > 2_147_483_647u32 || req.proposed_height > 2_147_483_647u32 || req.proposed_refresh_mhz > 2_147_483_647u32 {
+        let msg = "output.configure: mode values out of range for ${req.name}"
+        artery.apply.output.reject_configure(mut state, req.client_id, msg.clone())
+        return false
+    }
+    let tr_code = artery.state.outputs.output_transform_code(req.proposed_transform.clone())
+    if tr_code < 0i32 || tr_code > 7i32 {
+        let msg = "output.configure: invalid transform for ${req.name}"
+        artery.apply.output.reject_configure(mut state, req.client_id, msg.clone())
+        return false
+    }
+    let as_cfg: Option<bool> = match req.req_vrr {
+        .Some(_) => .None,
+        .None => req.req_adaptive_sync,
+    }
+    let pcfg = vein.handlers.PendingOutputConfig {
+        output_id: rt.space.outputs[oi].id,
+        enabled: req.proposed_enabled,
+        x: req.proposed_x,
+        y: req.proposed_y,
+        width: req.proposed_width.to_i32(),
+        height: req.proposed_height.to_i32(),
+        refresh_mhz: req.proposed_refresh_mhz.to_i32(),
+        scale: req.proposed_scale,
+        transform: tr_code,
+        custom_mode: false,
+        adaptive_sync: as_cfg,
+    }
+    if !validate_pending_output_head(rt, state, pcfg) {
+        let mode_ok = ipc_output_mode_resolvable(rt, oi, pcfg)
+        let msg = if !mode_ok && req.mode_present && !req.mode_label.is_empty() {
+            "output.configure: unsupported mode ${req.mode_label} on ${req.name}"
+        } else if !mode_ok && !req.mode_present {
+            "output.configure: current mode of ${req.name} is not available"
+        } else {
+            "output.configure: ${req.name} rejected the configuration"
+        }
+        artery.apply.output.reject_configure(mut state, req.client_id, msg.clone())
+        return false
+    }
+    let state_idx = match state.outputs.find_index(req.name.clone()) {
+        .Some(i) => i,
+        .None => {
+            let msg = "output.configure: unknown output ${req.name}"
+            artery.apply.output.reject_configure(mut state, req.client_id, msg.clone())
+            return false
+        }
+    }
+    let req_enabled_set = req.req_enabled is .Some(_)
+    let touched_vrr = req.req_vrr is .Some(_) || req.req_adaptive_sync is .Some(_)
+    let keep_power = state.outputs.list[state_idx].power
+    artery.apply.output.commit_staged_configure(mut state, req, false)
+    apply_pending_output_head(mut rt, mut state, pcfg)
+    // apply_pending_output_head mirrors Wayland's enabled-to-power coupling;
+    // IPC keeps the independent output.power flag when enabled was not requested.
+    if !req_enabled_set {
+        state.outputs.list[state_idx].power = keep_power
+    }
+    if touched_vrr {
+        let want_vrr = state.outputs.list[state_idx].vrr.is_enabled()
+        if rt.space.outputs[oi].vrr_enabled != want_vrr {
+            rt.space.outputs[oi].vrr_enabled = want_vrr
+            rt.space.outputs[oi].emit_changes()
+        }
+    }
+    let _ = artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+    rt.handlers.output_mgmt.reconcile_outputs(rt.space)
+    finish_wlr_output_apply(mut rt, mut state)
+    true
+}
+
+/// Re-apply restored state records to runtime outputs after a provisional
+/// output preview is reverted (explicitly or when its deadline expires).
+/// Reuses the connector-mode validation and slot submission helpers; heads
+/// that disappeared or whose restored mode is no longer available are skipped.
+pub fn apply_pending_output_restores(
+    mut rt: artery.runtime.ArteryRuntime,
+    mut state: artery.state.ArteryState,
+) -> bool needs { vein.VeinSys, vein.backend.VeinBackendSys, artery.sys.ArterySys } {
+    let names = std.mem.take(mut state.outputs.pending_restore)
+    if names.is_empty() {
+        return false
+    }
+    let applied = false
+    for ni in 0..names.len() {
+        let name = names[ni].clone()
+        let si = match state.outputs.find_index(name.clone()) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let oi_opt: Option<u64> = .None
+        for oi in 0..rt.space.outputs.len() {
+            if rt.space.outputs[oi].name == name {
+                oi_opt = .Some(oi)
+                break
+            }
+        }
+        let oi = match oi_opt {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let info = state.outputs.list[si].clone()
+        if info.width > 2_147_483_647u32 || info.height > 2_147_483_647u32 || info.refresh_mhz > 2_147_483_647u32 {
+            continue
+        }
+        let tr_code = artery.state.outputs.output_transform_code(info.transform.clone())
+        let cfg = vein.handlers.PendingOutputConfig {
+            output_id: rt.space.outputs[oi].id,
+            enabled: info.enabled,
+            x: info.x,
+            y: info.y,
+            width: info.width.to_i32(),
+            height: info.height.to_i32(),
+            refresh_mhz: info.refresh_mhz.to_i32(),
+            scale: info.scale,
+            transform: tr_code,
+            custom_mode: false,
+            adaptive_sync: .None,
+        }
+        if !validate_pending_output_head(rt, state, cfg) {
+            continue
+        }
+        let restored_power = info.power
+        apply_pending_output_head(mut rt, mut state, cfg)
+        state.outputs.list[si].power = restored_power
+        let want_vrr = state.outputs.list[si].vrr.is_enabled()
+        if rt.space.outputs[oi].vrr_enabled != want_vrr {
+            rt.space.outputs[oi].vrr_enabled = want_vrr
+            rt.space.outputs[oi].emit_changes()
+        }
+        applied = true
+    }
+    if applied {
+        let _ = artery.runtime.sync_mirror_space_rects(mut rt.space.outputs, state.outputs.list.view_of())
+        rt.handlers.output_mgmt.reconcile_outputs(rt.space)
+        finish_wlr_output_apply(mut rt, mut state)
+    }
+    applied
 }
 
 /// Find the first connected `non_desktop` DRM connector (e.g. VR headset)
