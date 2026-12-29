@@ -629,8 +629,12 @@ What is written: `dark_mode`, `wallpaper`, `wallpaper_mode`,
 `focus_crosses_outputs`, `osk`, `tray`, `clipboard_history`, `icon_theme`,
 `theme`, `rules`, `layer_rules`, `decorations`, `workspaces`, `opacity`,
 `idle`, `lid`, `keyboard`, `input`, `notifications`, `magnify`, `extensions`, and
-an `outputs` entry for each monitor that an `output.configure` has named
-this session. Only those monitors — saving every head would freeze whatever
+an `outputs` entry for each monitor whose explicit choices were confirmed
+through `output.configure`/`output.confirm` (or already saved by an earlier
+`config.save`). Only the fields actually chosen are written; an unconfirmed
+preview, a rejected request or a transient `output.power` off never becomes a
+startup setting, and an untouched monitor keeps inheriting `"*"`.
+Only those monitors — saving every head would freeze whatever
 mode the backend happened to pick for a screen nobody has an opinion about.
 One thing does not survive the trip by design: an `ai` bar widget's
 credential env names do not cross back from the compositor's copy of the

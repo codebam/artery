@@ -3450,10 +3450,14 @@ of those wins, so moving a monitor with any of them is not undone by the next
 unplug. This block is applied after the restore, so a position written here
 still has the final say — and `settings.json`'s copy of it is applied after
 *that*, so a monitor arrangement saved with `config.save` is the last word of
-all. A save writes an `outputs` entry only for the monitors something
-has actually configured this session; saving every head would freeze whatever
-mode the backend picked for a screen nobody has an opinion about, and would
-leave this block permanently shadowed by an overlay that only restates it. A mode is only restored if the display advertises it,
+all. A save writes an `outputs` entry only for monitors whose explicit
+choices were confirmed through `output.configure`/`output.confirm` (or were
+already saved in an earlier `settings.json`), and only for the fields actually
+chosen; an unconfirmed preview, a rejected request or a transient power-off
+never becomes a startup setting. Saving every head would freeze whatever mode
+the backend picked for a screen nobody has an opinion about, and would leave
+this block permanently shadowed by an overlay that only restates it. A mode is
+only restored if the display advertises it,
 since the connector is the only identity there is and what comes back on a port
 need not be the panel that left it.
 

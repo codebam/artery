@@ -345,6 +345,34 @@ pub fn output_transform_code(s: str) -> i32 {
     }
 }
 
+/// Format an applied mode as the `WIDTHxHEIGHT@RATE` string persisted in `outputs`.
+pub fn format_output_mode(width: u32, height: u32, refresh_mhz: u32) -> str {
+    if refresh_mhz == 0u32 {
+        return "${width}x${height}"
+    }
+    let hz = refresh_mhz / 1000u32
+    let rem = refresh_mhz % 1000u32
+    if rem == 0u32 {
+        return "${width}x${height}@${hz}"
+    }
+    if rem % 100u32 == 0u32 {
+        return "${width}x${height}@${hz}.${rem / 100u32}"
+    }
+    if rem % 10u32 == 0u32 {
+        let hundred = rem / 10u32
+        let frac2 = if hundred < 10u32 { "0${hundred}" } else { "${hundred}" }
+        return "${width}x${height}@${hz}.${frac2}"
+    }
+    let frac3 = if rem < 10u32 {
+        "00${rem}"
+    } else if rem < 100u32 {
+        "0${rem}"
+    } else {
+        "${rem}"
+    }
+    "${width}x${height}@${hz}.${frac3}"
+}
+
 /// Resolved per-output display profile after merging wildcard/exact config
 /// entries and matching configured modes against the connector's real modes.
 pub struct OutputProfile {
@@ -1012,6 +1040,10 @@ pub struct OutputManager {
     pub auto_hdr_attempts: u32 = 0
     pub vrr_applied: Map<str, bool> = Map.new()
     pub pending_power_requests: Vec<PendingOutputPowerRequest> = []
+    /// Explicit fields chosen by this session's `output.configure` messages.
+    pub pending_outputs: Map<str, artery.config.OutputConfig> = Map.new()
+    /// Confirmed per-output choices; only these are eligible for `config.save`.
+    pub confirmed_outputs: Map<str, artery.config.OutputConfig> = Map.new()
 }
 
 pub fn OutputManager.new(width: u32, height: u32) -> OutputManager {
@@ -1199,6 +1231,25 @@ pub fn OutputManager.ensure_active_desktop(mut r#self: OutputManager) -> bool {
     false
 }
 
+/// Merge an explicit configure request's fields into the pending baseline for `name`.
+pub fn OutputManager.record_pending_output(mut r#self: OutputManager, name: str, choice: artery.config.OutputConfig) {
+    if !artery.config.settings.output_config_has_fields(choice) {
+        return
+    }
+    let base = match r#self.pending_outputs.get_cloned(name) {
+        .Some(v) => v,
+        .None => artery.config.OutputConfig {},
+    }
+    let merged = artery.config.settings.merge_output_config(base, choice)
+    r#self.pending_outputs.insert(name.clone(), move merged)
+}
+
+/// Drop an unconfirmed configure choice for `name`.
+pub fn OutputManager.discard_pending_output(mut r#self: OutputManager, name: str) {
+    let _ = r#self.pending_outputs.remove(name.clone())
+}
+
+
 /// Begin (or extend) the provisional preview for `name`. Captures every output
 /// in `name`'s current mirror component and any `related` mirror component so a
 /// rollback restores promoted sinks, reparented siblings and active/primary
@@ -1268,6 +1319,7 @@ pub fn OutputManager.begin_provisional_for(
             if !covered {
                 if r#self.find_index(gn) is .Some(idx) {
                     let snap = r#self.list[idx].snapshot()
+                    let _ = r#self.pending_outputs.remove(gn.clone())
                     r#self.provisional[pi].group.push(ProvisionalOutput {
                         output_name: gn.clone(),
                         previous: snap,
@@ -1304,6 +1356,9 @@ pub fn OutputManager.begin_provisional_for(
         }
     }
     let snap = r#self.list[named_idx].snapshot()
+    for gi in 0..group_names.len() {
+        let _ = r#self.pending_outputs.remove(group_names[gi].clone())
+    }
     r#self.provisional.push(ProvisionalChange {
         output_name: name.clone(),
         previous: snap,
@@ -1315,10 +1370,14 @@ pub fn OutputManager.begin_provisional_for(
 /// Drop provisional state for an output removed by unplug/test removal so an
 /// expired preview can never resurrect it or restore a relation to it.
 pub fn OutputManager.forget_output(mut r#self: OutputManager, name: str) {
+    let _ = r#self.pending_outputs.remove(name.clone())
     let keep: Vec<ProvisionalChange> = []
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
         if p.output_name == name {
+            for gi in 0..p.group.len() {
+                let _ = r#self.pending_outputs.remove(p.group[gi].output_name.clone())
+            }
             continue
         }
         // If a remaining snapshot followed the removed output, repoint it at
@@ -1422,6 +1481,7 @@ priv fn OutputManager.reconcile_restored_mirror_sources(mut r#self: OutputManage
 pub fn OutputManager.confirm(mut r#self: OutputManager, name: str) -> bool {
     let keep: Vec<ProvisionalChange> = []
     let confirmed: bool = false
+    let confirmed_names: Vec<str> = []
     for i in 0..r#self.provisional.len() {
         let p = r#self.provisional[i].clone()
         let matches = name.is_empty() || p.output_name == name
@@ -1435,11 +1495,35 @@ pub fn OutputManager.confirm(mut r#self: OutputManager, name: str) -> bool {
         }
         if matches {
             confirmed = true
+            let pn = p.output_name.clone()
+            if !confirmed_names.contains(pn.clone()) {
+                confirmed_names.push(pn)
+            }
+            for gi in 0..p.group.len() {
+                let gn = p.group[gi].output_name.clone()
+                if !confirmed_names.contains(gn.clone()) {
+                    confirmed_names.push(gn)
+                }
+            }
         } else {
             keep.push(move p)
         }
     }
     r#self.provisional = keep
+    if confirmed {
+        for ci in 0..confirmed_names.len() {
+            let cn = confirmed_names[ci]
+            match r#self.pending_outputs.get_cloned(cn) {
+                .Some(pending) => {
+                    let base = r#self.confirmed_outputs.get_cloned(cn) ?? artery.config.OutputConfig {}
+                    let merged = artery.config.settings.merge_output_config(base, pending)
+                    r#self.confirmed_outputs.insert(cn.clone(), move merged)
+                    let _ = r#self.pending_outputs.remove(cn.clone())
+                }
+                .None => {}
+            }
+        }
+    }
     confirmed
 }
 
@@ -1480,12 +1564,16 @@ pub fn OutputManager.revert_report(mut r#self: OutputManager, name: str) -> Vec<
                         r#self.list[idx].restore(g.previous)
                     }
                 }
+
             }
         } else {
             keep.push(move p)
         }
     }
     r#self.provisional = keep
+    for ri in 0..restored.len() {
+        let _ = r#self.pending_outputs.remove(restored[ri].clone())
+    }
     if selected_any {
         r#self.reconcile_restored_mirror_sources(restored.view_of())
     }
@@ -1541,6 +1629,9 @@ pub fn OutputManager.tick_provisional_report(mut r#self: OutputManager, now_ms: 
     }
     r#self.provisional = keep
     if any_expired {
+        for ri in 0..restored.len() {
+            let _ = r#self.pending_outputs.remove(restored[ri].clone())
+        }
         r#self.reconcile_restored_mirror_sources(restored.view_of())
     }
     (expired, restored)

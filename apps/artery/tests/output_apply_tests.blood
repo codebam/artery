@@ -185,3 +185,80 @@ test "apply/output: configure rejects self mirror unknown mirror and mirror cycl
         assert state.outputs.list[1].mirror_of is .None
     }
 }
+
+test "output_apply pending choices commit on confirm and are discarded by revert or provisional expiry" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let shell = add_mock_ipc_client(mut state, true, true)
+
+        // A preview is pending, not confirmed.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":1280,\"height\":720,\"refresh\":75000},\"scale\":1.25,\"x\":10,\"y\":20,\"transform\":\"90\"}")
+        assert state.outputs.provisional.len() == 1u64
+        assert state.outputs.pending_outputs.contains("HEADLESS-1")
+        assert !state.outputs.confirmed_outputs.contains("HEADLESS-1")
+        let _ = take_client_lines(mut state, shell)
+
+        // Revert drops the preview without recording a choice.
+        dispatch_json(mut state, shell, "{\"type\":\"output.revert\",\"name\":\"HEADLESS-1\"}")
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.pending_outputs.is_empty()
+        assert !state.outputs.confirmed_outputs.contains("HEADLESS-1")
+        assert state.outputs.list[0].width == 1920u32
+        assert state.outputs.list[0].scale == 1.0
+        let _ = take_client_lines(mut state, shell)
+
+        // A rejected request records nothing.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"scale\":-1.0,\"x\":1}")
+        assert take_client_lines(mut state, shell).len() == 1
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.pending_outputs.is_empty()
+        assert state.outputs.list[0].x == 0
+
+        // Two configures inside one preview window accumulate before confirm.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":1280,\"height\":720,\"refresh\":75000}}")
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"scale\":1.25,\"x\":10,\"y\":20,\"transform\":\"90\"}")
+        assert state.outputs.provisional.len() == 1u64
+        let _ = take_client_lines(mut state, shell)
+        dispatch_json(mut state, shell, "{\"type\":\"output.confirm\",\"name\":\"HEADLESS-1\"}")
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.pending_outputs.is_empty()
+        let c1 = state.outputs.confirmed_outputs.get_cloned("HEADLESS-1") ?? artery.config.OutputConfig {}
+        assert c1.mode == .Some("1280x720@75")
+        assert c1.scale == .Some(1.25)
+        assert c1.x == .Some(10i32) && c1.y == .Some(20i32)
+        assert c1.transform == .Some("90")
+        assert c1.enabled is .None && c1.hdr is .None && c1.vrr is .None
+        let cfg_after = state.config.outputs.get_cloned("HEADLESS-1") ?? artery.config.OutputConfig {}
+        assert cfg_after.mode == .Some("1280x720@75")
+        assert cfg_after.scale == .Some(1.25)
+
+        // A second unconfirmed preview expires back to the confirmed baseline.
+        dispatch_json(mut state, shell, "{\"type\":\"output.configure\",\"name\":\"HEADLESS-1\",\"mode\":{\"width\":1600,\"height\":900,\"refresh\":60000},\"scale\":2.0}")
+        assert state.outputs.list[0].width == 1600u32
+        assert state.outputs.list[0].scale == 2.0
+        let _ = state.outputs.tick_provisional(9_999_999_999_999u64)
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.pending_outputs.is_empty()
+        assert state.outputs.list[0].width == 1280u32
+        assert state.outputs.list[0].height == 720u32
+        assert state.outputs.list[0].refresh_mhz == 75000u32
+        assert state.outputs.list[0].scale == 1.25
+        assert state.outputs.list[0].transform == "90"
+        assert state.outputs.list[0].x == 10i32 && state.outputs.list[0].y == 20i32
+        let c2 = state.outputs.confirmed_outputs.get_cloned("HEADLESS-1") ?? artery.config.OutputConfig {}
+        assert c2.mode == .Some("1280x720@75")
+        assert c2.scale == .Some(1.25)
+        assert c2.transform == .Some("90")
+
+        // A queued transient power request does not change the confirmed choice.
+        dispatch_json(mut state, shell, "{\"type\":\"output.power\",\"name\":\"HEADLESS-1\",\"on\":false}")
+        assert state.outputs.pending_power_requests.len() == 1u64
+        assert !state.outputs.pending_power_requests[0].on
+        assert state.outputs.list[0].power
+        assert !state.outputs.pending_outputs.contains("HEADLESS-1")
+        state.outputs.pending_power_requests = []
+        let c3 = state.outputs.confirmed_outputs.get_cloned("HEADLESS-1") ?? artery.config.OutputConfig {}
+        assert c3.enabled is .None
+        let _ = take_client_lines(mut state, shell)
+    }
+}
