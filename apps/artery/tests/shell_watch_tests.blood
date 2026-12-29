@@ -35,18 +35,104 @@ test "shell supervisor handles EXIT_RETRY_WITHOUT_DMABUF and EXIT_DEGRADED_EXHAU
     assert sh.next_restart_ms == 0
 }
 
-test "config.reload marks auto_hdr_pending and needs_render; watcher polls safely when closed" {
-    provide { artery.sys.ArterySys } {
+test "config.reload reads disk snapshot plus settings overlay, keeps last-good on errors, and reports failures only to requester" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = new_test_state()
-        let shell = add_mock_ipc_client(mut state, true, true)
-        state.auto_hdr_pending = false
+        let requester = add_mock_ipc_client(mut state, true, true)
+        let observer = add_mock_ipc_client(mut state, true, true)
+        let .Ok(rt) = create_runtime_dir("cfgreload") else { assert false; return }
+        let cfg_path = std.path.join(rt.path, "config.json")
+        let settings_path = std.path.join(rt.path, "settings.json")
+
+        state.config_path = .Some(cfg_path.clone())
+        state.active_layout = "tiling"
+        state.corner_radius = 8
+        state.config.layout = .Some("tiling")
+        state.config.gaps_inner = 3
+        state.config.gaps_outer = 4
+        state.config.cursor_theme = .None
+        state.config.dark_mode = .Some(true)
+        state.pending_config_dark = .None
+        state.pending_config_rules_reapply = false
         state.needs_render = false
         assert !state.config_watch.poll_changed()
         assert !state.shell.poll_watch_changed()
 
-        dispatch_json(mut state, shell, "{\"type\":\"config.reload\"}")
-        assert state.auto_hdr_pending
+        // Valid snapshot from disk, then the sibling settings.json overlay on top.
+        std.sys.write_text(cfg_path, "{\"layout\":\"tiling\",\"corner_radius\":5,\"gaps\":{\"inner\":17},\"dark_mode\":false}")?
+        std.sys.write_text(settings_path, "{\"layout\":\"scrolling\",\"corner_radius\":13,\"cursor_theme\":\"Bibata\"}")?
+        dispatch_json(mut state, requester, "{\"type\":\"config.reload\"}")
+        assert state.active_layout == "scrolling"
+        assert state.corner_radius == 13
+        assert state.config.gaps_inner == 17
+        assert state.config.gaps_outer == 0
+        assert state.config.cursor_theme == .Some("Bibata")
+        assert state.config.dark_mode == .Some(false)
+        assert state.pending_config_dark == .Some(false)
+        assert state.pending_config_rules_reapply
         assert state.needs_render
+        assert take_client_lines(mut state, requester).is_empty()
+        assert take_client_lines(mut state, observer).is_empty()
+
+        // Simulate the main loop flushing the queued side effects.
+        state.pending_config_dark = .None
+        state.pending_config_rules_reapply = false
+
+        // Invalid JSON: error goes to the requester alone; live state stays last-good.
+        std.sys.write_text(cfg_path, "{\"layout\":\"tiling\",\"gaps\":{\"inner\":999},\"dark_mode\":")?
+        let bad_reply = {
+            dispatch_json(mut state, requester, "{\"type\":\"config.reload\"}")
+            take_client_lines(mut state, requester)
+        }
+        assert bad_reply.len() == 1
+        assert bad_reply[0].contains("\"type\":\"error\"")
+        assert bad_reply[0].contains("\"context\":\"config.reload\"")
+        assert bad_reply[0].contains("config.reload: ")
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.active_layout == "scrolling"
+        assert state.corner_radius == 13
+        assert state.config.gaps_inner == 17
+        assert state.config.dark_mode == .Some(false)
+        assert state.pending_config_dark is .None
+        assert !state.pending_config_rules_reapply
+
+        // Missing file: requester-scoped failure, last-good retained.
+        std.sys.Fs.remove(cfg_path)?
+        let missing_reply = {
+            dispatch_json(mut state, requester, "{\"type\":\"config.reload\"}")
+            take_client_lines(mut state, requester)
+        }
+        assert missing_reply.len() == 1
+        assert missing_reply[0].contains("\"context\":\"config.reload\"")
+        assert missing_reply[0].contains("config file not found")
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.config.gaps_inner == 17
+
+        // Recreated valid file (without the overlay) reloads again through the same path.
+        std.sys.Fs.remove(settings_path)?
+        std.sys.write_text(cfg_path, "{\"layout\":\"tiling\",\"gaps\":{\"inner\":23},\"dark_mode\":true}")?
+        dispatch_json(mut state, requester, "{\"type\":\"config.reload\"}")
+        assert state.active_layout == "tiling"
+        assert state.config.gaps_inner == 23
+        assert state.config.dark_mode == .Some(true)
+        assert state.pending_config_dark == .Some(true)
+        assert state.pending_config_rules_reapply
+        assert take_client_lines(mut state, requester).is_empty()
+        assert take_client_lines(mut state, observer).is_empty()
+
+        // No configured path is refused to the requester only.
+        state.config_path = .None
+        let nopath_reply = {
+            dispatch_json(mut state, requester, "{\"type\":\"config.reload\"}")
+            take_client_lines(mut state, requester)
+        }
+        assert nopath_reply.len() == 1
+        assert nopath_reply[0].contains("\"context\":\"config.reload\"")
+        assert nopath_reply[0].contains("no config file path")
+        assert take_client_lines(mut state, observer).is_empty()
+
+        cleanup_socket(cfg_path)
+        cleanup_socket(settings_path)
     }
 }
 

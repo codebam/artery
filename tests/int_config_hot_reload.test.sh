@@ -148,6 +148,16 @@ gaps_field() {
 	config_now | sed -n "s/.*\"gaps\":{[^}]*\"$key\":\(-\{0,1\}[0-9][0-9]*\).*/\1/p" | head -1 || true
 }
 
+# Top-level layout name from config.query.
+layout_field() {
+	config_now | sed -n 's/.*"layout":"\([^"]*\)".*/\1/p' | head -1 || true
+}
+
+# Count of successful watch reloads logged so far.
+reload_log_count() {
+	grep -c 'config reloaded from' "$LOG" 2>/dev/null || true
+}
+
 initial_json='{"layout":"tiling","gaps":{"inner":11,"outer":4}}'
 printf '%s\n' "$initial_json" >"$CFG"
 
@@ -248,6 +258,225 @@ else
 	check "removing gaps key restores gaps.inner default 0" "0" "$(gaps_field inner)"
 	check "removing gaps key restores gaps.outer default 0" "0" "$(gaps_field outer)"
 fi
+
+# --- 4. repeated atomic valid -> invalid -> valid in one process -------------
+atomic_write '{"layout":"tiling","gaps":{"inner":41,"outer":8}}'
+applied2=no
+for _ in $(seq 1 100); do
+	if [ "$(gaps_field inner)" = "41" ] && [ "$(gaps_field outer)" = "8" ]; then
+		applied2=yes
+		break
+	fi
+	if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+if [ "$applied2" = yes ]; then
+	echo "ok: second cycle valid atomic save applied (inner=41 outer=8)"
+else
+	check "second cycle valid save applies gaps.inner=41" "41" "$(gaps_field inner)"
+	check "second cycle valid save applies gaps.outer=8" "8" "$(gaps_field outer)"
+fi
+
+# Unrelated sibling writes (create + atomic rename) must be ignored by the
+# directory watcher and must not trigger a reload.
+reloads_before=$(reload_log_count)
+printf '{}\n' >"$WORK/unrelated.tmp"
+mv -f "$WORK/unrelated.tmp" "$WORK/unrelated.json"
+for _ in $(seq 1 8); do
+	sleep 0.05
+done
+check "unrelated sibling atomic writes do not trigger a reload" "$reloads_before" "$(reload_log_count)"
+check "unrelated sibling writes leave gaps.inner=41" "41" "$(gaps_field inner)"
+
+log_lines_before=$(wc -l <"$LOG")
+atomic_write '{"layout":"tiling","gaps":{"inner":444,"outer":'
+err2_logged=no
+for _ in $(seq 1 50); do
+	if tail -n "+$((log_lines_before + 1))" "$LOG" 2>/dev/null \
+		| grep -Ei 'error|invalid|malformed|parse|fail' \
+		| grep -Eiq 'config|reload'; then
+		err2_logged=yes
+		break
+	fi
+	sleep 0.1
+done
+check "second cycle invalid atomic save logs an error" "yes" "$err2_logged"
+preserved2=yes
+for _ in $(seq 1 15); do
+	if [ "$(gaps_field inner)" != "41" ] || [ "$(gaps_field outer)" != "8" ]; then
+		preserved2=no
+		break
+	fi
+	sleep 0.1
+done
+check "second cycle invalid save retains gaps.inner=41" "41" "$(gaps_field inner)"
+check "second cycle invalid save retains gaps.outer=8" "8" "$(gaps_field outer)"
+check "second cycle invalid save never clobbers live config" "yes" "$preserved2"
+
+atomic_write '{"layout":"tiling","gaps":{"inner":43,"outer":9}}'
+recovered2=no
+for _ in $(seq 1 100); do
+	if [ "$(gaps_field inner)" = "43" ] && [ "$(gaps_field outer)" = "9" ]; then
+		recovered2=yes
+		break
+	fi
+	if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+if [ "$recovered2" = yes ]; then
+	echo "ok: second cycle recovered with a valid atomic save (inner=43 outer=9)"
+else
+	check "second cycle recovery applies gaps.inner=43" "43" "$(gaps_field inner)"
+	check "second cycle recovery applies gaps.outer=9" "9" "$(gaps_field outer)"
+fi
+
+# --- 5. deletion and recreation while the watch stays armed ------------------
+rm -f "$CFG"
+missing_logged=no
+for _ in $(seq 1 50); do
+	if grep -q 'config watch target is missing' "$LOG" 2>/dev/null; then
+		missing_logged=yes
+		break
+	fi
+	if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+check "deleting config logs a missing-target notice" "yes" "$missing_logged"
+check "deletion retains last-good gaps.inner=43" "43" "$(gaps_field inner)"
+check "deletion retains last-good gaps.outer=9" "9" "$(gaps_field outer)"
+
+atomic_write '{"layout":"scrolling","gaps":{"inner":51,"outer":12}}'
+recreated=no
+for _ in $(seq 1 100); do
+	if [ "$(gaps_field inner)" = "51" ] && [ "$(gaps_field outer)" = "12" ]; then
+		recreated=yes
+		break
+	fi
+	if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+if [ "$recreated" = yes ]; then
+	echo "ok: recreated config applied after deletion (inner=51 outer=12)"
+else
+	check "recreated config applies gaps.inner=51" "51" "$(gaps_field inner)"
+	check "recreated config applies gaps.outer=12" "12" "$(gaps_field outer)"
+fi
+check "recreated config applies layout=scrolling" "scrolling" "$(layout_field)"
+
+atomic_write '{"layout":"scrolling","gaps":{"inner":53,"outer":13}}'
+still_watching=no
+for _ in $(seq 1 100); do
+	if [ "$(gaps_field inner)" = "53" ] && [ "$(gaps_field outer)" = "13" ]; then
+		still_watching=yes
+		break
+	fi
+	if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+check "watch still fires after delete/recreate (inner=53 outer=13)" "yes" "$still_watching"
+
+# Stop the watched compositor before starting the no-watch process (both would
+# otherwise claim the same private-bus portal names).
+kill -TERM "$COMPOSITOR_PID" 2>/dev/null || true
+for _ in $(seq 1 20); do
+	kill -0 "$COMPOSITOR_PID" 2>/dev/null || break
+	sleep 0.1
+done
+kill -KILL "$COMPOSITOR_PID" 2>/dev/null || true
+wait "$COMPOSITOR_PID" 2>/dev/null || true
+COMPOSITOR_PID=""
+
+# --- 6. no --watch-config process: manual config.reload reads disk -----------
+LOG="$WORK/artery-nowatch.log"
+CFG="$WORK/config-nowatch.json"
+SOCKET="$WORK/control-nowatch.sock"
+printf '%s\n' '{"layout":"tiling","gaps":{"inner":13,"outer":2}}' >"$CFG"
+
+"$ARTERY" --headless --no-shell \
+	--config "$CFG" --socket "$SOCKET" >"$LOG" 2>&1 &
+COMPOSITOR_PID=$!
+
+nowatch_up=no
+for _ in $(seq 1 100); do
+	if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+		break
+	fi
+	if [ "$(gaps_field inner)" = "13" ] && [ "$(gaps_field outer)" = "2" ]; then
+		nowatch_up=yes
+		break
+	fi
+	sleep 0.1
+done
+if [ "$nowatch_up" != yes ]; then
+	echo "FAIL: no-watch compositor never came up with baseline config on $SOCKET" >&2
+	tail -30 "$LOG" >&2 || true
+	exit 2
+fi
+echo "ok: headless compositor is up without --watch-config (inner=13 outer=2)"
+
+# Manual config.reload applies the edited file even without --watch-config.
+atomic_write '{"layout":"tiling","gaps":{"inner":37,"outer":6}}'
+if msg -t config.reload >"$WORK/reload-ok.out" 2>"$WORK/reload-ok.err"; then
+	reload_rc=0
+else
+	reload_rc=$?
+fi
+check "manual config.reload succeeds without --watch-config" "0" "$reload_rc"
+manual_applied=no
+for _ in $(seq 1 100); do
+	if [ "$(gaps_field inner)" = "37" ] && [ "$(gaps_field outer)" = "6" ]; then
+		manual_applied=yes
+		break
+	fi
+	if ! kill -0 "$COMPOSITOR_PID" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+if [ "$manual_applied" = yes ]; then
+	echo "ok: manual config.reload applied disk edit (inner=37 outer=6)"
+else
+	check "manual config.reload applies gaps.inner=37" "37" "$(gaps_field inner)"
+	check "manual config.reload applies gaps.outer=6" "6" "$(gaps_field outer)"
+fi
+
+# Invalid config: requester gets an error on its own connection, live config
+# stays last-good, and the compositor survives.
+atomic_write '{"layout":"tiling","gaps":{"inner":777,"outer":'
+if msg -t config.reload >"$WORK/reload-bad.out" 2>"$WORK/reload-bad.err"; then
+	bad_rc=0
+else
+	bad_rc=$?
+fi
+check "manual config.reload fails on invalid config" "1" "$bad_rc"
+bad_err=$(cat "$WORK/reload-bad.err" 2>/dev/null || true)
+check "manual config.reload error names context config.reload" "yes" \
+	"$(printf '%s' "$bad_err" | grep -q '"context":"config.reload"' && echo yes || echo no)"
+check "manual config.reload error explains malformed config" "yes" \
+	"$(printf '%s' "$bad_err" | grep -Eiq 'malformed|parse|invalid|error' && echo yes || echo no)"
+manual_preserved=yes
+for _ in $(seq 1 10); do
+	if [ "$(gaps_field inner)" != "37" ] || [ "$(gaps_field outer)" != "6" ]; then
+		manual_preserved=no
+		break
+	fi
+	sleep 0.1
+done
+check "manual config.reload failure retains gaps.inner=37" "37" "$(gaps_field inner)"
+check "manual config.reload failure retains gaps.outer=6" "6" "$(gaps_field outer)"
+check "manual config.reload failure never clobbers live config" "yes" "$manual_preserved"
+check "compositor survives manual reload failure" "yes" \
+	"$(kill -0 "$COMPOSITOR_PID" 2>/dev/null && echo yes || echo no)"
 
 if [ "$failures" -ne 0 ]; then
 	echo "FAIL: $failures config hot-reload check(s) failed; compositor log tail:" >&2
