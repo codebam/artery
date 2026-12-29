@@ -268,7 +268,10 @@ priv fn om_is_noop_config(cfg: OutputConfigRecord, space: vein.desktop.Space) ->
                 } else {
                     p.width == m.width && p.height == m.height && (p.refresh_mhz <= 0i32 || p.refresh_mhz == m.refresh_mhz)
                 }
-                let as_same = if p.adaptive_sync is .Some(v) { v == o.vrr_enabled } else { true }
+                // An explicit adaptive_sync override must always reach the
+                // runtime: the advertised boolean cannot distinguish Artery's
+                // fullscreen/game-or-video policies. Omission never blocks a no-op.
+                let as_same = p.adaptive_sync is .None
                 same = p.enabled == o.enabled && p.enabled == o.power_on
                     && p.x == o.x && p.y == o.y
                     && om_scale_almost_equal(p.scale, cur_scale)
@@ -468,6 +471,11 @@ priv fn om_resolve_output_id(space: vein.desktop.Space, out_obj_id: u64, allow_s
     0u64
 }
 
+/// Default pending head state for ENABLE_HEAD/DISABLE_HEAD. Geometry mirrors
+/// the current output, but adaptive sync stays omitted (.None): the client
+/// did not request a value, so Artery must leave the target's configured VRR
+/// policy (off/always/fullscreen/game-or-video) alone instead of mapping the
+/// advertised boolean back to always or off.
 priv fn om_default_pending_for_output(space: vein.desktop.Space, output_id: u64, enabled: bool) -> PendingOutputConfig {
     for o in space.outputs {
         if o.id == output_id {
@@ -488,7 +496,7 @@ priv fn om_default_pending_for_output(space: vein.desktop.Space, output_id: u64,
                 scale: sc,
                 transform: o.transform.to_i32(),
                 custom_mode: false,
-                adaptive_sync: .Some(o.vrr_enabled),
+                adaptive_sync: .None,
             }
         }
     }
@@ -2486,6 +2494,75 @@ test "output config enforces config head and mode ownership" {
         assert om.configs[0].heads[0].has_position
         assert om.configs[0].heads[0].pending.x == 5i32
         assert om.configs[0].heads[0].has_scale
+    }
+}
+
+test "output config keeps omitted adaptive sync distinct from an explicit override" {
+    provide { vein.VeinSys } {
+        let space = vein.desktop.Space.new()
+        let a = vein.desktop.Output.new(1u64, "DP-1", "Test", "Panel", "SN1", 600i32, 340i32, 1920i32, 1080i32, 60000i32)
+        a.vrr_enabled = true
+        space.add_output(move a)
+        let b = vein.desktop.Output.new(2u64, "DP-2", "Test", "Panel", "SN2", 600i32, 340i32, 1920i32, 1080i32, 60000i32)
+        b.x = 1920i32
+        space.add_output(move b)
+        let om = OutputMgmtState.new(false)
+        om.managers.push(50u64)
+        om.manager_records.push(WlrOutputMgrRecord { obj_id: 50u64, client_id: 9u64, version: 4u32 })
+        om.heads.push(OutputHeadRecord { head_obj_id: 60u64, mgr_obj_id: 50u64, client_id: 9u64, version: 4u32, output_id: 1u64 })
+        om.heads.push(OutputHeadRecord { head_obj_id: 61u64, mgr_obj_id: 50u64, client_id: 9u64, version: 4u32, output_id: 2u64 })
+
+        // Move/position-only Wayland apply omits adaptive_sync on both heads.
+        let _ = om.handle_event(om_sec_req_ev(9u64, 50u64, 70u64, vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [vein.wl.RawArg.empty(), vein.wl.RawArg.uint(1u32)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 70u64, 800u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(60u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 70u64, 801u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(61u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 800u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_POSITION, [vein.wl.RawArg.int(0i32), vein.wl.RawArg.int(100i32)]), mut space)
+        assert om.configs[0].heads[0].pending.adaptive_sync is .None
+        assert om.configs[0].heads[1].pending.adaptive_sync is .None
+        assert !om.configs[0].heads[0].has_adaptive_sync
+        assert !om.configs[0].heads[1].has_adaptive_sync
+        let _ = om.handle_event(om_sec_req_ev(9u64, 70u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, []), mut space)
+        assert om.config_serial == 2u32
+        assert om.pending_output_requests.len() == 1u64
+        let req0 = om.pending_output_requests[0]
+        assert req0.heads.len() == 2u64
+        assert req0.heads[0].adaptive_sync is .None
+        assert req0.heads[1].adaptive_sync is .None
+
+        // Explicit ON for one head while the other stays omitted keeps
+        // Some(true) and None distinct in the queued request.
+        let _ = om.handle_event(om_sec_req_ev(9u64, 50u64, 71u64, vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [vein.wl.RawArg.empty(), vein.wl.RawArg.uint(2u32)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 71u64, 802u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(60u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 71u64, 803u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(61u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 802u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_ADAPTIVE_SYNC, [vein.wl.RawArg.uint(vein.proto.ENUM_ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 71u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, []), mut space)
+        assert om.configs[1].heads[0].has_adaptive_sync
+        assert !om.configs[1].heads[1].has_adaptive_sync
+        let req1 = om.pending_output_requests[1]
+        assert req1.heads[0].adaptive_sync == .Some(true)
+        assert req1.heads[1].adaptive_sync is .None
+
+        // Explicit OFF on the second head while the first stays omitted.
+        let _ = om.handle_event(om_sec_req_ev(9u64, 50u64, 72u64, vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [vein.wl.RawArg.empty(), vein.wl.RawArg.uint(3u32)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 72u64, 804u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(60u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 72u64, 805u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(61u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 805u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_SET_ADAPTIVE_SYNC, [vein.wl.RawArg.uint(vein.proto.ENUM_ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_DISABLED)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 72u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, []), mut space)
+        assert om.configs[2].heads[0].pending.adaptive_sync is .None
+        assert om.configs[2].heads[1].has_adaptive_sync
+        let req2 = om.pending_output_requests[2]
+        assert req2.heads[0].adaptive_sync is .None
+        assert req2.heads[1].adaptive_sync == .Some(false)
+
+        // Disabling a head without setting adaptive sync keeps it omitted too.
+        let _ = om.handle_event(om_sec_req_ev(9u64, 50u64, 73u64, vein.proto.IFACE_ZWLR_OUTPUT_MANAGER_V1, vein.proto.REQ_ZWLR_OUTPUT_MANAGER_V1_CREATE_CONFIGURATION, [vein.wl.RawArg.empty(), vein.wl.RawArg.uint(4u32)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 73u64, 806u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_ENABLE_HEAD, [vein.wl.RawArg.empty(), vein.wl.RawArg.obj(60u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 73u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_DISABLE_HEAD, [vein.wl.RawArg.obj(61u64)]), mut space)
+        let _ = om.handle_event(om_sec_req_ev(9u64, 73u64, 0u64, vein.proto.IFACE_ZWLR_OUTPUT_CONFIGURATION_V1, vein.proto.REQ_ZWLR_OUTPUT_CONFIGURATION_V1_APPLY, []), mut space)
+        assert !om.configs[3].heads[1].pending.enabled
+        assert om.configs[3].heads[1].pending.adaptive_sync is .None
+        let req3 = om.pending_output_requests[3]
+        assert req3.heads[1].adaptive_sync is .None
     }
 }
 
