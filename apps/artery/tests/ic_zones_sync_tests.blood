@@ -1,9 +1,154 @@
 /// SPDX-License-Identifier: GPL-3.0-or-later
-/// Focused tests for sync_input_capture_zones: disabled-output skipping, physical-size
-/// fallback when logical rect <= 0, zone_set advancement, and ZonesChanged queueing.
+/// Focused tests for sync_input_capture_zones: logical zone extraction,
+/// mirror-sink exclusion, exact portal bounds, zone_set idempotence, event order,
+/// held-input release, and timeout-driven detach resync.
 namespace artery.tests
 
-test "sync_input_capture_zones builds zones, skips disabled outputs, and falls back to physical size" {
+priv fn icz_zone(x: i32, y: i32, w: u32, h: u32) -> artery.services.CaptureZone {
+    artery.services.CaptureZone { width: w, height: h, x: x, y: y }
+}
+
+priv fn icz_output(
+    name: str,
+    w: u32,
+    h: u32,
+    scale: f64,
+    x: i32,
+    y: i32,
+) -> artery.state.outputs.OutputInfo {
+    artery.state.outputs.OutputInfo {
+        name: name.clone(),
+        width: w,
+        height: h,
+        scale: scale,
+        x: x,
+        y: y,
+        enabled: true,
+    }
+}
+
+priv fn icz_test_runtime() -> artery.runtime.ArteryRuntime
+needs { vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys }
+fails { vein.wl.WlError, vein.loop.LoopError } {
+    let display = vein.wl.Display.create()?
+    let comp = vein.compositor.CompositorState.new(0u64)
+    let ev_loop = vein.loop.EventLoop.create(false)?
+    let space = vein.desktop.Space.new()
+    artery.runtime.ArteryRuntime {
+        display,
+        socket_name: "wayland-test-ic-zones",
+        space,
+        compositor: comp,
+        handlers: vein.handlers.ProtocolHandlers.new(true),
+        event_loop: ev_loop,
+        fb_width: 2560u32,
+        fb_height: 1440u32,
+    }
+}
+
+priv fn icz_zones_match(actual: [artery.services.CaptureZone], expected: [artery.services.CaptureZone]) -> bool {
+    if actual.len() != expected.len() { return false }
+    for i in 0..actual.len() {
+        let a = actual[i]
+        let e = expected[i]
+        if a.width != e.width || a.height != e.height || a.x != e.x || a.y != e.y {
+            return false
+        }
+    }
+    true
+}
+
+/// Decode the portal GetZones payload shape (a(uuii) zones plus zone_set) produced by encode_zones_entries.
+priv fn icz_decode_portal_zones(
+    zone_set: u32,
+    zones: Vec<artery.services.CaptureZone>,
+) -> (u32, Vec<artery.services.CaptureZone>) fails { std.Malformed } {
+    let enc = artery_dbus.TlvEncoder.new()
+    artery.runtime_dbus.encode_zones_entries(mut enc, zone_set, zones.view_of())
+    let dec = artery_dbus.TlvDecoder.new(enc.buf.view_of().to_vec())
+    dec.enter_dict()?
+    if dec.read_str()? != "zones" { fail std.Malformed { at: dec.pos } }
+    if dec.enter_variant()? != "a(uuii)" { fail std.Malformed { at: dec.pos } }
+    let (sig, n) = dec.enter_array()?
+    if sig != "(uuii)" { fail std.Malformed { at: dec.pos } }
+    let out: Vec<artery.services.CaptureZone> = []
+    for _ in 0..n.to_u64() {
+        if dec.enter_struct()? != 4u32 { fail std.Malformed { at: dec.pos } }
+        let w = dec.read_u32()?
+        let h = dec.read_u32()?
+        let zx = dec.read_i32()?
+        let zy = dec.read_i32()?
+        out.push(artery.services.CaptureZone { width: w, height: h, x: zx, y: zy })
+    }
+    dec.enter_dict()?
+    if dec.read_str()? != "zone_set" { fail std.Malformed { at: dec.pos } }
+    if dec.enter_variant()? != "u" { fail std.Malformed { at: dec.pos } }
+    let decoded_zs = dec.read_u32()?
+    if dec.remaining() != 0u64 { fail std.Malformed { at: dec.pos } }
+    (decoded_zs, out)
+}
+
+priv fn icz_portal_zones(
+    d: artery.runtime_dbus.DbusRuntimeState,
+    session: str,
+) -> (u32, Vec<artery.services.CaptureZone>) fails { std.Malformed } {
+    let got = match d.input_capture.get_zones(session) {
+        .Ok((zs, zones)) => (zs, zones),
+        .Err(_) => fail std.Malformed { at: 0u64 },
+    }
+    icz_decode_portal_zones(got.0, got.1)?
+}
+
+priv fn icz_read_ei_client_bytes(client_fd: i32) -> Vec<u8> needs { vein.backend.VeinBackendSys } {
+    let scratch: Vec<u8> = std.Vec.filled(16384u64, 0u8)
+    let n = vein.backend.VeinBackendSys.seat_fd_read(
+        client_fd,
+        mut scratch.slice_mut(0u64, 16384u64),
+        std.ffi.CSize.from_u64(16384u64),
+    )
+    if n <= 0i32 { return [] }
+    scratch.view_of()[0..n.to_u64()].to_vec()
+}
+
+priv fn icz_ei_msg_count(data: [u8]) -> u64 {
+    let count: u64 = 0u64
+    let off: u64 = 0u64
+    while off + 16u64 <= data.len() {
+        let .Some(h) = vein.backend.ei_parse_header(data, off) else { break }
+        count += 1u64
+        off += h.length.to_u64()
+    }
+    count
+}
+
+/// Count EI messages with matching object/opcode whose first payload word is code and second word is 0 (release).
+priv fn icz_ei_release_count(data: [u8], object_id: u64, opcode: u32, code: u32) -> u64 {
+    let count: u64 = 0u64
+    let off: u64 = 0u64
+    while off + 16u64 <= data.len() {
+        let .Some(h) = vein.backend.ei_parse_header(data, off) else { break }
+        if h.object_id == object_id && h.opcode == opcode && h.length.to_u64() >= 24u64 {
+            let c = vein.backend.ei_read_u32(data, off + 16u64) ?? 1u32
+            let pressed = vein.backend.ei_read_u32(data, off + 20u64) ?? 1u32
+            if c == code && pressed == 0u32 { count += 1u64 }
+        }
+        off += h.length.to_u64()
+    }
+    count
+}
+
+priv fn icz_ei_opcode_count(data: [u8], object_id: u64, opcode: u32) -> u64 {
+    let count: u64 = 0u64
+    let off: u64 = 0u64
+    while off + 16u64 <= data.len() {
+        let .Some(h) = vein.backend.ei_parse_header(data, off) else { break }
+        if h.object_id == object_id && h.opcode == opcode { count += 1u64 }
+        off += h.length.to_u64()
+    }
+    count
+}
+
+test "sync_input_capture_zones builds zones and skips disabled and empty logical rects" {
     let d = artery.runtime_dbus.DbusRuntimeState.new()
     let outs: Vec<artery.state.outputs.OutputInfo> = [
         artery.state.outputs.OutputInfo {
@@ -23,7 +168,7 @@ test "sync_input_capture_zones builds zones, skips disabled outputs, and falls b
     // Start with zone_set = 1 and no sessions: update advances zone_set but emits no signal.
     assert d.input_capture.zone_set == 1u32
     artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
-    assert d.input_capture.zones.len() == 2u64
+    assert d.input_capture.zones.len() == 1u64
     assert d.input_capture.zone_set == 2u32
     assert d.pending_ic_signals.is_empty()
 
@@ -33,14 +178,10 @@ test "sync_input_capture_zones builds zones, skips disabled outputs, and falls b
     assert d.input_capture.zones[0].x == 0i32
     assert d.input_capture.zones[0].y == 0i32
 
-    // HDMI-A-1 logical rect rounds to 0x0, so width/height fall back to physical 100x50.
-    assert d.input_capture.zones[1].width == 100u32
-    assert d.input_capture.zones[1].height == 50u32
-    assert d.input_capture.zones[1].x == -50i32
-    assert d.input_capture.zones[1].y == 10i32
-
-    // Disabled DP-2 is absent from the zone list.
+    // HDMI-A-1 logical rect rounds to 0x0 and is omitted instead of resurrecting a physical-size phantom zone.
+    // Disabled DP-2 is also absent from the zone list.
     for z in d.input_capture.zones {
+        assert !(z.width == 100u32 && z.height == 50u32)
         assert !(z.width == 640u32 && z.height == 480u32)
     }
 }
@@ -97,4 +238,285 @@ test "sync_input_capture_zones advances zone_set and queues ZonesChanged only on
     assert dec2.read_str()? == "zone_set"
     assert dec2.enter_variant()? == "u"
     assert dec2.read_u32()? == 3u32
+}
+
+test "input_capture mirror attach detach portal returns exact two one two logical zones" {
+    let d = artery.runtime_dbus.DbusRuntimeState.new()
+    assert d.input_capture.create_session2("/sess/mirror", "org.test.Mirror", ":1.41") is .Ok(_)
+
+    // Fractional scale + negative origin: 2560x1440 @ 1.5 rounds to 1707x960 logical.
+    let outs: Vec<artery.state.outputs.OutputInfo> = [
+        icz_output("DP-1", 2560u32, 1440u32, 1.5, -1707i32, -960i32),
+        icz_output("DP-2", 2560u32, 1440u32, 1.5, 0i32, 0i32),
+    ]
+    let expected_two: Vec<artery.services.CaptureZone> = [
+        icz_zone(-1707i32, -960i32, 1707u32, 960u32),
+        icz_zone(0i32, 0i32, 1707u32, 960u32),
+    ]
+    let expected_one: Vec<artery.services.CaptureZone> = [
+        icz_zone(-1707i32, -960i32, 1707u32, 960u32),
+    ]
+
+    // Independent layout: portal returns two exact logical zones and zone_set == 2.
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 2u32
+    assert d.input_capture.zones.len() == 2u64
+    assert icz_zones_match(d.input_capture.zones.view_of(), expected_two.view_of())
+    assert d.pending_ic_signals.len() == 1u64
+    assert d.pending_ic_signals[0].member == "ZonesChanged"
+    let (p_zs, p_zones) = icz_portal_zones(d, "/sess/mirror")?
+    assert p_zs == 2u32
+    assert icz_zones_match(p_zones.view_of(), expected_two.view_of())
+
+    // Unchanged layout stays on zone_set 2 and queues no duplicate ZonesChanged.
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 2u32
+    assert d.pending_ic_signals.len() == 1u64
+    assert icz_zones_match(d.input_capture.zones.view_of(), expected_two.view_of())
+
+    // Mirrored sink B -> A: only the source logical rectangle remains; no physical phantom zone.
+    outs[1].mirror_of = .Some("DP-1")
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 3u32
+    assert d.input_capture.zones.len() == 1u64
+    assert icz_zones_match(d.input_capture.zones.view_of(), expected_one.view_of())
+    assert d.pending_ic_signals.len() == 2u64
+    assert d.pending_ic_signals[1].member == "ZonesChanged"
+    let (m_zs, m_zones) = icz_portal_zones(d, "/sess/mirror")?
+    assert m_zs == 3u32
+    assert icz_zones_match(m_zones.view_of(), expected_one.view_of())
+
+    // Repeating the mirrored layout does not advance zone_set.
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 3u32
+    assert d.pending_ic_signals.len() == 2u64
+    assert icz_zones_match(d.input_capture.zones.view_of(), expected_one.view_of())
+
+    // Detached sink returns to its own exact logical rectangle and two portal zones.
+    outs[1].mirror_of = .None
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 4u32
+    assert d.input_capture.zones.len() == 2u64
+    assert icz_zones_match(d.input_capture.zones.view_of(), expected_two.view_of())
+    assert d.pending_ic_signals.len() == 3u64
+    assert d.pending_ic_signals[2].member == "ZonesChanged"
+    let (d_zs, d_zones) = icz_portal_zones(d, "/sess/mirror")?
+    assert d_zs == 4u32
+    assert icz_zones_match(d_zones.view_of(), expected_two.view_of())
+
+    // Repeating the detached layout does not advance zone_set or queue another event.
+    artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+    assert d.input_capture.zone_set == 4u32
+    assert d.pending_ic_signals.len() == 3u64
+    assert icz_zones_match(d.input_capture.zones.view_of(), expected_two.view_of())
+}
+
+test "input_capture mirror attach while active releases held input once and orders events" {
+    provide { vein.backend.VeinBackendSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys } {
+        let d = artery.runtime_dbus.DbusRuntimeState.new()
+        d.input_capture.shell_live = true
+        let outs: Vec<artery.state.outputs.OutputInfo> = [
+            icz_output("DP-1", 2560u32, 1440u32, 1.5, -1707i32, -960i32),
+            icz_output("DP-2", 2560u32, 1440u32, 1.5, 0i32, 0i32),
+        ]
+        artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.zone_set == 2u32
+
+        assert d.input_capture.create_session2("/sess/mirror", "org.test.Mirror", ":1.42") is .Ok(_)
+        assert d.input_capture.start_session(
+            "/sess/mirror",
+            artery.services.IC_SUPPORTED_CAPS,
+            artery.services.IC_SUPPORTED_CAPS,
+        ) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(caps) = d.input_capture.authorize_eis("/sess/mirror") else {
+            assert false
+            return
+        }
+        let ei_caps = artery.runtime_dbus.ic_caps_to_ei_caps(caps)
+        let .Ok((srv, client_fd)) = vein.backend.EiServer.open_receiver_socketpair(ei_caps, []) else {
+            assert false
+            return
+        }
+        srv.bound_caps = ei_caps
+        d.ei_receivers.push(artery.runtime_dbus.EiSessionSlot {
+            session_path: "/sess/mirror",
+            server: move srv,
+        })
+
+        // Activate capture across DP-2's outer right edge and hold a key + button.
+        let old_zs = d.input_capture.zone_set
+        let old_bar: Vec<artery.services.CaptureBarrier> = [
+            artery.services.CaptureBarrier { id: 7u32, x1: 1707i32, y1: 0i32, x2: 1707i32, y2: 960i32 },
+        ]
+        assert d.input_capture.set_barriers("/sess/mirror", old_zs, old_bar.view_of()) is .Ok(_)
+        assert d.input_capture.enable_session("/sess/mirror") is .Ok(())
+        let act = d.input_capture.check_pointer_crossing(1690.0, 500.0, 1720.0, 500.0)
+        let .Some(ev) = act else {
+            assert false
+            return
+        }
+        let aid = ev.activation_id
+        assert aid != 0u32
+        d.input_capture.record_captured_key(30u32, true)
+        d.input_capture.record_captured_button(272u32, true)
+        // Discard anything queued by activation so only release frames are inspected below.
+        let _ = d.ei_receivers[0].server.take_outbound()
+
+        // Attach DP-2 as a mirror of DP-1 while capture is active.
+        outs[1].mirror_of = .Some("DP-1")
+        artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.zone_set == old_zs + 1u32
+        assert d.input_capture.zones.len() == 1u64
+        assert d.input_capture.zones[0].width == 1707u32 && d.input_capture.zones[0].height == 960u32
+        assert d.input_capture.zones[0].x == -1707i32 && d.input_capture.zones[0].y == -960i32
+        assert d.input_capture.active is .None
+
+        // Event order: Deactivated first, then one ZonesChanged carrying the new zone_set.
+        assert d.pending_ic_signals.len() == 2u64
+        assert d.pending_ic_signals[0].member == "Deactivated"
+        assert d.pending_ic_signals[1].member == "ZonesChanged"
+        let dd = artery_dbus.TlvDecoder.new(d.pending_ic_signals[0].body.buf.view_of().to_vec())
+        assert dd.read_u8()? == artery_dbus.TAG_PATH
+        assert dd.read_raw_str()? == "/sess/mirror"
+        let (dsig, dn) = dd.enter_array()?
+        assert dsig == "{sv}" && dn == 1u32
+        dd.enter_dict()?
+        assert dd.read_str()? == "activation_id"
+        assert dd.enter_variant()? == "u"
+        assert dd.read_u32()? == aid
+        assert dd.remaining() == 0u64
+        let dz = artery_dbus.TlvDecoder.new(d.pending_ic_signals[1].body.buf.view_of().to_vec())
+        assert dz.read_u8()? == artery_dbus.TAG_PATH
+        assert dz.read_raw_str()? == "/sess/mirror"
+        let (zsig, zn) = dz.enter_array()?
+        assert zsig == "{sv}" && zn == 1u32
+        dz.enter_dict()?
+        assert dz.read_str()? == "zone_set"
+        assert dz.enter_variant()? == "u"
+        assert dz.read_u32()? == d.input_capture.zone_set
+        assert dz.remaining() == 0u64
+
+        // Held key/button releases are emitted exactly once, followed by STOP_EMULATING + frame.
+        let rel = d.ei_receivers[0].server.take_outbound()
+        let rv = rel.view_of()
+        assert icz_ei_msg_count(rv) == 4u64
+        assert icz_ei_release_count(rv, d.ei_receivers[0].server.kbd_id, vein.backend.EI_KBD_EV_KEY, 30u32) == 1u64
+        assert icz_ei_release_count(rv, d.ei_receivers[0].server.btn_id, vein.backend.EI_BTN_EV_BUTTON, 272u32) == 1u64
+        assert icz_ei_opcode_count(rv, d.ei_receivers[0].server.device_id, vein.backend.EI_DEV_EV_STOP_EMULATING) == 1u64
+        assert icz_ei_opcode_count(rv, d.ei_receivers[0].server.device_id, vein.backend.EI_DEV_EV_FRAME) == 1u64
+
+        // Stale old zone_set barrier is refused; an old phantom-edge barrier on the new
+        // single-zone set is rejected as invalid (barrier list emptied by zone change).
+        assert d.input_capture.set_barriers("/sess/mirror", old_zs, old_bar.view_of()) is .Err(_)
+        let stale_res = d.input_capture.set_barriers("/sess/mirror", d.input_capture.zone_set, old_bar.view_of())
+        assert stale_res is .Ok(failed) && failed.len() == 1u64 && failed[0] == 7u32
+        assert d.input_capture.sessions.get_cloned("/sess/mirror") is .Some(sm) && sm.barriers.is_empty()
+
+        // Repeating the unchanged layout neither re-releases input nor queues more events.
+        artery.runtime_dbus.sync_input_capture_zones(mut d, outs.view_of())
+        assert d.input_capture.zone_set == old_zs + 1u32
+        assert d.pending_ic_signals.len() == 2u64
+        assert d.input_capture.active is .None
+        assert d.ei_receivers[0].server.take_outbound().is_empty()
+
+        let _ = artery.sys.ArterySys.fd_close(client_fd)
+        artery.runtime_dbus.cleanup_dbus_resources(mut d)
+    }
+}
+
+test "input_capture timeout mirror detach resyncs zones without query while active" {
+    provide {
+        vein.VeinSys, vein.loop.VeinLoopSys, vein.backend.VeinBackendSys,
+        vein.render.VeinRenderSys, artery.sys.ArterySys, artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live,
+    } {
+        let rt = icz_test_runtime()?
+        let state = artery.state.ArteryState.new(2560u32, 1440u32)
+        state.outputs.list = [
+            icz_output("DP-1", 2560u32, 1440u32, 1.5, -1707i32, -960i32),
+            icz_output("DP-2", 2560u32, 1440u32, 1.5, 0i32, 0i32),
+        ]
+        rt.dbus_state.input_capture.shell_live = true
+
+        // Attach mirror provisionally (as output.configure would) and sync the one-zone layout.
+        state.outputs.begin_provisional("DP-2", 1000u64)
+        state.outputs.list[1].mirror_of = .Some("DP-1")
+        artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
+        assert state.outputs.provisional.len() == 1u64
+        assert rt.dbus_state.input_capture.zone_set == 2u32
+        assert rt.dbus_state.input_capture.zones.len() == 1u64
+        assert rt.dbus_state.input_capture.zones[0].x == -1707i32 && rt.dbus_state.input_capture.zones[0].y == -960i32
+
+        // Arm an active capture on the single mirrored-source zone and hold input.
+        assert rt.dbus_state.input_capture.create_session2("/sess/timeout", "org.test.Timeout", ":1.43") is .Ok(_)
+        assert rt.dbus_state.input_capture.start_session(
+            "/sess/timeout",
+            artery.services.IC_SUPPORTED_CAPS,
+            artery.services.IC_SUPPORTED_CAPS,
+        ) == artery.services.PORTAL_RESPONSE_SUCCESS
+        let .Some(caps) = rt.dbus_state.input_capture.authorize_eis("/sess/timeout") else {
+            assert false
+            return
+        }
+        let ei_caps = artery.runtime_dbus.ic_caps_to_ei_caps(caps)
+        let .Ok((srv, client_fd)) = vein.backend.EiServer.open_receiver_socketpair(ei_caps, []) else {
+            assert false
+            return
+        }
+        srv.bound_caps = ei_caps
+        rt.dbus_state.ei_receivers.push(artery.runtime_dbus.EiSessionSlot {
+            session_path: "/sess/timeout",
+            server: move srv,
+        })
+        // Drain the receiver handshake bytes so the post-poll read sees only release frames.
+        let _ = icz_read_ei_client_bytes(client_fd)
+        let old_zs = rt.dbus_state.input_capture.zone_set
+        let source_bar: Vec<artery.services.CaptureBarrier> = [
+            artery.services.CaptureBarrier { id: 9u32, x1: 0i32, y1: -960i32, x2: 0i32, y2: 0i32 },
+        ]
+        assert rt.dbus_state.input_capture.set_barriers("/sess/timeout", old_zs, source_bar.view_of()) is .Ok(_)
+        assert rt.dbus_state.input_capture.enable_session("/sess/timeout") is .Ok(())
+        assert rt.dbus_state.input_capture.check_pointer_crossing(-10.0, -500.0, 5.0, -500.0) is .Some(_)
+        rt.dbus_state.input_capture.record_captured_key(30u32, true)
+        rt.dbus_state.input_capture.record_captured_button(272u32, true)
+        let _ = rt.dbus_state.ei_receivers[0].server.take_outbound()
+
+        // Provisional timeout detaches DP-2; no output.* IPC query is sent. The next
+        // periodic D-Bus poll must reconcile zones and publish the detach on its own.
+        let now_ms = 1000u64 + artery.state.outputs.PROVISIONAL_REVERT_MS
+        state.tick_housekeeping(now_ms)
+        assert state.outputs.provisional.is_empty()
+        assert state.outputs.list[1].mirror_of is .None
+        assert rt.dbus_state.input_capture.zone_set == old_zs
+        artery.runtime_dbus.poll_dbus(mut rt, mut state, now_ms)
+
+        assert rt.dbus_state.input_capture.zone_set == old_zs + 1u32
+        assert rt.dbus_state.input_capture.zones.len() == 2u64
+        assert rt.dbus_state.input_capture.zones[0].width == 1707u32 && rt.dbus_state.input_capture.zones[0].height == 960u32
+        assert rt.dbus_state.input_capture.zones[0].x == -1707i32 && rt.dbus_state.input_capture.zones[0].y == -960i32
+        assert rt.dbus_state.input_capture.zones[1].width == 1707u32 && rt.dbus_state.input_capture.zones[1].height == 960u32
+        assert rt.dbus_state.input_capture.zones[1].x == 0i32 && rt.dbus_state.input_capture.zones[1].y == 0i32
+        assert rt.dbus_state.input_capture.active is .None
+        assert rt.dbus_state.pending_ic_signals.len() == 2u64
+        assert rt.dbus_state.pending_ic_signals[0].member == "Deactivated"
+        assert rt.dbus_state.pending_ic_signals[1].member == "ZonesChanged"
+        // poll_dbus flushed the queued release frames onto the receiver client socket.
+        let rel = icz_read_ei_client_bytes(client_fd)
+        let rv = rel.view_of()
+        assert icz_ei_msg_count(rv) == 4u64
+        assert icz_ei_release_count(rv, rt.dbus_state.ei_receivers[0].server.kbd_id, vein.backend.EI_KBD_EV_KEY, 30u32) == 1u64
+        assert icz_ei_release_count(rv, rt.dbus_state.ei_receivers[0].server.btn_id, vein.backend.EI_BTN_EV_BUTTON, 272u32) == 1u64
+        assert icz_ei_opcode_count(rv, rt.dbus_state.ei_receivers[0].server.device_id, vein.backend.EI_DEV_EV_STOP_EMULATING) == 1u64
+        assert rt.dbus_state.input_capture.set_barriers("/sess/timeout", old_zs, source_bar.view_of()) is .Err(_)
+
+        // Another poll with the unchanged layout stays idempotent.
+        artery.runtime_dbus.poll_dbus(mut rt, mut state, now_ms + 16u64)
+        assert rt.dbus_state.input_capture.zone_set == old_zs + 1u32
+        assert rt.dbus_state.pending_ic_signals.len() == 2u64
+
+        let _ = artery.sys.ArterySys.fd_close(client_fd)
+        artery.runtime_dbus.cleanup_dbus_resources(mut rt.dbus_state)
+        rt.event_loop.destroy()
+        rt.display.destroy()
+    }
 }
