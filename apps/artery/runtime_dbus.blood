@@ -4584,7 +4584,7 @@ priv fn collect_monitor_pick_sources(
             label: "All monitors",
             detail: "${fb_width}x${fb_height}",
             source_type: artery.services.SOURCE_MONITOR,
-            target_name: "all-outputs",
+            target_name: artery.services.TARGET_ALL_OUTPUTS,
             view_id: 0u32,
             src_x: min_x,
             src_y: min_y,
@@ -4597,7 +4597,7 @@ priv fn collect_monitor_pick_sources(
             label: "Primary display",
             detail: "${fb_width}x${fb_height}",
             source_type: artery.services.SOURCE_MONITOR,
-            target_name: "primary",
+            target_name: artery.services.TARGET_PRIMARY,
             view_id: 0u32,
             src_x: 0i32,
             src_y: 0i32,
@@ -8967,12 +8967,104 @@ priv fn push_screencast_window_stream(
     prc == 0i32
 }
 
+/// Current geometry (in desktop coordinates) for a resolved ScreenCast frame.
+@derive(Copy, Eq)
+pub struct ScreencastFrameCapture {
+    pub width: u32
+    pub height: u32
+    pub origin_x: i32
+    pub origin_y: i32
+    pub source_id: u64
+}
+
+priv fn paused_named_monitor_decision() -> artery.services.ScreencastSourceDecision {
+    artery.services.ScreencastSourceDecision {
+        status: .Paused,
+        kind: .NamedMonitor,
+        source_id: 0u64,
+        output_index: 0u64,
+        x: 0i32,
+        y: 0i32,
+        width: 0i32,
+        height: 0i32,
+    }
+}
+
+/// Resolve a ScreenCast stream's source against the current output layout.
+/// A named monitor maps `output_name` to the currently enabled output on every
+/// frame, following moves and resizes and pausing deterministically when that
+/// output is disabled or unplugged (never substituting a different display at
+/// the old coordinates). Explicit all-outputs and virtual-primary streams keep
+/// their stored fixed rectangle.
+pub fn resolve_screencast_source(
+    outputs: [vein.desktop.Output],
+    st: artery.services.ScreencastStream,
+) -> artery.services.ScreencastSourceDecision {
+    let kind = artery.services.classify_screencast_source(st.source_type, st.output_name)
+    if kind is .NamedMonitor {
+        for oi in 0..outputs.len() {
+            if !outputs[oi].enabled || outputs[oi].name != st.output_name {
+                continue
+            }
+            let lr = outputs[oi].logical_rect()
+            if lr.width <= 0i32 || lr.height <= 0i32 {
+                continue
+            }
+            let oid = outputs[oi].id
+            return artery.services.ScreencastSourceDecision {
+                status: .Active,
+                kind: .NamedMonitor,
+                source_id: oid,
+                output_index: oi,
+                x: lr.x,
+                y: lr.y,
+                width: lr.width,
+                height: lr.height,
+            }
+        }
+        return paused_named_monitor_decision()
+    }
+    artery.services.ScreencastSourceDecision {
+        status: .Active,
+        kind,
+        source_id: 0u64,
+        output_index: 0u64,
+        x: st.src_x,
+        y: st.src_y,
+        width: st.width.to_i32(),
+        height: st.height.to_i32(),
+    }
+}
+
+/// Production resolution wrapper shared by GPU and fallback frame paths.
+/// Applies the core decision and also pauses a named monitor when the portal
+/// output table explicitly marks it disabled (including IPC `output.configure`
+/// disables that update only `state.outputs.list`).
+pub fn resolve_screencast_source_live(
+    outputs: [vein.desktop.Output],
+    state_outputs: [artery.state.outputs.OutputInfo],
+    st: artery.services.ScreencastStream,
+) -> artery.services.ScreencastSourceDecision {
+    let decision = resolve_screencast_source(outputs, st)
+    if decision.kind is .NamedMonitor && decision.status is .Active {
+        for i in 0..state_outputs.len() {
+            if state_outputs[i].name == st.output_name {
+                if !state_outputs[i].enabled {
+                    return paused_named_monitor_decision()
+                }
+                break
+            }
+        }
+    }
+    decision
+}
+
 /// Compute `(lx, ly, cw, ch)` of the visible clip inside `(ox, oy, ow, oh)`.
 /// When the source origin precedes the output origin (`rx < ox` or `ry < oy`), the
 /// off-output overhang is subtracted from the requested size so capture is neither
 /// shifted onto neighbouring pixels nor widened past the window's visible extent.
 /// Returns `0` for `cw`/`ch` (caller must skip) when nothing overlaps the output.
-priv fn screencast_output_clip(
+pub fn screencast_output_clip(
     rx: i32,
     ry: i32,
     rw: i32,
@@ -8997,6 +9089,91 @@ priv fn screencast_output_clip(
     let cw = if cw64 <= 0i64 { 0i32 } else { std.num.min(cw64, 2147483647i64).to_i32() }
     let ch = if ch64 <= 0i64 { 0i32 } else { std.num.min(ch64, 2147483647i64).to_i32() }
     (lx, ly, cw, ch)
+}
+
+/// Capture one due non-window ScreenCast stream from the already-populated
+/// desktop framebuffer into `rt.dbus_state.cast_buf`, applying the shared
+/// source-resolution decision, privacy redaction, and cursor metadata.
+/// Returns `.None` when the source is paused/lost or has no visible overlap.
+pub fn capture_screencast_fallback_frame(
+    mut rt: artery.runtime.ArteryRuntime,
+    state: artery.state.ArteryState,
+    st: artery.services.ScreencastStream,
+) -> Option<ScreencastFrameCapture> needs { artery.sys.ArterySys, artery.services.ArteryPwSys } {
+    let fw = rt.fb_width.to_i32()
+    let fh = rt.fb_height.to_i32()
+    if fw <= 0i32 || fh <= 0i32 {
+        return .None
+    }
+    let fb_row_bytes = rt.fb_width.to_u64() * 4u64
+    let fb_need = fb_row_bytes * rt.fb_height.to_u64()
+    if rt.framebuffer.len() < fb_need {
+        return .None
+    }
+    let decision = resolve_screencast_source_live(
+        rt.space.outputs.view_of(), state.outputs.list.view_of(), st,
+    )
+    if decision.status is .Paused {
+        return .None
+    }
+    let rw_eff = if decision.width > 0i32 { decision.width } else { fw }
+    let rh_eff = if decision.height > 0i32 { decision.height } else { fh }
+    let (lx, ly, copy_w_i, copy_h_i) = screencast_output_clip(
+        decision.x, decision.y, rw_eff, rh_eff, 0i32, 0i32, fw, fh
+    )
+    if copy_w_i <= 0i32 || copy_h_i <= 0i32 {
+        return .None
+    }
+    let cx = lx.to_u32()
+    let cy = ly.to_u32()
+    let copy_w = copy_w_i.to_u32()
+    let copy_h = copy_h_i.to_u32()
+
+    // Copy the resolved region into reusable cast_buf so redacting
+    // !capture_allowed windows never mutates rt.framebuffer.
+    let row_bytes = copy_w.to_u64() * 4u64
+    let out_bytes = row_bytes * copy_h.to_u64()
+    if rt.dbus_state.cast_buf.len() < out_bytes {
+        rt.dbus_state.cast_buf = std.Vec.filled(out_bytes, 0u8)
+    }
+    let src_len = rt.framebuffer.len()
+    let cx_i = cx.to_i32()
+    let cy_i = cy.to_i32()
+    // Bulk row-copy via the C blitter (fmt 1 = XRGB8888 opaque memcpy rows, no channel swap).
+    artery.sys.ArterySys.blit_surface(
+        mut rt.dbus_state.cast_buf.slice_mut(0u64, out_bytes),
+        out_bytes,
+        copy_w_i,
+        copy_h_i,
+        rt.framebuffer.view_of(),
+        src_len,
+        fw,
+        fh,
+        fb_row_bytes.to_u32(),
+        1u32,
+        0i32,
+        0i32,
+        cx_i,
+        cy_i,
+    )
+    // Redact private (!capture_allowed) windows, their subsurfaces, and their popups in the shared region.
+    if screencast_target_window_private(state, st) {
+        artery.runtime_lock_clip.fill_rect_alpha(
+            mut rt.dbus_state.cast_buf, copy_w_i, copy_h_i,
+            0i32, 0i32, copy_w_i, copy_h_i,
+            0u8, 0u8, 0u8, 255u8,
+        )
+    } else {
+        redact_private_regions_into_cast_buf(mut rt, state, cx_i, cy_i, copy_w_i, copy_h_i)
+        push_stream_cursor(rt, state, st, cx_i, cy_i, copy_w_i, copy_h_i)
+    }
+    .Some(ScreencastFrameCapture {
+        width: copy_w,
+        height: copy_h,
+        origin_x: cx_i,
+        origin_y: cy_i,
+        source_id: decision.source_id,
+    })
 }
 
 /// Push the current BGRA framebuffer to each active PipeWire ScreenCast stream,
@@ -9034,7 +9211,7 @@ pub fn push_screencast_frames(
         let can_fast = for i in 0..rt.dbus_state.pw_streams.len() {
             let st = rt.dbus_state.pw_streams[i].clone()
             if st.handle.is_null() { continue }
-            if st.output_name == "all-outputs" {
+            if st.output_name == artery.services.TARGET_ALL_OUTPUTS {
                 break false
             }
         } else {
@@ -9058,74 +9235,65 @@ pub fn push_screencast_frames(
                     }
                     continue
                 }
-                let rx_global: i32 = st.src_x
-                let ry_global: i32 = st.src_y
-                let rw_want: i32 = st.width.to_i32()
-                let rh_want: i32 = st.height.to_i32()
-                let found_oi: Option<u64> = .None
-                for oi in 0..rt.drm_outputs.len() {
-                    let o = rt.drm_outputs[oi]
-                    let ox = o.x.to_i32()
-                    let oy = o.y.to_i32()
-                    let ow = o.width.to_i32()
-                    let oh = o.height.to_i32()
-                    if st.source_type == artery.services.SOURCE_MONITOR && o.name == st.output_name {
-                        found_oi = .Some(oi)
-                        break
-                    }
-                    if rx_global >= ox && rx_global < ox + ow && ry_global >= oy && ry_global < oy + oh {
-                        found_oi = .Some(oi)
-                    }
+                let decision = resolve_screencast_source_live(
+                    rt.space.outputs.view_of(), state.outputs.list.view_of(), st,
+                )
+                if decision.status is .Paused {
+                    continue
                 }
-                if found_oi is .Some(oi) {
-                    let o = rt.drm_outputs[oi]
-                    let target_id = if o.gpu_front == 0u32 { o.vk_target_0 } else { o.vk_target_1 }
-                    let ox = o.x.to_i32()
-                    let oy = o.y.to_i32()
-                    let ow = o.width.to_i32()
-                    let oh = o.height.to_i32()
-                    let (lx, ly, cw, ch) = screencast_output_clip(rx_global, ry_global, rw_want, rh_want, ox, oy, ow, oh)
-                    if target_id != 0u64 && cw > 0i32 && ch > 0i32 {
-                        let need_b = cw.to_u64() * ch.to_u64() * 4u64
-                        if rt.dbus_state.cast_buf.len() < need_b {
-                            rt.dbus_state.cast_buf = std.Vec.filled(need_b, 0u8)
+                let plan_opt = artery.runtime_gpu_capture.plan_screencast_gpu_source(
+                    rt.drm_outputs.view_of(), decision, st,
+                )
+                let .Some(plan) = plan_opt else {
+                    continue
+                }
+                let target_id = plan.target_id
+                let lx = plan.lx
+                let ly = plan.ly
+                let cw = plan.cw
+                let ch = plan.ch
+                let origin_x = plan.origin_x
+                let origin_y = plan.origin_y
+                if target_id != 0u64 && cw > 0i32 && ch > 0i32 {
+                    let need_b = cw.to_u64() * ch.to_u64() * 4u64
+                    if rt.dbus_state.cast_buf.len() < need_b {
+                        rt.dbus_state.cast_buf = std.Vec.filled(need_b, 0u8)
+                    }
+                    let rc = vk.read_pixels_bgra_into(target_id, lx, ly, cw, ch, mut rt.dbus_state.cast_buf.slice_mut(0u64, need_b))
+                    if rc >= 0i32 {
+                        if screencast_target_window_private(state, st) {
+                            // Single-window stream of a private window: paint the whole frame black so
+                            // neither window content nor previously streamed pixels remain visible.
+                            artery.runtime_lock_clip.fill_rect_alpha(
+                                mut rt.dbus_state.cast_buf, cw, ch,
+                                0i32, 0i32, cw, ch,
+                                0u8, 0u8, 0u8, 255u8,
+                            )
+                        } else {
+                            redact_private_regions_into_cast_buf(mut rt, state, origin_x, origin_y, cw, ch)
+                            push_stream_cursor(rt, state, st, origin_x, origin_y, cw, ch)
                         }
-                        let rc = vk.read_pixels_bgra_into(target_id, lx, ly, cw, ch, mut rt.dbus_state.cast_buf.slice_mut(0u64, need_b))
-                        if rc >= 0i32 {
-                            if screencast_target_window_private(state, st) {
-                                // Single-window stream of a private window: paint the whole frame black so
-                                // neither window content nor previously streamed pixels remain visible.
-                                artery.runtime_lock_clip.fill_rect_alpha(
-                                    mut rt.dbus_state.cast_buf, cw, ch,
-                                    0i32, 0i32, cw, ch,
-                                    0u8, 0u8, 0u8, 255u8,
-                                )
-                            } else {
-                                redact_private_regions_into_cast_buf(mut rt, state, ox + lx, oy + ly, cw, ch)
-                                push_stream_cursor(rt, state, st, ox + lx, oy + ly, cw, ch)
-                            }
-                            let eff = artery.services.ScreencastStream {
-                                handle: st.handle,
-                                node_id: st.node_id,
-                                width: cw.to_u32(),
-                                height: ch.to_u32(),
-                                last_push_ns: st.last_push_ns,
-                            }
-                            let dmg: Vec<artery.services.PwDamageRaw> = [artery.services.PwDamageRaw {
-                                x: 0i32,
-                                y: 0i32,
-                                w: cw,
-                                h: ch,
-                            }]
-                            // artery_pw_video_push_shm returns 0 only when a frame was queued (1 = skipped, <0 = error).
-                            let prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
-                            if prc < 0i32 {
-                                artery.sys.log_err("screencast: push_shm failed (rc=$prc) for node ${st.node_id}")
-                            }
-                            if prc == 0i32 {
-                                st.last_push_ns = now_ns
-                                rt.dbus_state.pw_streams[i] = st
-                            }
+                        let eff = artery.services.ScreencastStream {
+                            handle: st.handle,
+                            node_id: st.node_id,
+                            width: cw.to_u32(),
+                            height: ch.to_u32(),
+                            last_push_ns: st.last_push_ns,
+                        }
+                        let dmg: Vec<artery.services.PwDamageRaw> = [artery.services.PwDamageRaw {
+                            x: 0i32,
+                            y: 0i32,
+                            w: cw,
+                            h: ch,
+                        }]
+                        // artery_pw_video_push_shm returns 0 only when a frame was queued (1 = skipped, <0 = error).
+                        let prc = eff.push_shm(rt.dbus_state.cast_buf.view_of()[0u64..need_b], cw.to_u32() * 4u32, dmg.view_of(), now_ns)
+                        if prc < 0i32 {
+                            artery.sys.log_err("screencast: push_shm failed (rc=$prc) for node ${st.node_id}")
+                        }
+                        if prc == 0i32 {
+                            st.last_push_ns = now_ns
+                            rt.dbus_state.pw_streams[i] = st
                         }
                     }
                 }
@@ -9154,14 +9322,12 @@ pub fn push_screencast_frames(
         false
     }
     let fb_ready = false
-    let fb_stride: u64 = 0u64
     if need_desktop {
         rt.capture_framebuffer(state, true)
         if rt.fb_width != 0u32 && rt.fb_height != 0u32 {
             let stride_tmp = rt.fb_width.to_u64() * 4u64
             let need = stride_tmp * rt.fb_height.to_u64()
             if rt.framebuffer.len() >= need {
-                fb_stride = stride_tmp
                 fb_ready = true
             }
         }
@@ -9186,62 +9352,16 @@ pub fn push_screencast_frames(
         if !fb_ready {
             continue
         }
-        let sx = st.src_x
-        let sy = st.src_y
-        let rw_want: i32 = st.width.to_i32()
-        let rh_want: i32 = st.height.to_i32()
-        let rw_eff = if rw_want > 0i32 { rw_want } else { rt.fb_width.to_i32() }
-        let rh_eff = if rh_want > 0i32 { rh_want } else { rt.fb_height.to_i32() }
-        let (lx, ly, copy_w_i, copy_h_i) = screencast_output_clip(sx, sy, rw_eff, rh_eff, 0i32, 0i32, rt.fb_width.to_i32(), rt.fb_height.to_i32())
-        if copy_w_i <= 0i32 || copy_h_i <= 0i32 {
+        let cap_opt = capture_screencast_fallback_frame(mut rt, state, st)
+        let .Some(cap) = cap_opt else {
             continue
         }
-        let cx = lx.to_u32()
-        let cy = ly.to_u32()
-        let copy_w = copy_w_i.to_u32()
-        let copy_h = copy_h_i.to_u32()
-
-        // Copy region into reusable cast_buf so redacting !capture_allowed windows never mutates rt.framebuffer.
-        let row_bytes = copy_w.to_u64() * 4u64
-        let out_bytes = row_bytes * copy_h.to_u64()
-        if rt.dbus_state.cast_buf.len() < out_bytes {
-            rt.dbus_state.cast_buf = std.Vec.filled(out_bytes, 0u8)
-        }
-        // Bulk row-copy via the C blitter (fmt 1 = XRGB8888 opaque memcpy rows, no channel swap).
-        let copy_w_i = copy_w.to_i32()
-        let copy_h_i = copy_h.to_i32()
-        let fb_w_i = rt.fb_width.to_i32()
-        let fb_h_i = rt.fb_height.to_i32()
-        let src_len = rt.framebuffer.len()
-        artery.sys.ArterySys.blit_surface(
-            mut rt.dbus_state.cast_buf.slice_mut(0u64, out_bytes),
-            out_bytes,
-            copy_w_i,
-            copy_h_i,
-            rt.framebuffer.view_of(),
-            src_len,
-            fb_w_i,
-            fb_h_i,
-            fb_stride.to_u32(),
-            1u32,
-            0i32,
-            0i32,
-            cx.to_i32(),
-            cy.to_i32(),
-        )
-        // Redact private (!capture_allowed) windows, their subsurfaces, and their popups in the shared region.
+        let copy_w = cap.width
+        let copy_h = cap.height
         let cw_i = copy_w.to_i32()
         let ch_i = copy_h.to_i32()
-        if screencast_target_window_private(state, st) {
-            artery.runtime_lock_clip.fill_rect_alpha(
-                mut rt.dbus_state.cast_buf, cw_i, ch_i,
-                0i32, 0i32, cw_i, ch_i,
-                0u8, 0u8, 0u8, 255u8,
-            )
-        } else {
-            redact_private_regions_into_cast_buf(mut rt, state, cx.to_i32(), cy.to_i32(), cw_i, ch_i)
-            push_stream_cursor(rt, state, st, cx.to_i32(), cy.to_i32(), cw_i, ch_i)
-        }
+        let row_bytes = copy_w.to_u64() * 4u64
+        let out_bytes = row_bytes * copy_h.to_u64()
 
         let eff = artery.services.ScreencastStream {
             handle: st.handle,
