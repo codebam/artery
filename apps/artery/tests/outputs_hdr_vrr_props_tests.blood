@@ -305,6 +305,130 @@ test "outputs_hdr_vrr OutputManager set_gamma_temp clamps and propagates" {
     assert mgr.list[1].gamma_temp == 6500.0
 }
 
+test "outputs_hdr_vrr per-output gamma state updates only named head" {
+    let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
+    mgr.list.push(ohv_output("DP-1"))
+
+    assert mgr.gamma_temp_for("HEADLESS-1") == 6500.0
+    assert mgr.gamma_temp_for("DP-1") == 6500.0
+    assert mgr.set_gamma_temp_for("HEADLESS-1", 4000.0) == .Some(4000.0)
+    assert mgr.list[0].gamma_temp == 4000.0
+    assert mgr.list[1].gamma_temp == 6500.0
+    assert mgr.gamma_temp == 6500.0
+    assert mgr.gamma_temp_for("HEADLESS-1") == 4000.0
+    assert mgr.gamma_temp_for("DP-1") == 6500.0
+
+    assert mgr.set_gamma_temp_for("DP-1", 3000.0) == .Some(3000.0)
+    assert mgr.list[0].gamma_temp == 4000.0
+    assert mgr.list[1].gamma_temp == 3000.0
+
+    // Named reset leaves the other head's temperature intact.
+    assert mgr.set_gamma_temp_for("HEADLESS-1", 6500.0) == .Some(6500.0)
+    assert mgr.list[0].gamma_temp == 6500.0
+    assert mgr.list[1].gamma_temp == 3000.0
+
+    // Per-head clamping and NaN fallback.
+    assert mgr.set_gamma_temp_for("DP-1", 99999.0) == .Some(25000.0)
+    assert mgr.list[1].gamma_temp == 25000.0
+    let nan = std.f64.from_bits(0x7ff8000000000000u64)
+    assert mgr.set_gamma_temp_for("DP-1", nan) == .Some(6500.0)
+    assert mgr.list[1].gamma_temp == 6500.0
+
+    // Unknown name mutates neither head nor manager default.
+    assert mgr.set_gamma_temp_for("NOPE", 4000.0) is .None
+    assert mgr.list[0].gamma_temp == 6500.0
+    assert mgr.list[1].gamma_temp == 6500.0
+    assert mgr.gamma_temp_for("NOPE") == 6500.0
+
+    // Whole-manager update still propagates to every head and the legacy default.
+    assert mgr.set_gamma_temp(5000.0) == 5000.0
+    assert mgr.gamma_temp == 5000.0
+    assert mgr.list[0].gamma_temp == 5000.0
+    assert mgr.list[1].gamma_temp == 5000.0
+}
+
+test "outputs_hdr_vrr gamma LUT planner produces per-head warm neutral and client tables" {
+    let empty: [u16; 0] = []
+
+    // A at 4000 K warms; B at 6500 K stays identity/bypass.
+    let warm = artery.state.outputs.plan_gamma_output(4000.0, 1.0, empty, 16i32)
+    assert warm.temp_k == 4000.0
+    assert warm.submit && !warm.bypass
+    assert warm.lut_size == 16u32
+    assert warm.lut.len() == 48u64
+    assert warm.r_gain == 1.0
+    assert warm.g_gain == 0.25 + 0.75 * (3000.0 / 5500.0)
+    assert warm.b_gain == 2100.0 / 4600.0
+    assert warm.lut[45u64] == 65535u16
+    assert warm.lut[46u64] == 43193u16
+    assert warm.lut[47u64] == 29918u16
+    assert warm.lut[45u64] > warm.lut[46u64] && warm.lut[46u64] > warm.lut[47u64]
+
+    let neutral = artery.state.outputs.plan_gamma_output(6500.0, 1.0, empty, 16i32)
+    assert neutral.temp_k == 6500.0
+    assert neutral.submit && neutral.bypass
+    assert neutral.lut_size == 0u32
+    assert neutral.lut.is_empty()
+    assert neutral.r_gain == 1.0 && neutral.g_gain == 1.0 && neutral.b_gain == 1.0
+    assert artery.state.outputs.gamma_lut_is_identity(1.0, 6500.0)
+    assert !artery.state.outputs.gamma_lut_is_identity(1.0, 4000.0)
+    assert !artery.state.outputs.gamma_lut_is_identity(0.5, 6500.0)
+
+    // Changing B to 3000 K yields a warmer ramp without altering A's 4000 K plan.
+    let b3000 = artery.state.outputs.plan_gamma_output(3000.0, 1.0, empty, 16i32)
+    assert b3000.lut_size == 16u32
+    assert b3000.lut[45u64] == 65535u16
+    assert b3000.lut[46u64] == 34256u16
+    assert b3000.lut[47u64] == 15671u16
+    assert b3000.lut[47u64] < warm.lut[47u64]
+    let a_again = artery.state.outputs.plan_gamma_output(4000.0, 1.0, empty, 16i32)
+    assert a_again.lut[46u64] == 43193u16 && a_again.lut[47u64] == 29918u16
+
+    // Reset to 6500 K returns only that head to bypass.
+    let reset = artery.state.outputs.plan_gamma_output(6500.0, 1.0, empty, 16i32)
+    assert reset.bypass && reset.lut_size == 0u32
+
+    // Cool 25000 K is non-identity at full brightness.
+    let cool = artery.state.outputs.plan_gamma_output(25000.0, 1.0, empty, 16i32)
+    assert cool.submit && !cool.bypass && cool.lut_size == 16u32
+    assert cool.lut[45u64] == 42597u16
+    assert cool.lut[46u64] == 52428u16
+    assert cool.lut[47u64] == 65535u16
+
+    // Idle dim 0.5 scales neutral ramp even at 6500 K.
+    let dimmed = artery.state.outputs.plan_gamma_output(6500.0, 0.5, empty, 16i32)
+    assert dimmed.submit && !dimmed.bypass
+    assert dimmed.lut[45u64] == 32767u16
+    assert dimmed.lut[46u64] == 32767u16
+    assert dimmed.lut[47u64] == 32767u16
+
+    // A client color table is scaled by per-head gains and idle dim, never replaced.
+    let client: Vec<u16> = [
+        0u16, 0u16, 0u16,
+        50000u16, 50000u16, 50000u16,
+        40000u16, 30000u16, 20000u16,
+        50000u16, 50000u16, 50000u16,
+    ]
+    let scaled = artery.state.outputs.plan_gamma_output(3000.0, 0.5, client.view_of(), 16i32)
+    assert scaled.submit && !scaled.bypass
+    assert scaled.lut_size == 4u32
+    assert scaled.lut.len() == 12u64
+    assert scaled.lut[0u64] == 0u16 && scaled.lut[1u64] == 0u16 && scaled.lut[2u64] == 0u16
+    assert scaled.lut[3u64] == 25000u16
+    assert scaled.lut[4u64] == 13068u16
+    assert scaled.lut[5u64] == 5978u16
+    assert scaled.lut[6u64] == 20000u16
+    assert scaled.lut[7u64] == 7841u16
+    assert scaled.lut[8u64] == 2391u16
+
+    // Neutral temperature preserves the client table as-is (identity gains).
+    let client_neutral = artery.state.outputs.plan_gamma_output(6500.0, 1.0, client.view_of(), 16i32)
+    assert client_neutral.submit && !client_neutral.bypass
+    assert client_neutral.lut_size == 4u32
+    assert client_neutral.lut[3u64] == 50000u16
+    assert client_neutral.lut[6u64] == 40000u16
+}
+
 test "outputs_hdr_vrr OutputManager enabled_count excludes mirrors and disabled" {
     let mgr = artery.state.outputs.OutputManager.new(1920u32, 1080u32)
     assert mgr.enabled_count() == 1u64

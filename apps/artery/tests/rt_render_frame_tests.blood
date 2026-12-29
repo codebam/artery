@@ -1060,70 +1060,287 @@ test "render frame apply_pending_hardware updates gamma temp and dim state" {
         std.sys.SystemFs,
     } {
         let rt = rf_mk_rt()?
-        // Synthetic DRM handle 0: all DRM FFI calls fail harmlessly (-EINVAL) while the runtime
-        // still runs the DPMS/HDR/gamma bookkeeping paths.
-        rt.drm = .Some(vein.backend.DrmDevice {
-            handle: 0u64,
-            fd: -1i32,
-        })
+        rt.drm = .Some(vein.backend.DrmDevice { handle: 0u64, fd: -1i32 })
+        rt.drm_sim.enabled = true
+        rt.drm_sim.gamma_size = 16i32
         rt.drm_outputs.push(DrmOutputSlot {
-            connector_id: 1u32,
-            crtc_id: 1u32,
-            mode_idx: 0u32,
-            x: 0u32,
-            y: 0u32,
-            width: 64u32,
-            height: 64u32,
-            refresh_mhz: 60000i32,
-            name: "DP-1",
-            dpms_on: true,
-            output_id: 1u64,
+            connector_id: 1u32, crtc_id: 11u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 64u32, height: 64u32, refresh_mhz: 60000i32,
+            name: "DP-1", dpms_on: true, output_id: 1u64,
         })
         let state = artery.state.ArteryState.new(64u32, 64u32)
+        state.outputs.list[0].name = "DP-1"
         assert rt.last_applied_dim == -1.0
-        assert rt.last_applied_gamma_temp == 6500.0
+        assert rt.drm_outputs[0].applied_gamma_temp == 6500.0
 
-        // 1000K warm request is consumed and recorded; first call also applies dim 1.0.
-        state.queue_drm_gamma_temp(1000.0)
+        // 1000K warm request is clamped, consumed and recorded; first call applies dim 1.0.
+        let got_low = match state.outputs.set_gamma_temp_for("DP-1", 500.0) {
+            .Some(v) => v
+            .None => -1.0
+        }
+        assert got_low == 1000.0
+        state.queue_drm_gamma_temp("DP-1", 500.0)
         rt.apply_pending_hardware(mut state, 1000u64)
-        assert state.pending_drm_gamma_temp is .None
-        assert rf_f64_approx(rt.last_applied_gamma_temp, 1000.0, 1e-9)
+        assert state.pending_drm_gamma.is_empty()
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 1000.0, 1e-9)
         assert rf_f64_approx(rt.last_applied_dim, 1.0, 1e-9)
+        assert rt.drm_sim.gamma_calls.len() == 1u64
+        assert rt.drm_sim.gamma_calls[0].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[0].lut[45u64] == 65535u16
+        assert rt.drm_sim.gamma_calls[0].lut[46u64] == 16383u16
+        assert rt.drm_sim.gamma_calls[0].lut[47u64] == 0u16
 
-        // 6500K neutral request.
-        state.queue_drm_gamma_temp(6500.0)
+        // Neutral 6500K at full brightness takes the hardware bypass, not a ramp.
+        let _ = state.outputs.set_gamma_temp_for("DP-1", 6500.0)
+        state.queue_drm_gamma_temp("DP-1", 6500.0)
         rt.apply_pending_hardware(mut state, 2000u64)
-        assert rf_f64_approx(rt.last_applied_gamma_temp, 6500.0, 1e-9)
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 6500.0, 1e-9)
+        assert rt.drm_sim.gamma_calls.len() == 2u64
+        assert rt.drm_sim.gamma_calls[1].lut_size == 0u32
+        assert rt.drm_sim.gamma_calls[1].lut.is_empty()
 
         // Dim ramp below 0.999 must program gains even at neutral temperature.
         state.input.idle.current_dim = 0.5
         rt.apply_pending_hardware(mut state, 3000u64)
         assert rf_f64_approx(rt.last_applied_dim, 0.5, 1e-9)
-        assert rf_f64_approx(rt.last_applied_gamma_temp, 6500.0, 1e-9)
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 6500.0, 1e-9)
+        assert rt.drm_sim.gamma_calls.len() == 3u64
+        assert rt.drm_sim.gamma_calls[2].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[2].lut[45u64] == 32767u16
+        assert rt.drm_sim.gamma_calls[2].lut[46u64] == 32767u16
+        assert rt.drm_sim.gamma_calls[2].lut[47u64] == 32767u16
         state.input.idle.current_dim = 1.0
 
-        // Out-of-range kelvin values are clamped by queue_drm_gamma_temp.
-        state.queue_drm_gamma_temp(500.0)
-        if state.pending_drm_gamma_temp is .Some(pending_k) {
-            assert rf_f64_approx(pending_k, 1000.0, 1e-9)
-        } else {
-            assert false
-        }
+        // Cool 25000K is non-identity at full brightness and programs cool gains.
+        let _ = state.outputs.set_gamma_temp_for("DP-1", 25000.0)
+        state.queue_drm_gamma_temp("DP-1", 25000.0)
         rt.apply_pending_hardware(mut state, 4000u64)
-        assert rf_f64_approx(rt.last_applied_gamma_temp, 1000.0, 1e-9)
-
-        // FIXME(runtime.blood:5886): the identity predicate is
-        //   `let identity_gains = want_dim >= 0.999 && rt.last_applied_gamma_temp >= 6499.0`
-        // which classifies every cool temperature (> 6500K) as identity at full brightness.
-        // A 25000K request therefore takes the `set_gamma_lut(crtc, empty_lut, 0)` bypass path
-        // instead of programming the cool (0.65, 0.80, 1.0) gains. The predicate should bound
-        // the temperature to neutral (e.g. `<= 6501.0`) before this test can assert a cool LUT.
-        // This test only records the state update; runtime.blood is intentionally untouched.
-        state.queue_drm_gamma_temp(25000.0)
-        rt.apply_pending_hardware(mut state, 5000u64)
-        assert state.pending_drm_gamma_temp is .None
-        assert rf_f64_approx(rt.last_applied_gamma_temp, 25000.0, 1e-9)
+        assert state.pending_drm_gamma.is_empty()
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 25000.0, 1e-9)
         assert rf_f64_approx(rt.last_applied_dim, 1.0, 1e-9)
+        assert rt.drm_sim.gamma_calls.len() == 4u64
+        assert rt.drm_sim.gamma_calls[3].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[3].lut[45u64] == 42597u16
+        assert rt.drm_sim.gamma_calls[3].lut[46u64] == 52428u16
+        assert rt.drm_sim.gamma_calls[3].lut[47u64] == 65535u16
+
+        // NaN falls back to 6500 and the repeated neutral request is idempotent.
+        let got_nan = match state.outputs.set_gamma_temp_for("DP-1", 0.0 / 0.0) {
+            .Some(v) => v
+            .None => -1.0
+        }
+        assert got_nan == 6500.0
+        state.queue_drm_gamma_temp("DP-1", 0.0 / 0.0)
+        rt.apply_pending_hardware(mut state, 5000u64)
+        assert state.pending_drm_gamma.is_empty()
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 6500.0, 1e-9)
+        assert rt.drm_sim.gamma_calls.len() == 5u64
+        assert rt.drm_sim.gamma_calls[4].lut_size == 0u32
+
+        rf_drop_rt(move rt)
+    }
+}
+
+priv fn rf_gamma_latest_call(calls: [DrmSimGammaCall], crtc: u32) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..calls.len() {
+        if calls[i].crtc_id == crtc {
+            last = .Some(i)
+        }
+    }
+    last
+}
+
+test "render frame gamma per-output LUT planning honors target head" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+    } {
+        let rt = rf_mk_rt()?
+        rt.drm = .Some(vein.backend.DrmDevice { handle: 0u64, fd: -1i32 })
+        rt.drm_sim.enabled = true
+        rt.drm_sim.gamma_size = 16i32
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 1u32, crtc_id: 11u32, mode_idx: 0u32,
+            x: 0u32, y: 0u32, width: 64u32, height: 64u32, refresh_mhz: 60000i32,
+            name: "DP-1", dpms_on: true, output_id: 1u64,
+        })
+        rt.drm_outputs.push(DrmOutputSlot {
+            connector_id: 2u32, crtc_id: 21u32, mode_idx: 0u32,
+            x: 64u32, y: 0u32, width: 64u32, height: 64u32, refresh_mhz: 60000i32,
+            name: "DP-2", dpms_on: true, output_id: 2u64,
+        })
+        let state = artery.state.ArteryState.new(64u32, 64u32)
+        state.outputs.list[0].name = "DP-1"
+        state.outputs.list.push(artery.state.outputs.OutputInfo { name: "DP-2", width: 64u32, height: 64u32, x: 64i32 })
+        let shell = artery.tests.add_mock_ipc_client(mut state, true, true)
+
+        // 1. Set A (DP-1) to 4000 K through output.gamma; B stays neutral at 6500 K.
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"name\":\"DP-1\",\"temperature\":4000}")
+        assert state.outputs.list[0].gamma_temp == 4000.0
+        assert state.outputs.list[1].gamma_temp == 6500.0
+        rt.apply_pending_hardware(mut state, 1000u64)
+        assert state.pending_drm_gamma.is_empty()
+        assert rt.drm_sim.gamma_calls.len() == 2u64
+        let a1 = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 11u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        let b1 = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 21u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        // A warms: 4000 K endpoint gain is (1.0, 0.65909, 0.45652) at ramp top.
+        assert rt.drm_sim.gamma_calls[a1].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[a1].lut[45u64] == 65535u16
+        assert rt.drm_sim.gamma_calls[a1].lut[46u64] == 43193u16
+        assert rt.drm_sim.gamma_calls[a1].lut[47u64] == 29918u16
+        assert rt.drm_sim.gamma_calls[a1].lut[45u64] > rt.drm_sim.gamma_calls[a1].lut[46u64]
+        assert rt.drm_sim.gamma_calls[a1].lut[46u64] > rt.drm_sim.gamma_calls[a1].lut[47u64]
+        // B stays neutral: no client table, identity temperature/dim -> hardware bypass.
+        assert rt.drm_sim.gamma_calls[b1].lut_size == 0u32
+        assert rt.drm_sim.gamma_calls[b1].lut.is_empty()
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 4000.0, 1e-9)
+        assert rf_f64_approx(rt.drm_outputs[1].applied_gamma_temp, 6500.0, 1e-9)
+
+        // 2. Change both heads independently before one hardware tick; neither overwrites the other.
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"name\":\"DP-1\",\"temperature\":4200}")
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"night_light\",\"name\":\"DP-2\",\"temperature\":3000}")
+        assert state.outputs.list[0].gamma_temp == 4200.0
+        assert state.outputs.list[1].gamma_temp == 3000.0
+        assert state.pending_drm_gamma.len() == 2u64
+        assert state.pending_drm_gamma[0].0 == "DP-1" && state.pending_drm_gamma[0].1 == 4200.0
+        assert state.pending_drm_gamma[1].0 == "DP-2" && state.pending_drm_gamma[1].1 == 3000.0
+        rt.drm_sim.gamma_calls = []
+        rt.apply_pending_hardware(mut state, 2000u64)
+        assert state.pending_drm_gamma.is_empty()
+        assert rt.drm_sim.gamma_calls.len() == 2u64
+        let a2 = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 11u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        let b2 = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 21u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        assert rt.drm_sim.gamma_calls[a2].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[a2].lut[45u64] == 65535u16
+        assert rt.drm_sim.gamma_calls[a2].lut[46u64] == 44980u16
+        assert rt.drm_sim.gamma_calls[a2].lut[47u64] == 32767u16
+        assert rt.drm_sim.gamma_calls[b2].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[b2].lut[45u64] == 65535u16
+        assert rt.drm_sim.gamma_calls[b2].lut[46u64] == 34256u16
+        assert rt.drm_sim.gamma_calls[b2].lut[47u64] == 15671u16
+
+        // 3. Omitting the name updates both heads.
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"night_light\",\"temperature\":5500}")
+        assert state.outputs.list[0].gamma_temp == 5500.0
+        assert state.outputs.list[1].gamma_temp == 5500.0
+        assert state.pending_drm_gamma.len() == 2u64
+        assert state.pending_drm_gamma[0].1 == 5500.0
+        assert state.pending_drm_gamma[1].1 == 5500.0
+        rt.drm_sim.gamma_calls = []
+        rt.apply_pending_hardware(mut state, 3000u64)
+        assert rt.drm_sim.gamma_calls.len() == 2u64
+        let a3 = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 11u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        let b3 = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 21u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        assert rt.drm_sim.gamma_calls[a3].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[a3].lut[46u64] == 56598u16
+        assert rt.drm_sim.gamma_calls[a3].lut[47u64] == 51288u16
+        assert rt.drm_sim.gamma_calls[b3].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[b3].lut[46u64] == 56598u16
+        assert rt.drm_sim.gamma_calls[b3].lut[47u64] == 51288u16
+
+        // 4. Named reset affects only that head; reset and client table survive sleep/wake and dim.
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"name\":\"DP-1\",\"temperature\":4000}")
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"night_light\",\"name\":\"DP-2\",\"temperature\":3000}")
+        rt.drm_sim.gamma_calls = []
+        rt.apply_pending_hardware(mut state, 4000u64)
+        assert rt.drm_sim.gamma_calls.len() == 2u64
+
+        let client_lut: Vec<u16> = [
+            0u16, 0u16, 0u16,
+            50000u16, 50000u16, 50000u16,
+            40000u16, 30000u16, 20000u16,
+            50000u16, 50000u16, 50000u16,
+        ]
+        rt.client_gamma_lut.insert(2u64, move client_lut)
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"name\":\"DP-1\",\"enabled\":false}")
+        assert state.outputs.list[0].gamma_temp == 6500.0
+        assert state.outputs.list[1].gamma_temp == 3000.0
+        rt.drm_sim.gamma_calls = []
+        rt.apply_pending_hardware(mut state, 5000u64)
+        // Only A (reset to neutral) is reprogrammed; B's warm request and table are untouched.
+        assert rt.drm_sim.gamma_calls.len() == 1u64
+        let a4 = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 11u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        assert rt.drm_sim.gamma_calls[a4].lut_size == 0u32
+        assert rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 21u32) is .None
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 6500.0, 1e-9)
+        assert rf_f64_approx(rt.drm_outputs[1].applied_gamma_temp, 3000.0, 1e-9)
+
+        // Sleep/wake: DPMS off then on with idle dim 0.5 reapplies per-head temps.
+        state.input.idle.current_dim = 0.5
+        rt.drm_sim.gamma_calls = []
+        state.lock_power.outputs_blanked = true
+        rt.apply_pending_hardware(mut state, 6000u64)
+        assert !rt.drm_outputs[0].dpms_on && !rt.drm_outputs[1].dpms_on
+        assert rt.drm_sim.gamma_calls.is_empty()
+        state.lock_power.outputs_blanked = false
+        rt.apply_pending_hardware(mut state, 7000u64)
+        assert rt.drm_outputs[0].dpms_on && rt.drm_outputs[1].dpms_on
+        assert rt.drm_sim.gamma_calls.len() == 2u64
+        let aw = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 11u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        let bw = match rf_gamma_latest_call(rt.drm_sim.gamma_calls.view_of(), 21u32) {
+            .Some(i) => i
+            .None => { assert false; 0u64 }
+        }
+        // A's named reset survived wake: neutral ramp * 0.5 dim, not warm.
+        assert rt.drm_sim.gamma_calls[aw].lut_size == 16u32
+        assert rt.drm_sim.gamma_calls[aw].lut[45u64] == 32767u16
+        assert rt.drm_sim.gamma_calls[aw].lut[46u64] == 32767u16
+        assert rt.drm_sim.gamma_calls[aw].lut[47u64] == 32767u16
+        // B's warm request survives wake and the client color table is scaled by gains*dim.
+        assert rt.drm_sim.gamma_calls[bw].lut_size == 4u32
+        assert rt.drm_sim.gamma_calls[bw].lut.len() == 12u64
+        assert rt.drm_sim.gamma_calls[bw].lut[0u64] == 0u16
+        assert rt.drm_sim.gamma_calls[bw].lut[1u64] == 0u16
+        assert rt.drm_sim.gamma_calls[bw].lut[2u64] == 0u16
+        assert rt.drm_sim.gamma_calls[bw].lut[3u64] == 25000u16
+        assert rt.drm_sim.gamma_calls[bw].lut[4u64] == 13068u16
+        assert rt.drm_sim.gamma_calls[bw].lut[5u64] == 5978u16
+        assert rt.drm_sim.gamma_calls[bw].lut[6u64] == 20000u16
+        assert rt.drm_sim.gamma_calls[bw].lut[7u64] == 7841u16
+        assert rt.drm_sim.gamma_calls[bw].lut[8u64] == 2391u16
+        assert rf_f64_approx(rt.drm_outputs[0].applied_gamma_temp, 6500.0, 1e-9)
+        assert rf_f64_approx(rt.drm_outputs[1].applied_gamma_temp, 3000.0, 1e-9)
+
+        // 5. Unknown name changes neither stored temperature nor either submitted table.
+        rt.drm_sim.gamma_calls = []
+        artery.tests.dispatch_json(mut state, shell, "{\"type\":\"output.gamma\",\"name\":\"NOPE\",\"temperature\":1000}")
+        let errs = artery.tests.take_client_lines(mut state, shell)
+        assert errs.len() == 1
+        assert errs[0].contains("output.gamma: no such output NOPE")
+        assert state.outputs.list[0].gamma_temp == 6500.0
+        assert state.outputs.list[1].gamma_temp == 3000.0
+        rt.apply_pending_hardware(mut state, 8000u64)
+        assert rt.drm_sim.gamma_calls.is_empty()
 
         rf_drop_rt(move rt)
     }
