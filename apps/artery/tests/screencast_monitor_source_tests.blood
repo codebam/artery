@@ -147,6 +147,9 @@ priv fn sms_gpu_target_pixel(target_id: u64, x: i32, y: i32, w: i32, h: i32) -> 
     if target_id == 203u64 {
         return (0u8, 255u8, 0u8, 255u8)
     }
+    if target_id == 204u64 {
+        return (0u8, 255u8, 255u8, 255u8)
+    }
     (0u8, 0u8, 0u8, 0u8)
 }
 
@@ -538,6 +541,164 @@ test "screencast monitor source fallback crops followed monitor pixels and pause
         let (cbp, cgp, crp, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_primary.width, 190i32, 10i32)
         assert cbp == 40u8 && cgp == 50u8 && crp == 60u8
 
+        sms_drop_rt(move rt)
+    }
+}
+
+test "screencast monitor source pauses when shared monitor becomes a mirror sink" {
+    let st_a = sms_stream(artery.services.SOURCE_MONITOR, "DP-1", 0i32, 0i32, 200u32, 100u32)
+    let st_b = sms_stream(artery.services.SOURCE_MONITOR, "DP-2", 200i32, 0i32, 160u32, 80u32)
+    let outs: Vec<vein.desktop.Output> = []
+    outs.push(move sms_output(11u64, "DP-1", 200i32, 100i32, 0i32, 0i32))
+    outs.push(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+    let drm: Vec<artery.runtime.DrmOutputSlot> = []
+    drm.push(sms_drm_slot(11u64, "DP-1", 0u32, 0u32, 200u32, 100u32, 201u64))
+    drm.push(sms_drm_slot(22u64, "DP-2", 200u32, 0u32, 160u32, 80u32, 202u64))
+    let infos_share: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 200u32, height: 100u32, x: 0i32, y: 0i32, enabled: true,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: 160u32, height: 80u32, x: 200i32, y: 0i32, enabled: true,
+        },
+    ]
+    // Before mirroring, sharing DP-2 captures DP-2's own blue target.
+    let d_b0 = artery.runtime_dbus.resolve_screencast_source_live(outs.view_of(), infos_share.view_of(), st_b)
+    assert d_b0.status is .Active && d_b0.source_id == 22u64
+    let .Some(p_b0) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm.view_of(), d_b0, st_b) else {
+        assert false
+        return
+    }
+    assert p_b0.target_id == 202u64
+    let (bb0, gb0, rb0, _) = sms_gpu_target_pixel(p_b0.target_id, p_b0.lx + 6i32, p_b0.ly + 6i32, p_b0.cw, p_b0.ch)
+    assert bb0 == 255u8 && gb0 == 0u8 && rb0 == 0u8
+
+    // Mirror DP-2 from DP-1: DP-2 still appears enabled in rt.space.outputs,
+    // but it is now a mirror sink and owns no independent desktop.
+    let infos_mirror: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 200u32, height: 100u32, x: 0i32, y: 0i32, enabled: true,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: 160u32, height: 80u32, x: 200i32, y: 0i32, enabled: true,
+            mirror_of: .Some("DP-1"),
+        },
+    ]
+    let d_b_mirror = artery.runtime_dbus.resolve_screencast_source_live(outs.view_of(), infos_mirror.view_of(), st_b)
+    assert d_b_mirror.status is .Paused
+    assert d_b_mirror.kind is .NamedMonitor && d_b_mirror.source_id == 0u64
+    assert artery.runtime_gpu_capture.plan_screencast_gpu_source(drm.view_of(), d_b_mirror, st_b) is .None
+    // Explicit DP-1 stream keeps flowing to DP-1's own red target throughout.
+    let d_a_mirror = artery.runtime_dbus.resolve_screencast_source_live(outs.view_of(), infos_mirror.view_of(), st_a)
+    assert d_a_mirror.status is .Active && d_a_mirror.source_id == 11u64
+    let .Some(p_a_mirror) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm.view_of(), d_a_mirror, st_a) else {
+        assert false
+        return
+    }
+    assert p_a_mirror.target_id == 201u64
+    let (ba1, ga1, ra1, _) = sms_gpu_target_pixel(p_a_mirror.target_id, p_a_mirror.lx + 8i32, p_a_mirror.ly + 8i32, p_a_mirror.cw, p_a_mirror.ch)
+    assert ba1 == 0u8 && ga1 == 0u8 && ra1 == 255u8
+
+    // Detach DP-2 and repaint its scanout target with a fresh yellow pattern.
+    let infos_detached: Vec<artery.state.outputs.OutputInfo> = [
+        artery.state.outputs.OutputInfo {
+            name: "DP-1", width: 200u32, height: 100u32, x: 0i32, y: 0i32, enabled: true,
+        },
+        artery.state.outputs.OutputInfo {
+            name: "DP-2", width: 160u32, height: 80u32, x: 200i32, y: 0i32, enabled: true,
+        },
+    ]
+    let drm_fresh: Vec<artery.runtime.DrmOutputSlot> = []
+    drm_fresh.push(sms_drm_slot(11u64, "DP-1", 0u32, 0u32, 200u32, 100u32, 201u64))
+    drm_fresh.push(sms_drm_slot(22u64, "DP-2", 200u32, 0u32, 160u32, 80u32, 204u64))
+    let d_b_resume = artery.runtime_dbus.resolve_screencast_source_live(outs.view_of(), infos_detached.view_of(), st_b)
+    assert d_b_resume.status is .Active && d_b_resume.source_id == 22u64
+    let .Some(p_b_resume) = artery.runtime_gpu_capture.plan_screencast_gpu_source(drm_fresh.view_of(), d_b_resume, st_b) else {
+        assert false
+        return
+    }
+    assert p_b_resume.target_id == 204u64
+    let (bb2, gb2, rb2, _) = sms_gpu_target_pixel(p_b_resume.target_id, p_b_resume.lx + 6i32, p_b_resume.ly + 6i32, p_b_resume.cw, p_b_resume.ch)
+    assert bb2 == 0u8 && gb2 == 255u8 && rb2 == 255u8
+    let d_a_resume = artery.runtime_dbus.resolve_screencast_source_live(outs.view_of(), infos_detached.view_of(), st_a)
+    assert d_a_resume.status is .Active && d_a_resume.source_id == 11u64
+}
+
+test "screencast monitor source fallback pauses mirrored sink and resumes after detach" {
+    provide {
+        vein.VeinSys,
+        vein.loop.VeinLoopSys,
+        vein.backend.VeinBackendSys,
+        artery.sys.ArterySys,
+        artery_dbus.ArteryDbusSys,
+        artery.services.ArteryPwSys,
+    } {
+        let rt = sms_new_rt(360u32, 160u32)?
+        let state = artery.state.ArteryState.new(360u32, 160u32)
+        let st_a = sms_stream(artery.services.SOURCE_MONITOR, "DP-1", 0i32, 0i32, 200u32, 100u32)
+        let st_b = sms_stream(artery.services.SOURCE_MONITOR, "DP-2", 200i32, 0i32, 160u32, 80u32)
+        rt.space.add_output(move sms_output(11u64, "DP-1", 200i32, 100i32, 0i32, 0i32))
+        rt.space.add_output(move sms_output(22u64, "DP-2", 160i32, 80i32, 200i32, 0i32))
+        state.outputs.list = [
+            artery.state.outputs.OutputInfo {
+                name: "DP-1", width: 200u32, height: 100u32, x: 0i32, y: 0i32,
+                enabled: true, active: true, primary: true,
+            },
+            artery.state.outputs.OutputInfo {
+                name: "DP-2", width: 160u32, height: 80u32, x: 200i32, y: 0i32, enabled: true,
+            },
+        ]
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 200i32, 100i32, 0u8, 0u8, 255u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 200i32, 0i32, 160i32, 80i32, 255u8, 0u8, 0u8)
+        let .Some(c_b0) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_b) else {
+            assert false
+            return
+        }
+        assert c_b0.source_id == 22u64 && c_b0.width == 160u32 && c_b0.height == 80u32
+        let (cb0, cg0, cr0, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_b0.width, 5i32, 5i32)
+        assert cb0 == 255u8 && cg0 == 0u8 && cr0 == 0u8
+
+        // DP-2 becomes a mirror sink of DP-1. DP-1's mirrored desktop now fills
+        // the framebuffer (including DP-2's old coordinates), but sharing DP-2
+        // must pause instead of following the mirror or cropping old coords.
+        state.outputs.list[1].mirror_of = .Some("DP-1")
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 360i32, 160i32, 0u8, 0u8, 255u8)
+        rt.dbus_state.cast_buf = std.Vec.filled(64u64, 0x7cu8)
+        assert artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_b) is .None
+        assert rt.dbus_state.cast_buf.len() == 64u64 && rt.dbus_state.cast_buf[0] == 0x7cu8
+        // Explicit DP-1 stream still receives DP-1's own red pixels.
+        let .Some(c_a_mirror) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_a) else {
+            assert false
+            return
+        }
+        assert c_a_mirror.source_id == 11u64 && c_a_mirror.width == 200u32 && c_a_mirror.height == 100u32
+        assert c_a_mirror.origin_x == 0i32 && c_a_mirror.origin_y == 0i32
+        let (ba1, ga1, ra1, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_a_mirror.width, 10i32, 10i32)
+        assert ba1 == 0u8 && ga1 == 0u8 && ra1 == 255u8
+
+        // Detach DP-2 and paint a fresh green pattern on DP-2's desktop; the
+        // resumed stream must show those new pixels, not a cached mirror frame.
+        state.outputs.list[1].mirror_of = .None
+        rt.framebuffer = std.Vec.filled(360u64 * 160u64 * 4u64, 0u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 0i32, 0i32, 200i32, 100i32, 0u8, 0u8, 255u8)
+        sms_fill_rect(mut rt.framebuffer, 360i32, 160i32, 200i32, 0i32, 160i32, 80i32, 0u8, 255u8, 0u8)
+        let .Some(c_b_resume) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_b) else {
+            assert false
+            return
+        }
+        assert c_b_resume.source_id == 22u64 && c_b_resume.width == 160u32 && c_b_resume.height == 80u32
+        assert c_b_resume.origin_x == 200i32 && c_b_resume.origin_y == 0i32
+        let (cb2, cg2, cr2, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_b_resume.width, 5i32, 5i32)
+        assert cb2 == 0u8 && cg2 == 255u8 && cr2 == 0u8
+        let .Some(c_a_resume) = artery.runtime_dbus.capture_screencast_fallback_frame(mut rt, state, st_a) else {
+            assert false
+            return
+        }
+        assert c_a_resume.source_id == 11u64
+        let (ba2, ga2, ra2, _) = sms_pixel(rt.dbus_state.cast_buf.view_of(), c_a_resume.width, 10i32, 10i32)
+        assert ba2 == 0u8 && ga2 == 0u8 && ra2 == 255u8
         sms_drop_rt(move rt)
     }
 }
