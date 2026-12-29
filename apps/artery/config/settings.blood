@@ -12,6 +12,7 @@ pub struct SettingsOverlay {
     pub wallpaper_mode: Option<str> = .None
     pub cursor_theme: Option<str> = .None
     pub cursor_size: Option<u32> = .None
+    pub cursor_hide_after_ms: Option<u64> = .None
     pub corner_radius: Option<i32> = .None
     pub lid_action: Option<str> = .None
     pub kb_layout: Option<str> = .None
@@ -24,6 +25,8 @@ pub struct SettingsOverlay {
     pub motion_enabled: Option<bool> = .None
     pub motion_duration_ms: Option<f64> = .None
 }
+
+priv const MAX_IDLE_SECS_U64: u64 = 18446744073709551
 
 priv fn opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
     let f = cur.field(key) catch { std.json.Bad { .. } => return .None }
@@ -94,6 +97,19 @@ pub fn parse_overlay(json_text: str) -> Result<SettingsOverlay, str> {
     if opt_u64(root, "cursor_size") is .Some(cs) {
         if cs >= 1 && cs <= 0xFFFF_FFFFu64 { ov.cursor_size = .Some(cs.to_u32()) }
     }
+    ov.cursor_hide_after_ms = opt_u64(root, "cursor_hide_after_ms")
+    if (try { Option<std.json.Cursor>.Some(root.field("cursor")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(cur_obj) {
+        if opt_str(cur_obj, "theme") is .Some(ct) { ov.cursor_theme = .Some(ct) }
+        if opt_u64(cur_obj, "size") is .Some(cs) {
+            if cs >= 1 && cs <= 0xFFFF_FFFFu64 { ov.cursor_size = .Some(cs.to_u32()) }
+        }
+        if opt_u64(cur_obj, "hide_after_ms") is .Some(chm) { ov.cursor_hide_after_ms = .Some(chm) }
+    }
+    if (try { Option<std.json.Cursor>.Some(root.field("border")?) } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(bd) {
+        if opt_i64(bd, "radius") is .Some(cr) {
+            if cr >= 0 && cr <= 2147483647i64 { ov.corner_radius = .Some(cr.to_i32()) }
+        }
+    }
     if opt_i64(root, "corner_radius") is .Some(cr) {
         if cr >= 0 && cr <= 2147483647i64 { ov.corner_radius = .Some(cr.to_i32()) }
     }
@@ -144,6 +160,7 @@ pub fn apply_overlay(mut cfg: artery.config.ConfigFile, ov: SettingsOverlay) {
     }
     if ov.cursor_theme is .Some(v) { cfg.cursor_theme = .Some(v.clone()) }
     if ov.cursor_size is .Some(v) { cfg.cursor_size = .Some(v) }
+    if ov.cursor_hide_after_ms is .Some(v) { cfg.cursor_hide_after_ms = .Some(v) }
     if ov.corner_radius is .Some(v) { cfg.corner_radius = .Some(v) }
     if ov.lid_action is .Some(v) {
         if valid_lid_action(v) { cfg.lid_action = .Some(v.clone()) }
@@ -161,6 +178,344 @@ pub fn apply_overlay(mut cfg: artery.config.ConfigFile, ov: SettingsOverlay) {
             cfg.motion.duration_ms = .Some(v)
         }
     }
+}
+
+/// Strictly validate a runtime `settings.apply` patch object. Unlike
+/// `parse_overlay` (which tolerates unknown keys, wrong-typed values and
+/// out-of-range numbers for forward-compatible on-disk overlays), every
+/// present field must match the supported `SettingsOverlay` shape so the
+/// caller can refuse the whole patch without partially mutating live state.
+pub fn parse_overlay_strict(json_text: str) -> Result<SettingsOverlay, str> {
+    if json_text.len() > artery.config.MAX_CONFIG_VALUE_BYTES {
+        return .Err("settings overlay exceeds maximum size of ${artery.config.MAX_CONFIG_VALUE_BYTES} bytes")
+    }
+    let raw = std.bytes.of_str(json_text)
+    let stream = std.json.Cursor.new(raw.view_of())
+    match (stream.kind() catch { std.json.Bad { .. } => return .Err("malformed settings overlay JSON") }) {
+        .Object => {}
+        _ => return .Err("settings overlay JSON root must be an object"),
+    }
+    {
+        let first = try { stream.next_doc()? } catch {
+            std.json.Bad { .. } => return .Err("malformed settings overlay JSON")
+        }
+        if first is .None {
+            return .Err("settings overlay JSON must not be empty")
+        }
+    }
+    if !stream.at_end() {
+        return .Err("unexpected trailing data after settings overlay object")
+    }
+    let root = std.json.Cursor.new(raw.view_of())
+    let ov: SettingsOverlay = SettingsOverlay {}
+    let nested_cursor: SettingsOverlay = SettingsOverlay {}
+    let has_nested_cursor = false
+    let border_radius: Option<i32> = .None
+    let seen: Set<str> = Set.new()
+    loop {
+        match (root.next_field() catch { std.json.Bad { .. } => return .Err("malformed settings overlay JSON") }) {
+            .Some(f) => {
+                let key = match (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) {
+                    .Some(k) => k
+                    .None => return .Err("malformed settings overlay field name"),
+                }
+                if seen.contains(key) {
+                    return .Err("duplicate settings overlay field '$key'")
+                }
+                let _ = seen.insert(key.clone())
+                match key {
+                    "layout" => ov.layout = .Some(strict_str_value(f.value, "layout")?),
+                    "adaptive_sync" => ov.adaptive_sync = .Some(strict_bool_value(f.value, "adaptive_sync")?),
+                    "cm_auto_hdr" => ov.cm_auto_hdr = .Some(strict_bool_value(f.value, "cm_auto_hdr")?),
+                    "enable_anr_dialog" => ov.enable_anr_dialog = .Some(strict_bool_value(f.value, "enable_anr_dialog")?),
+                    "wallpaper" => ov.wallpaper = .Some(strict_str_value(f.value, "wallpaper")?),
+                    "wallpaper_mode" => {
+                        let m = strict_str_value(f.value, "wallpaper_mode")?
+                        if !valid_wallpaper_mode(m) {
+                            return .Err("wallpaper_mode: unknown mode: $m")
+                        }
+                        ov.wallpaper_mode = .Some(m)
+                    }
+                    "cursor_theme" => ov.cursor_theme = .Some(strict_str_value(f.value, "cursor_theme")?),
+                    "cursor_size" => {
+                        let cs = strict_u64_value(f.value, "cursor_size", 1u64, 0xFFFF_FFFFu64)?
+                        ov.cursor_size = .Some(cs.to_u32())
+                    }
+                    "cursor_hide_after_ms" => {
+                        ov.cursor_hide_after_ms = .Some(strict_u64_value(f.value, "cursor_hide_after_ms", 0u64, std.u64.MAX)?)
+                    }
+                    "corner_radius" => {
+                        let cr = strict_i64_value(f.value, "corner_radius", 0i64, 2147483647i64)?
+                        ov.corner_radius = .Some(cr.to_i32())
+                    }
+                    "lid_action" => {
+                        let la = strict_str_value(f.value, "lid_action")?
+                        if !valid_lid_action(la) {
+                            return .Err("lid_action: unknown action: $la")
+                        }
+                        ov.lid_action = .Some(la)
+                    }
+                    "cursor" => {
+                        let _ = parse_strict_cursor_block(mut nested_cursor, f.value)?
+                        has_nested_cursor = true
+                    }
+                    "border" => {
+                        border_radius = parse_strict_border_block(f.value)?
+                    }
+                    "keyboard" => {
+                        let _ = parse_strict_keyboard_block(mut ov, f.value)?
+                    }
+                    "idle" => {
+                        let _ = parse_strict_idle_block(mut ov, f.value)?
+                    }
+                    "motion" => {
+                        let _ = parse_strict_motion_block(mut ov, f.value)?
+                    }
+                    _ => return .Err("unsupported settings overlay field '$key'"),
+                }
+            }
+            .None => break,
+        }
+    }
+    if has_nested_cursor {
+        if nested_cursor.cursor_theme is .Some(v) { ov.cursor_theme = .Some(v.clone()) }
+        if nested_cursor.cursor_size is .Some(v) { ov.cursor_size = .Some(v) }
+        if nested_cursor.cursor_hide_after_ms is .Some(v) { ov.cursor_hide_after_ms = .Some(v) }
+    }
+    if ov.corner_radius is .None && border_radius is .Some(v) {
+        ov.corner_radius = .Some(v)
+    }
+    .Ok(ov)
+}
+
+priv fn strict_str_value(f: std.json.Cursor, path: str) -> Result<str, str> {
+    let kind = f.kind() catch { std.json.Bad { .. } => return .Err("$path: malformed JSON value") }
+    if kind != .Str {
+        return .Err("$path: expected string")
+    }
+    let s = f.as_str() catch { std.json.Bad { .. } => return .Err("$path: expected string") }
+    if !artery.config.valid_xkb_string(s) {
+        return .Err("$path: string must not contain control bytes")
+    }
+    .Ok(s.clone())
+}
+
+priv fn strict_bool_value(f: std.json.Cursor, path: str) -> Result<bool, str> {
+    let kind = f.kind() catch { std.json.Bad { .. } => return .Err("$path: malformed JSON value") }
+    if kind != .Bool {
+        return .Err("$path: expected boolean")
+    }
+    let b = f.as_bool() catch { std.json.Bad { .. } => return .Err("$path: expected boolean") }
+    .Ok(b)
+}
+
+priv fn strict_u64_value(f: std.json.Cursor, path: str, lo: u64, hi: u64) -> Result<u64, str> {
+    let kind = f.kind() catch { std.json.Bad { .. } => return .Err("$path: malformed JSON value") }
+    if kind != .Number {
+        return .Err("$path: expected integer in $lo..=$hi")
+    }
+    let v = f.as_u64() catch { std.json.Bad { .. } => return .Err("$path: expected integer in $lo..=$hi") }
+    if v < lo || v > hi {
+        return .Err("$path: must be in $lo..=$hi")
+    }
+    .Ok(v)
+}
+
+priv fn strict_i64_value(f: std.json.Cursor, path: str, lo: i64, hi: i64) -> Result<i64, str> {
+    let kind = f.kind() catch { std.json.Bad { .. } => return .Err("$path: malformed JSON value") }
+    if kind != .Number {
+        return .Err("$path: expected integer in $lo..=$hi")
+    }
+    let v = f.as_i64() catch { std.json.Bad { .. } => return .Err("$path: expected integer in $lo..=$hi") }
+    if v < lo || v > hi {
+        return .Err("$path: must be in $lo..=$hi")
+    }
+    .Ok(v)
+}
+
+priv fn strict_f64_nonneg_value(f: std.json.Cursor, path: str) -> Result<f64, str> {
+    let kind = f.kind() catch { std.json.Bad { .. } => return .Err("$path: malformed JSON value") }
+    if kind != .Number {
+        return .Err("$path: expected a finite non-negative number")
+    }
+    let v = f.as_f64() catch { std.json.Bad { .. } => return .Err("$path: expected a finite non-negative number") }
+    if v.is_nan() || v.is_infinite() || v < 0.0 {
+        return .Err("$path: must be a finite non-negative number")
+    }
+    .Ok(v)
+}
+
+priv fn parse_strict_cursor_block(mut ov: SettingsOverlay, cur: std.json.Cursor) -> Result<bool, str> {
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("cursor: malformed JSON value") }
+    if kind != .Object {
+        return .Err("cursor: expected object")
+    }
+    let obj = cur
+    let seen: Set<str> = Set.new()
+    loop {
+        match (obj.next_field() catch { std.json.Bad { .. } => return .Err("cursor: malformed JSON") }) {
+            .Some(f) => {
+                let key = match (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) {
+                    .Some(k) => k
+                    .None => return .Err("cursor: malformed field name"),
+                }
+                if seen.contains(key) { return .Err("cursor.$key: duplicate field") }
+                let _ = seen.insert(key.clone())
+                match key {
+                    "theme" => ov.cursor_theme = .Some(strict_str_value(f.value, "cursor.theme")?),
+                    "size" => {
+                        let sz = strict_u64_value(f.value, "cursor.size", 1u64, 0xFFFF_FFFFu64)?
+                        ov.cursor_size = .Some(sz.to_u32())
+                    }
+                    "hide_after_ms" => {
+                        ov.cursor_hide_after_ms = .Some(strict_u64_value(f.value, "cursor.hide_after_ms", 0u64, std.u64.MAX)?)
+                    }
+                    _ => return .Err("cursor.$key: unsupported field"),
+                }
+            }
+            .None => break,
+        }
+    }
+    .Ok(true)
+}
+
+priv fn parse_strict_border_block(cur: std.json.Cursor) -> Result<Option<i32>, str> {
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("border: malformed JSON value") }
+    if kind != .Object {
+        return .Err("border: expected object")
+    }
+    let obj = cur
+    let seen: Set<str> = Set.new()
+    let radius: Option<i32> = .None
+    loop {
+        match (obj.next_field() catch { std.json.Bad { .. } => return .Err("border: malformed JSON") }) {
+            .Some(f) => {
+                let key = match (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) {
+                    .Some(k) => k
+                    .None => return .Err("border: malformed field name"),
+                }
+                if seen.contains(key) { return .Err("border.$key: duplicate field") }
+                let _ = seen.insert(key.clone())
+                match key {
+                    "radius" => {
+                        let cr = strict_i64_value(f.value, "border.radius", 0i64, 2147483647i64)?
+                        radius = .Some(cr.to_i32())
+                    }
+                    _ => return .Err("border.$key: unsupported field"),
+                }
+            }
+            .None => break,
+        }
+    }
+    .Ok(radius)
+}
+
+priv fn parse_strict_keyboard_block(mut ov: SettingsOverlay, cur: std.json.Cursor) -> Result<bool, str> {
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("keyboard: malformed JSON value") }
+    if kind != .Object {
+        return .Err("keyboard: expected object")
+    }
+    let obj = cur
+    let seen: Set<str> = Set.new()
+    loop {
+        match (obj.next_field() catch { std.json.Bad { .. } => return .Err("keyboard: malformed JSON") }) {
+            .Some(f) => {
+                let key = match (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) {
+                    .Some(k) => k
+                    .None => return .Err("keyboard: malformed field name"),
+                }
+                if seen.contains(key) { return .Err("keyboard.$key: duplicate field") }
+                let _ = seen.insert(key.clone())
+                match key {
+                    "layout" => ov.kb_layout = .Some(strict_str_value(f.value, "keyboard.layout")?),
+                    "variant" => ov.kb_variant = .Some(strict_str_value(f.value, "keyboard.variant")?),
+                    "repeat_rate" => {
+                        let rr = strict_i64_value(f.value, "keyboard.repeat_rate", 1i64, 2147483647i64)?
+                        ov.kb_repeat_rate = .Some(rr.to_i32())
+                    }
+                    "repeat_delay" => {
+                        let rd = strict_i64_value(f.value, "keyboard.repeat_delay", 1i64, 2147483647i64)?
+                        ov.kb_repeat_delay = .Some(rd.to_i32())
+                    }
+                    _ => return .Err("keyboard.$key: unsupported field"),
+                }
+            }
+            .None => break,
+        }
+    }
+    .Ok(true)
+}
+
+priv fn parse_strict_idle_block(mut ov: SettingsOverlay, cur: std.json.Cursor) -> Result<bool, str> {
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("idle: malformed JSON value") }
+    if kind != .Object {
+        return .Err("idle: expected object")
+    }
+    let obj = cur
+    let seen: Set<str> = Set.new()
+    loop {
+        match (obj.next_field() catch { std.json.Bad { .. } => return .Err("idle: malformed JSON") }) {
+            .Some(f) => {
+                let key = match (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) {
+                    .Some(k) => k
+                    .None => return .Err("idle: malformed field name"),
+                }
+                if seen.contains(key) { return .Err("idle.$key: duplicate field") }
+                let _ = seen.insert(key.clone())
+                let path = "idle.$key"
+                match key {
+                    "blank_after" => {
+                        ov.idle_blank_after = .Some(strict_u64_value(f.value, path, 0u64, MAX_IDLE_SECS_U64)?)
+                    }
+                    "lock_after" => {
+                        ov.idle_lock_after = .Some(strict_u64_value(f.value, path, 0u64, MAX_IDLE_SECS_U64)?)
+                    }
+                    "lock_delay" => {
+                        ov.idle_lock_delay = .Some(strict_u64_value(f.value, path, 0u64, MAX_IDLE_SECS_U64)?)
+                    }
+                    _ => return .Err("idle.$key: unsupported field"),
+                }
+            }
+            .None => break,
+        }
+    }
+    .Ok(true)
+}
+
+priv fn parse_strict_motion_block(mut ov: SettingsOverlay, cur: std.json.Cursor) -> Result<bool, str> {
+    let kind = cur.kind() catch { std.json.Bad { .. } => return .Err("motion: malformed JSON value") }
+    if kind != .Object {
+        return .Err("motion: expected object")
+    }
+    let obj = cur
+    let seen: Set<str> = Set.new()
+    let modern_duration: Option<f64> = .None
+    let legacy_duration: Option<f64> = .None
+    loop {
+        match (obj.next_field() catch { std.json.Bad { .. } => return .Err("motion: malformed JSON") }) {
+            .Some(f) => {
+                let key = match (try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }) {
+                    .Some(k) => k
+                    .None => return .Err("motion: malformed field name"),
+                }
+                if seen.contains(key) { return .Err("motion.$key: duplicate field") }
+                let _ = seen.insert(key.clone())
+                match key {
+                    "enabled" => ov.motion_enabled = .Some(strict_bool_value(f.value, "motion.enabled")?),
+                    "duration_ms" => modern_duration = .Some(strict_f64_nonneg_value(f.value, "motion.duration_ms")?),
+                    "duration" => legacy_duration = .Some(strict_f64_nonneg_value(f.value, "motion.duration")?),
+                    _ => return .Err("motion.$key: unsupported field"),
+                }
+            }
+            .None => break,
+        }
+    }
+    if modern_duration is .Some(v) {
+        ov.motion_duration_ms = .Some(v)
+    } else if legacy_duration is .Some(v) {
+        ov.motion_duration_ms = .Some(v)
+    }
+    .Ok(true)
 }
 
 test "parse_overlay rejects malformed syntax and non-object roots" {

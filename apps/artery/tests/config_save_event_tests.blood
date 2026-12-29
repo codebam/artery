@@ -146,6 +146,295 @@ test "config save persists full runtime settings and reports ok" {
     }
 }
 
+test "settings.apply patches live state and config query atomically and survives save reload" {
+    provide { artery.sys.ArterySys, std.sys.SystemFs } {
+        let dir = create_runtime_dir("settingsapply")
+        let .Ok(rt) = dir else { assert false; return }
+        let cfg_path = std.path.join(rt.path, "config.json")
+        let settings_path = std.path.join(rt.path, "settings.json")
+        let bootstrap = r##"{"layout":"tiling","terminal":"foot","binds_override":{"Mod4+Shift+Return":"exec foot"},"outputs":{"HEADLESS-1":{"vrr":"always","scale":1.5}},"corner_radius":5,"gaps":{"inner":7,"outer":3,"smart":true},"cursor_theme":"OldTop","cursor":{"theme":"Adwaita","size":24,"hide_after_ms":900},"idle":{"lock_command":"swaylock -f"},"keyboard":{"layout":"us","variant":"intl"},"motion":{"enabled":true,"duration_ms":200.0},"adaptive_sync":true,"cm_auto_hdr":false,"lid_action":"lock"}"##
+        std.sys.write_text(cfg_path, bootstrap)?
+        let state = new_test_state()
+        let requester = add_mock_ipc_client(mut state, true, false)
+        let observer = add_mock_ipc_client(mut state, true, false)
+        state.config_path = .Some(cfg_path.clone())
+        match artery.config.parse_config_json(bootstrap) {
+            .Ok(cfg) => artery.apply.config.apply_config(mut state, cfg),
+            .Err(_) => assert false,
+        }
+        assert state.config.outputs.get_cloned("HEADLESS-1") is .Some(_)
+        let out_cfg = state.config.outputs.get_cloned("HEADLESS-1") ?? artery.config.OutputConfig {}
+        assert out_cfg.scale == .Some(1.5)
+        let orig_binds = state.config.binds.len()
+        assert orig_binds >= 1u64
+        state.needs_render = false
+        state.auto_hdr_pending = false
+        state.vrr_sync_pending = false
+        state.pending_keyboard_config_dirty = false
+        let _ = take_client_lines(mut state, requester)
+        let _ = take_client_lines(mut state, observer)
+        assert !(std.sys.Fs.exists(settings_path)?)
+
+        let patch = r##"{"corner_radius":14,"idle":{"blank_after":120,"lock_after":300,"lock_delay":5},"cursor":{"theme":"Bibata-Modern-Ice","size":32,"hide_after_ms":1500},"motion":{"enabled":false,"duration_ms":150.5},"adaptive_sync":false,"cm_auto_hdr":true,"enable_anr_dialog":false,"lid_action":"blank","wallpaper":"#112233","wallpaper_mode":"fit"}"##
+        dispatch_json(mut state, requester, "{\"type\":\"settings.apply\",\"patch\":$patch}")
+        assert take_client_lines(mut state, requester).is_empty()
+        assert take_client_lines(mut state, observer).is_empty()
+
+        assert state.corner_radius == 14
+        assert state.config.corner_radius == .Some(14)
+        assert state.input.idle.blank_after_ms == 120_000u64
+        assert state.input.idle.lock_after_ms == 300_000u64
+        assert state.lock_power.lock_enabled
+        assert state.lock_power.lock_delay_ms == 5_000u64
+        assert state.config.idle.blank_after == .Some(120u64)
+        assert state.config.idle.lock_after == .Some(300u64)
+        assert state.config.idle.lock_delay == .Some(5u64)
+        assert state.config.idle.lock_command == .Some("swaylock -f")
+        assert state.input.cursor.theme == "Bibata-Modern-Ice"
+        assert state.input.cursor.size == 32u32
+        assert state.input.cursor.hide_after_ms == 1500u64
+        assert state.config.cursor_theme == .Some("Bibata-Modern-Ice")
+        assert state.config.cursor_size == .Some(32u32)
+        assert state.config.cursor_hide_after_ms == .Some(1500u64)
+        assert state.config.motion.enabled == .Some(false)
+        assert state.config.motion.duration_ms == .Some(150.5)
+        assert !state.outputs.adaptive_sync
+        assert state.outputs.cm_auto_hdr
+        assert !state.input.anr.enabled
+        assert state.lock_power.lid_action == .Blank
+        assert state.config.wallpaper == .Some("#112233")
+        assert state.config.wallpaper_mode == .Some("fit")
+        assert state.config.gaps_inner == 7
+        assert state.config.terminal == .Some("foot")
+        assert state.config.binds.len() == orig_binds
+        assert state.config.keyboard.variant == .Some("intl")
+        assert state.needs_render
+        // settings.apply is runtime-only: neither file is written before config.save.
+        assert !(std.sys.Fs.exists(settings_path)?)
+        assert (std.sys.Fs.read_text(cfg_path)?) == bootstrap
+
+        dispatch_json(mut state, requester, "{\"type\":\"config.query\"}")
+        let qlines = take_client_lines(mut state, requester)
+        assert qlines.len() == 1
+        let qmsg = qlines[0]
+        assert !qmsg.contains("\"Adwaita\"")
+        assert !qmsg.contains("\"OldTop\"")
+        let qb = std.bytes.of_str(qmsg)
+        let qv = qb.view_of()
+        let seen: Set<str> = Set.new()
+        let iter = std.json.Cursor.new(qv)
+        loop {
+            let nf = iter.next_field() catch { std.json.Bad { .. } => .None }
+            match nf {
+                .Some(f) => {
+                    let k = f.key_str() catch { std.json.Bad { .. } => break }
+                    let is_new = seen.insert(k.clone())
+                    assert is_new
+                }
+                .None => break,
+            }
+        }
+        let qroot = std.json.Cursor.new(qv)
+        assert cfg_j_i64(qroot, "corner_radius") == .Some(14)
+        assert cfg_j_bool(qroot, "adaptive_sync") == .Some(false)
+        assert cfg_j_bool(qroot, "cm_auto_hdr") == .Some(true)
+        assert cfg_j_bool(qroot, "enable_anr_dialog") == .Some(false)
+        assert cfg_j_str(qroot, "lid_action") == .Some("blank")
+        assert cfg_j_str(qroot, "wallpaper") == .Some("#112233")
+        assert cfg_j_str(qroot, "wallpaper_mode") == .Some("fit")
+        if cfg_j_obj(qroot, "idle") is .Some(ic) {
+            assert cfg_j_i64(ic, "blank_after") == .Some(120)
+            assert cfg_j_i64(ic, "lock_after") == .Some(300)
+            assert cfg_j_i64(ic, "lock_delay") == .Some(5)
+            assert cfg_j_str(ic, "lock_command") == .Some("swaylock -f")
+        } else {
+            assert false
+        }
+        if cfg_j_obj(qroot, "cursor") is .Some(cc) {
+            assert cfg_j_str(cc, "theme") == .Some("Bibata-Modern-Ice")
+            assert cfg_j_i64(cc, "size") == .Some(32)
+            assert cfg_j_i64(cc, "hide_after_ms") == .Some(1500)
+        } else {
+            assert false
+        }
+        if cfg_j_obj(qroot, "motion") is .Some(mc) {
+            assert cfg_j_bool(mc, "enabled") == .Some(false)
+            assert cfg_j_f64(mc, "duration_ms") == .Some(150.5)
+        } else {
+            assert false
+        }
+        if cfg_j_obj(qroot, "outputs") is .Some(oc) {
+            if cfg_j_obj(oc, "HEADLESS-1") is .Some(hc) {
+                assert cfg_j_f64(hc, "scale") == .Some(1.5)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        assert qmsg.contains("\"Mod4+Shift+Return\"")
+        assert qmsg.contains("exec foot")
+
+        // A mixed valid/invalid patch is refused whole: nothing changes, no reply to others.
+        state.needs_render = false
+        let snapshot_binds = state.config.binds.len()
+        let bad_patches: [str] = [
+            r#"{"corner_radius":99,"idle":{"blank_after":10,"lock_delay":-1}}"#,
+            r#"{"corner_radius":99,"cursor":{"size":0}}"#,
+            r#"{"corner_radius":99,"adaptive_sync":"yes"}"#,
+            r#"{"corner_radius":99,"wallpaper_mode":"bogus"}"#,
+            r#"{"corner_radius":99,"unknown_field":true}"#,
+        ]
+        for i in 0..bad_patches.len() {
+            let p = bad_patches[i]
+            dispatch_json(mut state, requester, "{\"type\":\"settings.apply\",\"patch\":$p}")
+            let errs = take_client_lines(mut state, requester)
+            assert errs.len() == 1
+            assert errs[0].contains("\"type\":\"error\"")
+            assert errs[0].contains("\"context\":\"settings.apply\"")
+            assert state.corner_radius == 14
+            assert state.input.idle.blank_after_ms == 120_000u64
+            assert state.lock_power.lock_delay_ms == 5_000u64
+            assert state.input.cursor.size == 32u32
+            assert !state.outputs.adaptive_sync
+            assert state.config.wallpaper_mode == .Some("fit")
+            assert state.config.binds.len() == snapshot_binds
+            assert state.config.gaps_inner == 7
+            assert !state.needs_render
+            assert take_client_lines(mut state, observer).is_empty()
+        }
+        dispatch_json(mut state, requester, "{\"type\":\"settings.apply\",\"patch\":\"nope\"}")
+        let er1 = take_client_lines(mut state, requester)
+        assert er1.len() == 1
+        assert er1[0].contains("\"type\":\"error\"")
+        dispatch_json(mut state, requester, "{\"type\":\"settings.apply\"}")
+        let er2 = take_client_lines(mut state, requester)
+        assert er2.len() == 1
+        assert er2[0].contains("\"type\":\"error\"")
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.corner_radius == 14
+        assert state.input.cursor.size == 32u32
+
+        // Saving writes the effective settings overlay; reloading restores the same live values.
+        dispatch_json(mut state, requester, "{\"type\":\"config.save\"}")
+        let saves = take_client_lines(mut state, requester)
+        assert saves.len() == 1
+        let sb = std.bytes.of_str(saves[0])
+        let sroot = std.json.Cursor.new(sb.view_of())
+        assert cfg_j_bool(sroot, "ok") == .Some(true)
+        assert cfg_j_str(sroot, "path") == .Some(settings_path.clone())
+        assert std.sys.Fs.exists(settings_path)?
+        let saved_body = std.sys.Fs.read_text(settings_path)?
+        match artery.config.settings.parse_overlay(saved_body) {
+            .Ok(ov) => {
+                assert ov.corner_radius == .Some(14)
+                assert ov.cursor_theme == .Some("Bibata-Modern-Ice")
+                assert ov.cursor_size == .Some(32u32)
+                assert ov.cursor_hide_after_ms == .Some(1500u64)
+                assert ov.idle_blank_after == .Some(120u64)
+                assert ov.idle_lock_after == .Some(300u64)
+                assert ov.idle_lock_delay == .Some(5u64)
+                assert ov.motion_enabled == .Some(false)
+                assert ov.motion_duration_ms == .Some(150.5)
+                assert ov.enable_anr_dialog == .Some(false)
+                assert ov.lid_action == .Some("blank")
+            },
+            .Err(_) => assert false,
+        }
+
+        dispatch_json(mut state, requester, "{\"type\":\"config.reload\"}")
+        assert take_client_lines(mut state, requester).is_empty()
+        assert take_client_lines(mut state, observer).is_empty()
+        assert state.corner_radius == 14
+        assert state.config.corner_radius == .Some(14)
+        assert state.input.idle.blank_after_ms == 120_000u64
+        assert state.input.idle.lock_after_ms == 300_000u64
+        assert state.lock_power.lock_delay_ms == 5_000u64
+        assert state.lock_power.lock_enabled
+        assert state.input.cursor.theme == "Bibata-Modern-Ice"
+        assert state.input.cursor.size == 32u32
+        assert state.input.cursor.hide_after_ms == 1500u64
+        assert state.config.motion.enabled == .Some(false)
+        assert state.config.motion.duration_ms == .Some(150.5)
+        assert !state.outputs.adaptive_sync
+        assert state.outputs.cm_auto_hdr
+        assert !state.input.anr.enabled
+        assert state.lock_power.lid_action == .Blank
+        assert state.config.wallpaper == .Some("#112233")
+        assert state.config.wallpaper_mode == .Some("fit")
+        assert state.config.gaps_inner == 7
+        assert state.config.terminal == .Some("foot")
+        assert state.config.binds.len() == orig_binds
+        assert state.config.keyboard.variant == .Some("intl")
+        assert state.config.outputs.get_cloned("HEADLESS-1") is .Some(_)
+        let out_after = state.config.outputs.get_cloned("HEADLESS-1") ?? artery.config.OutputConfig {}
+        assert out_after.scale == .Some(1.5)
+
+        cleanup_socket(cfg_path)
+        cleanup_socket(settings_path)
+    }
+}
+
+test "settings.apply propagates layout keyboard wallpaper and rejects bad wallpaper paths atomically" {
+    provide { artery.sys.ArterySys } {
+        let state = new_test_state()
+        let client = add_mock_ipc_client(mut state, true, false)
+        state.config.terminal = .Some("foot")
+        state.config.binds = [
+            ("Mod4+Shift+Return", "background"),
+        ]
+        state.needs_render = false
+        state.pending_keyboard_config_dirty = false
+        let before_bind_count = state.input.bindings.len()
+        let patch = r##"{"layout":"scrolling","keyboard":{"layout":"de","variant":"nodeadkeys","repeat_rate":40,"repeat_delay":250},"border":{"radius":11},"cursor_theme":"Adwaita","cursor_size":26}"##
+        dispatch_json(mut state, client, "{\"type\":\"settings.apply\",\"patch\":$patch}")
+        assert take_client_lines(mut state, client).is_empty()
+        assert state.active_layout == "scrolling"
+        assert state.config.layout == .Some("scrolling")
+        assert state.corner_radius == 11
+        assert state.config.cursor_theme == .Some("Adwaita")
+        assert state.config.cursor_size == .Some(26u32)
+        assert state.input.cursor.theme == "Adwaita"
+        assert state.input.cursor.size == 26u32
+        assert state.input_config.xkb_layout == .Some("de")
+        assert state.input_config.xkb_variant == .Some("nodeadkeys")
+        assert state.input_config.repeat_rate == .Some(40)
+        assert state.input_config.repeat_delay == .Some(250)
+        assert state.config.keyboard.layout == .Some("de")
+        assert state.config.keyboard.variant == .Some("nodeadkeys")
+        assert state.config.keyboard.repeat_rate == .Some(40)
+        assert state.config.keyboard.repeat_delay == .Some(250)
+        assert state.pending_keyboard_config_dirty
+        assert state.pending_keyboard_config_context == "settings.apply"
+        assert state.pending_keyboard_config_client == client
+        assert state.needs_render
+        assert state.input.bindings.len() > before_bind_count
+        assert state.config.binds.len() == 1u64
+        assert state.config.binds[0].0 == "Mod4+Shift+Return"
+        assert state.config.binds[0].1 == "background"
+
+        // A bad wallpaper path refuses the whole patch, including valid fields.
+        state.needs_render = false
+        let missing = "${make_runtime_dir_path("apply-settings-wall")}/missing.png"
+        dispatch_json(mut state, client, "{\"type\":\"settings.apply\",\"patch\":{\"corner_radius\":99,\"wallpaper\":\"$missing\"}}")
+        let errs = take_client_lines(mut state, client)
+        assert errs.len() == 1
+        assert errs[0].contains("\"type\":\"error\"")
+        assert errs[0].contains("\"context\":\"settings.apply\"")
+        assert errs[0].contains("wallpaper file not found")
+        assert state.corner_radius == 11
+        assert state.config.wallpaper is .None
+        assert !state.needs_render
+
+        dispatch_json(mut state, client, "{\"type\":\"settings.apply\",\"patch\":{\"corner_radius\":99,\"wallpaper\":\"wall.png\"}}")
+        let errs2 = take_client_lines(mut state, client)
+        assert errs2.len() == 1
+        assert errs2[0].contains("must be absolute")
+        assert state.corner_radius == 11
+        assert !state.needs_render
+    }
+}
+
 test "config save reports not ok when config_path is None or write fails" {
     provide { artery.sys.ArterySys, std.sys.SystemFs } {
         let state = new_test_state()
