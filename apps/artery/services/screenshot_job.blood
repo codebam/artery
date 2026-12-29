@@ -1,0 +1,367 @@
+/// SPDX-License-Identifier: GPL-3.0-or-later
+/// Bounded asynchronous portal Screenshot encode/write boundary.
+///
+/// The compositor performs authorization, lock/headless policy checks, framebuffer
+/// capture, and privacy redaction on the frame loop, then hands an owned RGBA8
+/// buffer to one dedicated worker thread. PNG encoding (`image.png_encode`) and
+/// the exclusive 0600 file write (`write_file_exclusive`) run off the loop; the
+/// main loop polls for completion and replies to the portal once.
+namespace artery.services
+
+/// Test-only hold points used to deterministically observe an in-flight job.
+pub const SCREENSHOT_JOB_HOLD_NONE: u32 = 0u32
+pub const SCREENSHOT_JOB_HOLD_BEFORE_ENCODE: u32 = 1u32
+pub const SCREENSHOT_JOB_HOLD_AFTER_ENCODE: u32 = 2u32
+pub const SCREENSHOT_JOB_HOLD_AFTER_WRITE: u32 = 3u32
+
+/// Result produced by the worker thread.
+@derive(Copy, Eq)
+pub enum ScreenshotJobOutcome {
+    Ok,
+    Cancelled,
+    EncodeFailed,
+    WriteFailed { rc: i32 },
+}
+
+/// Result of starting a screenshot job. Only one job may be in flight.
+@derive(Copy, Eq)
+pub enum ScreenshotJobStart {
+    Started { box: u64 },
+    Busy,
+    SpawnFailed,
+    BoxFailed,
+}
+
+/// Owned inputs handed from the compositor to the screenshot worker.
+pub struct ScreenshotJobSpec {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+    pub path: str
+    pub sender: str
+    pub serial: u32
+    pub req_path: str
+    pub hold_fd: i32 = -1i32
+    pub hold_stage: u32 = SCREENSHOT_JOB_HOLD_NONE
+}
+
+/// Public metadata for a pending job, used for cancellation matching.
+pub struct ScreenshotJobMeta {
+    pub sender: str
+    pub serial: u32
+    pub req_path: str
+}
+
+/// Completion state machine result polled by the compositor loop.
+pub enum ScreenshotJobPoll {
+    Idle,
+    Pending,
+    ReplyCancelledPending { sender: str, serial: u32 },
+    ReplyCancelledFinished { sender: str, serial: u32 },
+    JoinedSilent,
+    ReplyFinished {
+        outcome: ScreenshotJobOutcome,
+        sender: str,
+        serial: u32,
+        path: str,
+    },
+}
+
+priv struct ScreenshotJobInput {
+    width: u32
+    height: u32
+    pixels: Vec<u8>
+    path: str
+    cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    hold_fd: i32
+    hold_stage: u32
+}
+
+priv struct ScreenshotPendingJob {
+    sender: str
+    serial: u32
+    req_path: str
+    path: str
+    cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: std.sys.Thread<ScreenshotJobOutcome>
+    cancel_requested: bool = false
+    reply_sent: bool = false
+}
+
+priv fn screenshot_job_flag_is_set(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(flag, { a => a.load(std.sync.Ordering.Acquire) != 0u64 })
+}
+
+priv fn screenshot_job_flag_set(flag: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(flag, { a => a.store(1u64, std.sync.Ordering.Release) })
+}
+
+priv fn screenshot_job_wait_hold(
+    want_stage: u32,
+    hold_stage: u32,
+    hold_fd: i32,
+    flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool needs { artery.sys.ArterySys } {
+    if hold_stage != want_stage || hold_fd < 0i32 {
+        return screenshot_job_flag_is_set(flag)
+    }
+    let deadline_ns = artery.sys.ArterySys.monotonic_ns() + 30_000_000_000u64
+    let byte: [u8; 1] = [0u8; 1]
+    loop {
+        if screenshot_job_flag_is_set(flag) { return true }
+        if artery.sys.ArterySys.monotonic_ns() >= deadline_ns { return true }
+        let rc = artery.sys.ArterySys.fd_poll(hold_fd, artery.sys.POLL_IN | artery.sys.POLL_ERR, 5i32)
+        if rc < 0i32 {
+            return screenshot_job_flag_is_set(flag)
+        }
+        if (rc & (artery.sys.POLL_IN | artery.sys.POLL_ERR)) != 0i32 {
+            let _ = artery.sys.ArterySys.fd_read(hold_fd, mut byte, 1u64)
+            return screenshot_job_flag_is_set(flag)
+        }
+    }
+}
+
+priv fn screenshot_job_run(
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+    path: str,
+    cancel_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    hold_fd: i32,
+    hold_stage: u32,
+) -> ScreenshotJobOutcome needs { artery.sys.ArterySys } {
+    if screenshot_job_flag_is_set(cancel_flag) { return .Cancelled }
+    if screenshot_job_wait_hold(SCREENSHOT_JOB_HOLD_BEFORE_ENCODE, hold_stage, hold_fd, cancel_flag) {
+        return .Cancelled
+    }
+    let png_opt: Option<Vec<u8>> = try {
+        Option<Vec<u8>>.Some(image.png_encode(image.Image { w: width, h: height, pixels: move pixels })?)
+    } catch {
+        _ => Option<Vec<u8>>.None
+    }
+    let .Some(png) = png_opt else { return .EncodeFailed }
+    if screenshot_job_flag_is_set(cancel_flag) { return .Cancelled }
+    if screenshot_job_wait_hold(SCREENSHOT_JOB_HOLD_AFTER_ENCODE, hold_stage, hold_fd, cancel_flag) {
+        return .Cancelled
+    }
+    let rc = artery.sys.write_file_exclusive(path, png.view_of())
+    if rc != 0i32 { return .WriteFailed { rc } }
+    if screenshot_job_wait_hold(SCREENSHOT_JOB_HOLD_AFTER_WRITE, hold_stage, hold_fd, cancel_flag) {
+        return .Cancelled
+    }
+    if screenshot_job_flag_is_set(cancel_flag) { return .Cancelled }
+    .Ok
+}
+
+priv fn screenshot_job_worker(move input: ScreenshotJobInput) -> ScreenshotJobOutcome needs { artery.sys.ArterySys } {
+    let ScreenshotJobInput { width, height, pixels, path, cancel_flag, hold_fd, hold_stage } = input
+    let outcome = screenshot_job_run(width, height, move pixels, path, cancel_flag, hold_fd, hold_stage)
+    std.sync.Shared.release_atomic(move cancel_flag)
+    outcome
+}
+
+/// Start a bounded screenshot encode/write job. Returns `.Busy` when a previous
+/// job (including a cancelled one still winding down) occupies the slot.
+pub fn screenshot_job_start(
+    existing_box: u64,
+    move spec: ScreenshotJobSpec,
+) -> ScreenshotJobStart needs { artery.sys.ArterySys, std.sys.Threads } {
+    if existing_box != 0u64 {
+        return .Busy
+    }
+    let flag = std.sync.Shared.new_atomic<u64>(0u64)
+    let worker_flag = std.sync.Shared.share(flag)
+    let ScreenshotJobSpec { width, height, pixels, path, sender, serial, req_path, hold_fd, hold_stage } = spec
+    let worker_path = path.clone()
+    let input = ScreenshotJobInput {
+        width,
+        height,
+        pixels: move pixels,
+        path: worker_path,
+        cancel_flag: worker_flag,
+        hold_fd,
+        hold_stage,
+    }
+    let spawned = std.sys.Thread.spawn(move input, std.sys.Thread.Options {}, screenshot_job_worker)
+    match spawned {
+        .Ok(thread) => {
+            let pending = ScreenshotPendingJob {
+                sender,
+                serial,
+                req_path,
+                path,
+                cancel_flag: flag,
+                thread,
+                cancel_requested: false,
+                reply_sent: false,
+            }
+            match std.hot.try_box_new<ScreenshotPendingJob>(move pending) {
+                .Ok(box) => .Started { box }
+                .Err(p) => {
+                    let ScreenshotPendingJob {
+                        sender: _,
+                        serial: _,
+                        req_path: _,
+                        path,
+                        cancel_flag,
+                        thread,
+                        cancel_requested: _,
+                        reply_sent: _,
+                    } = p
+                    screenshot_job_flag_set(cancel_flag)
+                    let _ = std.sys.Thread.join(move thread)
+                    std.sync.Shared.release_atomic(move cancel_flag)
+                    let _ = artery.sys.unlink_quiet(path)
+                    .BoxFailed
+                }
+            }
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let ScreenshotJobInput { cancel_flag: worker_cancel, .. } = move arg
+            std.sync.Shared.release_atomic(move worker_cancel)
+            std.sync.Shared.release_atomic(move flag)
+            .SpawnFailed
+        }
+    }
+}
+
+/// True while a screenshot job box occupies the single bounded slot.
+pub fn screenshot_job_active(box: u64) -> bool {
+    box != 0u64
+}
+
+/// Return a copy of the pending job's cancellation metadata.
+pub fn screenshot_job_meta(box: u64) -> Option<ScreenshotJobMeta> {
+    if box == 0u64 { return .None }
+    std.hot.try_with_box<ScreenshotPendingJob, Option<ScreenshotJobMeta>>(box, { job =>
+        .Some(ScreenshotJobMeta {
+            sender: job.sender.clone(),
+            serial: job.serial,
+            req_path: job.req_path.clone(),
+        })
+    }) ?? .None
+}
+
+/// Request cooperative cancellation; the worker skips writing if not yet
+/// started, and the loop discards/unlinks any output already written.
+pub fn screenshot_job_request_cancel(box: u64) -> bool {
+    if box == 0u64 { return false }
+    let changed = std.hot.try_with_box_mut<ScreenshotPendingJob, bool>(box, { mut job =>
+        if job.cancel_requested {
+            false
+        } else {
+            job.cancel_requested = true
+            screenshot_job_flag_set(job.cancel_flag)
+            true
+        }
+    }) ?? false
+    changed
+}
+
+/// Cancel a pending job owned by a departed unique D-Bus name. Returns the
+/// `(sender, serial)` to reply FAILED to exactly once, or `.None` when already
+/// replied (or not owned by that sender).
+pub fn screenshot_job_cancel_for_departed(box: u64, old_owner: str) -> Option<(str, u32)> {
+    if box == 0u64 { return .None }
+    let reply = std.hot.try_with_box_mut<ScreenshotPendingJob, Option<(str, u32)>>(box, { mut job =>
+        if job.sender != old_owner {
+            .None
+        } else {
+            if !job.cancel_requested {
+                job.cancel_requested = true
+                screenshot_job_flag_set(job.cancel_flag)
+            }
+            if job.reply_sent {
+                .None
+            } else {
+                job.reply_sent = true
+                .Some((job.sender.clone(), job.serial))
+            }
+        }
+    }) ?? .None
+    reply
+}
+
+/// Non-blocking completion poll. Joins/releases the worker and removes any
+/// cancelled or failed output before returning a reply event exactly once.
+pub fn screenshot_job_poll(box: u64) -> ScreenshotJobPoll needs { artery.sys.ArterySys } {
+    if box == 0u64 { return .Idle }
+    let finished_opt = std.hot.try_with_box<ScreenshotPendingJob, bool>(box, { job =>
+        std.sys.Thread.is_finished(job.thread)
+    })
+    let .Some(finished) = finished_opt else { return .Idle }
+    if !finished {
+        let cancel_opt = std.hot.try_with_box_mut<ScreenshotPendingJob, Option<(str, u32, str)>>(box, { mut job =>
+            if job.cancel_requested && !job.reply_sent {
+                job.reply_sent = true
+                .Some((job.sender.clone(), job.serial, job.path.clone()))
+            } else {
+                .None
+            }
+        })
+        match cancel_opt {
+            .Some(.Some((sender, serial, path))) => {
+                let _ = artery.sys.unlink_quiet(path)
+                .ReplyCancelledPending { sender, serial }
+            }
+            _ => .Pending
+        }
+    } else {
+        let taken = std.hot.try_box_take<ScreenshotPendingJob>(box)
+        let .Some(p) = taken else { return .Idle }
+        let ScreenshotPendingJob {
+            sender,
+            serial,
+            req_path: _,
+            path,
+            cancel_flag,
+            thread,
+            cancel_requested,
+            reply_sent,
+        } = move p
+        let outcome = std.sys.Thread.join(move thread)
+        std.sync.Shared.release_atomic(move cancel_flag)
+        let aborted = cancel_requested || match outcome {
+            .Cancelled => true
+            _ => false
+        }
+        if aborted {
+            let _ = artery.sys.unlink_quiet(path)
+            if reply_sent {
+                .JoinedSilent
+            } else {
+                .ReplyCancelledFinished { sender, serial }
+            }
+        } else {
+            .ReplyFinished { outcome, sender, serial, path }
+        }
+    }
+}
+
+/// Shutdown cleanup: cancel, join the worker, release shared state, and remove
+/// any file this job wrote. Never sends a D-Bus reply.
+pub fn screenshot_job_shutdown(box: u64) -> bool needs { artery.sys.ArterySys } {
+    if box == 0u64 { return false }
+    let _ = std.hot.try_with_box_mut<ScreenshotPendingJob, bool>(box, { mut job =>
+        job.cancel_requested = true
+        screenshot_job_flag_set(job.cancel_flag)
+        true
+    })
+    let taken = std.hot.try_box_take<ScreenshotPendingJob>(box)
+    let .Some(p) = taken else { return false }
+    let ScreenshotPendingJob {
+        sender: _,
+        serial: _,
+        req_path: _,
+        path,
+        cancel_flag,
+        thread,
+        cancel_requested: _,
+        reply_sent: _,
+    } = move p
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Shared.release_atomic(move cancel_flag)
+    let _ = artery.sys.unlink_quiet(path)
+    true
+}
