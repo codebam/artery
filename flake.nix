@@ -326,11 +326,11 @@
         # Tetanus toolchain (Blood 2027.1.1) bootstrapped from official
         # Blood v0.0.30 and the published Tetanus source archive.
         # ------------------------------------------------------------------
-        tetanusCommit = "15270cb7721f5cbc482684b6e3bf469db89d2bad";
+        tetanusCommit = "73b592652375ef705452be31f54caef2fae07b81";
 
         tetanusSrc = pkgs.fetchurl {
           url = "https://github.com/codebam/tetanus/archive/${tetanusCommit}.tar.gz";
-          hash = "sha256-BDBq1cko03FCRQJu8fsWqFK6f808AOo1bUsM9EmHFwU=";
+          hash = "sha256-Y1eztpljJ+p2W1RXxSbf4STxi6Mwnmk52uo6d4doljE=";
         };
 
         # Official Blood v0.0.30 release archive used as the bootstrap seed.
