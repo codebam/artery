@@ -322,6 +322,331 @@
           '';
         };
 
+        # ------------------------------------------------------------------
+        # Tetanus toolchain (Blood 2027.1.1) bootstrapped from official
+        # Blood v0.0.30 and the published Tetanus source archive.
+        # ------------------------------------------------------------------
+        tetanusCommit = "15270cb7721f5cbc482684b6e3bf469db89d2bad";
+
+        tetanusSrc = pkgs.fetchurl {
+          url = "https://github.com/codebam/tetanus/archive/${tetanusCommit}.tar.gz";
+          hash = "sha256-BDBq1cko03FCRQJu8fsWqFK6f808AOo1bUsM9EmHFwU=";
+        };
+
+        # Official Blood v0.0.30 release archive used as the bootstrap seed.
+        blood030SeedToolchain = assert pkgs.lib.assertMsg (system == "x86_64-linux")
+          "blood030SeedToolchain only supports x86_64-linux: the blood-0.0.30 release archive is an x86_64 ELF";
+        pkgs.stdenv.mkDerivation {
+          pname = "blood-seed";
+          version = "0.0.30";
+          src = pkgs.fetchurl {
+            url = "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz";
+            hash = "sha256-Y0cJpd89zqC2kirW1IxCbP6SmH8UV8ShPmeKtJFc8as=";
+          };
+          nativeBuildInputs = [
+            pkgs.autoPatchelfHook
+            pkgs.llvmPackages.clang
+            pkgs.llvmPackages.compiler-rt
+            pkgs.llvmPackages.lld
+          ];
+          buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
+          dontConfigure = true;
+          dontBuild = true;
+          dontStrip = true;
+          dontAutoPatchelf = true;
+          sourceRoot = ".";
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin $out/share
+            cp -r . $out/share/blood
+            ln -s $out/share/blood/blood $out/bin/blood
+            [ -x $out/share/blood/blood-dev ] && ln -s $out/share/blood/blood-dev $out/bin/blood-dev
+            runHook postInstall
+          '';
+          postFixup = ''
+            autoPatchelf $out/share/blood
+          '';
+        };
+
+        # Pure-Nix Tetanus compiler build: bootstrap blood from the v0.0.30 seed
+        # using the checkout's std/ (BLOOD_STD_STORE=0), then seal Tetanus's own
+        # std-store against the freshly built compiler.
+        tetanusToolchain = assert pkgs.lib.assertMsg (system == "x86_64-linux")
+          "tetanusToolchain only supports x86_64-linux";
+        pkgs.stdenv.mkDerivation {
+          pname = "tetanus";
+          version = "2027.1.1";
+          src = tetanusSrc;
+          nativeBuildInputs = [
+            pkgs.git
+            pkgs.llvmPackages.clang
+            pkgs.llvmPackages.compiler-rt
+            pkgs.llvmPackages.lld
+          ];
+          buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
+          dontConfigure = true;
+          dontStrip = true;
+          # Keep the sealed std-store byte-for-byte intact: the default fixup
+          # phase would shrink RPATHs of its embedded libblood_rt_dev.so and
+          # invalidate the K2 sysroot manifest.
+          dontFixup = true;
+          buildPhase = ''
+            runHook preBuild
+            export HOME="$TMPDIR/home"
+            mkdir -p "$HOME" "$TMPDIR/blood-db" "$TMPDIR/blood-cache" "$TMPDIR/tetanus-out"
+            export BLOOD_TOOLCHAIN=local
+            export BLOOD_DB="$TMPDIR/blood-db"
+            export BLOOD_PKG_CACHE="$TMPDIR/blood-cache"
+            export BLOOD_CC="${pkgs.llvmPackages.clang}/bin/clang"
+            export BLOOD_STD_STORE=0
+            ${blood030SeedToolchain}/bin/blood build --dev --offline blood.drive.main -o "$TMPDIR/tetanus-out/blood-tetanus"
+            "$TMPDIR/tetanus-out/blood-tetanus" build --std-store "$TMPDIR/tetanus-out/std-store"
+            "$TMPDIR/tetanus-out/blood-tetanus" --version
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin $out/share/blood
+            install -m755 "$TMPDIR/tetanus-out/blood-tetanus" "$out/share/blood/blood"
+            cp -a "$TMPDIR/tetanus-out/std-store" "$out/share/blood/std-store"
+            ln -s "$out/share/blood/blood" $out/bin/blood
+            ln -s "$out/share/blood/std-store" $out/std-store
+            runHook postInstall
+          '';
+          meta = with pkgs.lib; {
+            description = "Tetanus — Blood-language compiler with safe Rust codegen";
+            platforms = platforms.linux;
+            mainProgram = "blood";
+          };
+        };
+
+        # Rewrite package.blood manifests for Tetanus, which retired the
+        # explicit `batches:` field (package.blood at the repo keeps the
+        # v0.0.26 shape for the baseline package).
+        stripBloodBatches = ''
+          python3 - <<'PY'
+          import pathlib
+          import re
+          for path in pathlib.Path(".").rglob("package.blood"):
+              original = path.read_text()
+              lines = original.splitlines(keepends=True)
+              out = []
+              i = 0
+              while i < len(lines):
+                  if re.match(r"^    batches: \[\s*$", lines[i]):
+                      depth = lines[i].count("[") - lines[i].count("]")
+                      i += 1
+                      while i < len(lines) and depth > 0:
+                          depth += lines[i].count("[") - lines[i].count("]")
+                          i += 1
+                      continue
+                  out.append(lines[i])
+                  i += 1
+              rewritten = "".join(out)
+              if rewritten != original:
+                  path.write_text(rewritten)
+          PY
+        '';
+
+        # Shared Tetanus environment for Artery builds. A local git repository
+        # at tag v2027.1.1 supplies the official .Blood packages offline, and
+        # package.lock is regenerated against it in the build copy.
+        tetanusArteryEnv = ''
+          export HOME="$TMPDIR/home"
+          mkdir -p "$HOME" "$TMPDIR/blood-cache" "$TMPDIR/blood-db" "$TMPDIR/blood-official"
+          tar -xzf ${tetanusSrc} --strip-components=1 -C "$TMPDIR/blood-official"
+          (
+            cd "$TMPDIR/blood-official"
+            git init -q
+            git config user.name nix
+            git config user.email nix@localhost
+            git add -A
+            GIT_AUTHOR_DATE="2027-01-01T00:00:00Z" GIT_COMMITTER_DATE="2027-01-01T00:00:00Z" \
+              git commit -qm "tetanus v2027.1.1"
+            git tag v2027.1.1
+          )
+          export BLOOD_TOOLCHAIN=local
+          export BLOOD_STD_STORE="${tetanusToolchain}/share/blood/std-store"
+          export BLOOD_PKG_OFFICIAL_REPO="file://$TMPDIR/blood-official"
+          export BLOOD_PKG_CACHE="$TMPDIR/blood-cache"
+          export BLOOD_DB="$TMPDIR/blood-db"
+          export BLOOD_CC="${bloodCc}/bin/blood-cc"
+          export BLOOD_PKG_ALLOW_LOCAL=1
+          export WAYLAND_XML="${pkgs.wayland-scanner}/share/wayland/wayland.xml"
+          export WAYLAND_PROTOCOLS_DIR="${pkgs.wayland-protocols}/share/wayland-protocols"
+          export XKB_CONFIG_ROOT="${pkgs.xkeyboard_config}/share/X11/xkb"
+        '';
+
+        # Tetanus-native Artery build (native Blood backend, all seven binaries).
+        arteryBinTetanus = pkgs.stdenv.mkDerivation {
+          pname = "artery-bin-tetanus";
+          version = workspaceVersion;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./workspace.blood
+              ./pkg
+              ./apps
+              ./data/fallback.html
+            ];
+          };
+          nativeBuildInputs = [
+            tetanusToolchain
+            pkgs.git
+            pkgs.pkg-config
+            pkgs.python3
+            pkgs.wayland-scanner
+            pkgs.llvmPackages.clang
+            pkgs.llvmPackages.compiler-rt
+            pkgs.llvmPackages.lld
+            bloodCc
+          ];
+          buildInputs = arteryCLibs;
+
+          dontConfigure = true;
+
+          buildPhase = ''
+            runHook preBuild
+            ${stripBloodBatches}
+            ${tetanusArteryEnv}
+            mkdir -p out-bin
+            rm -f package.lock
+            blood pkg lock
+            blood build --offline artery.main -o out-bin/artery
+            blood build --offline artery.shell.gtk.main -o out-bin/artery-shell-gtk
+            blood build --offline artery.shell.chromium.main -o out-bin/artery-shell-chromium
+            blood build --offline artery.shell.cef.main -o out-bin/artery-shell-cef
+            blood build --offline artery.shell.servoshell.main -o out-bin/artery-shell-servoshell
+            blood build --offline artery.test_helpers.main -o out-bin/artery-test-helpers
+            blood build --offline artery.mcp.main -o out-bin/artery-mcp
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin $out/share
+            for b in out-bin/*; do
+              install -m755 "$b" "$out/bin/$(basename "$b")"
+            done
+            ln -sf artery "$out/bin/viewport"
+            for s in gtk chromium cef servoshell; do
+              ln -sf "artery-shell-$s" "$out/bin/viewport-shell-$s"
+            done
+            for h in portal-frontend tray-item mpris-player inhibit-holder notification-sender; do
+              cat > "$out/bin/$h" <<EOF
+#!${pkgs.runtimeShell}
+exec "\$(dirname \"\$0\")/artery-test-helpers" --helper "$h" "\$@"
+EOF
+              chmod 755 "$out/bin/$h"
+            done
+            runHook postInstall
+          '';
+
+          meta = with pkgs.lib; {
+            description = "Artery — zero-Rust Blood Wayland compositor, Tetanus-native Blood backend";
+            platforms = platforms.linux;
+            mainProgram = "artery";
+          };
+        };
+
+        # Tetanus Rust-backend Artery build. artery.main is emitted as Rust and
+        # compiled with rustc -F unsafe-code; helper binaries are reused from
+        # the Tetanus-native build.
+        arteryBinRust = pkgs.stdenv.mkDerivation {
+          pname = "artery-bin-rust";
+          version = workspaceVersion;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./workspace.blood
+              ./pkg
+              ./apps
+              ./data/fallback.html
+            ];
+          };
+          nativeBuildInputs = [
+            tetanusToolchain
+            pkgs.rustc
+            pkgs.git
+            pkgs.pkg-config
+            pkgs.binutils
+            pkgs.python3
+            pkgs.wayland-scanner
+            pkgs.llvmPackages.clang
+            pkgs.llvmPackages.compiler-rt
+            pkgs.llvmPackages.lld
+          ];
+          buildInputs = arteryCLibs;
+
+          dontConfigure = true;
+
+          buildPhase = ''
+            runHook preBuild
+            ${stripBloodBatches}
+            ${tetanusArteryEnv}
+            # Match the verified Rust-emission environment (Clang, not the
+            # native bloodCc link wrapper).
+            export BLOOD_CC="${pkgs.llvmPackages.clang}/bin/clang"
+
+            mkdir -p "$TMPDIR/rust-out"
+            rm -f package.lock
+            blood pkg lock
+            blood build --dev --offline --emit=rust artery.main -o "$TMPDIR/rust-out/artery.rs"
+            grep -q '^#!\[forbid(unsafe_code)\]$' "$TMPDIR/rust-out/artery.rs" || {
+              echo "artery-rust: generated Rust does not start with #![forbid(unsafe_code)]" >&2
+              exit 1
+            }
+
+            # Trusted host crate generated from Tetanus tools/gen-rust-host.blood.
+            ( cd "$TMPDIR/blood-official" && blood run --offline tools/gen-rust-host.blood ) > "$TMPDIR/rust-out/host.rs"
+            test -s "$TMPDIR/rust-out/host.rs"
+
+            # Audited native Vein/Artery bridge (pinned C shims in Tetanus).
+            bash "$TMPDIR/blood-official/tools/libvein_native/build.sh" "$TMPDIR/rust-out/native"
+            test -s "$TMPDIR/rust-out/native/libvein_native.a"
+            test -s "$TMPDIR/rust-out/native/link-flags.txt"
+
+            link_flags="$(cat "$TMPDIR/rust-out/native/link-flags.txt")"
+            rustc --edition 2021 --crate-name blood_rust_host --crate-type rlib \
+              -L native="$TMPDIR/rust-out/native" $link_flags \
+              "$TMPDIR/rust-out/host.rs" \
+              -o "$TMPDIR/rust-out/libblood_rust_host.rlib"
+
+            RUSTC_BOOTSTRAP=1 rustc \
+              -Z threads=16 -Z time-passes -C codegen-units=64 \
+              -F unsafe-code --edition 2021 -A warnings \
+              "$TMPDIR/rust-out/artery.rs" \
+              --extern blood_rust_host="$TMPDIR/rust-out/libblood_rust_host.rlib" \
+              -L native="$TMPDIR/rust-out/native" $link_flags \
+              -o "$TMPDIR/rust-out/artery"
+            test -x "$TMPDIR/rust-out/artery"
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin $out/share
+            # Reuse every Tetanus-native helper binary from arteryBinTetanus,
+            # but never its native artery binary.
+            for f in ${arteryBinTetanus}/bin/*; do
+              name="$(basename "$f")"
+              case "$name" in
+                artery|viewport) continue ;;
+              esac
+              cp -a "$f" "$out/bin/$name"
+            done
+            install -m755 "$TMPDIR/rust-out/artery" "$out/bin/artery"
+            ln -sf artery "$out/bin/viewport"
+            runHook postInstall
+          '';
+
+          meta = with pkgs.lib; {
+            description = "Artery — zero-Rust Blood Wayland compositor, Tetanus Rust backend";
+            platforms = platforms.linux;
+            mainProgram = "artery";
+          };
+        };
+
         # Pure sandboxed Artery Blood build derivation (zero internet, zero host HOME).
         arteryBin = pkgs.stdenv.mkDerivation {
           pname = "artery-bin";
@@ -353,6 +678,9 @@
             runHook preBuild
             export HOME="$TMPDIR/home"
             mkdir -p "$HOME" "$TMPDIR/blood-cache" "$TMPDIR/blood-db" "$TMPDIR/blood-official" out-bin
+            # Blood v0.0.26 predates the Grant source field used by Tetanus;
+            # keep the baseline build on the historical v0.0.26 grant shape.
+            sed -i 's/ source: \.Blood,//' workspace.blood
             tar -xzf ${bloodOfficialSrc} --strip-components=1 -C "$TMPDIR/blood-official"
             (
               cd "$TMPDIR/blood-official"
@@ -413,9 +741,15 @@ EOF
           };
         };
 
-        mkArtery = pkgs.lib.makeOverridable ({ shellBackend, chromiumBin ? null }:
+        mkArtery = pkgs.lib.makeOverridable ({
+          shellBackend,
+          chromiumBin ? null,
+          binaries ? arteryBin,
+          packageName ? "artery-${shellBackend}",
+          installHelpers ? false,
+        }:
           pkgs.stdenvNoCC.mkDerivation {
-            pname = "artery-${shellBackend}";
+            pname = packageName;
             version = workspaceVersion;
 
             dontUnpack = true;
@@ -438,10 +772,20 @@ EOF
               runHook preInstall
 
               mkdir -p $out/bin $out/share
-              cp ${arteryBin}/bin/artery $out/bin/artery
+              cp ${binaries}/bin/artery $out/bin/artery
               ln -sf artery $out/bin/viewport
-              cp ${arteryBin}/bin/artery-mcp $out/bin/artery-mcp
+              cp ${binaries}/bin/artery-mcp $out/bin/artery-mcp
               ln -sf artery-mcp $out/bin/viewport-mcp
+            '' + pkgs.lib.optionalString installHelpers ''
+              # Expose the remaining helper binaries from the same toolchain build.
+              for f in ${binaries}/bin/*; do
+                name="$(basename "$f")"
+                case "$name" in
+                  artery|viewport|artery-mcp|viewport-mcp) continue ;;
+                esac
+                cp -a "$f" "$out/bin/$name"
+              done
+            '' + ''
 
               mkdir -p $out/share/viewport
               cp -r ${viewportAssets}/data/shell $out/share/viewport/shell
@@ -465,7 +809,7 @@ EOF
                 --set-default XKB_CONFIG_ROOT ${pkgs.xkeyboard_config}/share/X11/xkb \
                 --prefix LD_LIBRARY_PATH : ${runtimeLibraryPath}
             '' + pkgs.lib.optionalString (shellBackend == "webkitgtk") ''
-              makeWrapper ${arteryBin}/bin/artery-shell-gtk \
+              makeWrapper ${binaries}/bin/artery-shell-gtk \
                 $out/bin/artery-shell-gtk "''${gappsWrapperArgs[@]}"
               ln -sf artery-shell-gtk $out/bin/viewport-shell-gtk
             '' + pkgs.lib.optionalString (shellBackend == "cef") ''
@@ -476,12 +820,12 @@ EOF
                   *) ln -s "$entry" $out/lib/viewport-cef/ ;;
                 esac
               done
-              makeWrapper ${arteryBin}/bin/artery-shell-cef \
+              makeWrapper ${binaries}/bin/artery-shell-cef \
                 $out/bin/artery-shell-cef \
                 --prefix LD_LIBRARY_PATH : $out/lib/viewport-cef
               ln -sf artery-shell-cef $out/bin/viewport-shell-cef
             '' + pkgs.lib.optionalString (shellBackend == "chromium") ''
-              makeWrapper ${arteryBin}/bin/artery-shell-chromium \
+              makeWrapper ${binaries}/bin/artery-shell-chromium \
                 $out/bin/artery-shell-chromium \
                 --set-default VIEWPORT_CHROMIUM_BIN ${
                   if chromiumBin != null
@@ -490,7 +834,7 @@ EOF
                 }
               ln -sf artery-shell-chromium $out/bin/viewport-shell-chromium
             '' + pkgs.lib.optionalString (shellBackend == "servoshell") ''
-              makeWrapper ${arteryBin}/bin/artery-shell-servoshell \
+              makeWrapper ${binaries}/bin/artery-shell-servoshell \
                 $out/bin/artery-shell-servoshell \
                 --set-default VIEWPORT_SERVOSHELL_BIN ${pkgs.servo}/bin/servoshell
               ln -sf artery-shell-servoshell $out/bin/viewport-shell-servoshell
@@ -510,6 +854,18 @@ EOF
         chromium = mkArtery { shellBackend = "chromium"; };
         cef = mkArtery { shellBackend = "cef"; };
         servoshell = mkArtery { shellBackend = "servoshell"; };
+        arteryTetanus = mkArtery {
+          shellBackend = "wpe";
+          binaries = arteryBinTetanus;
+          packageName = "artery-tetanus";
+          installHelpers = true;
+        };
+        arteryRust = mkArtery {
+          shellBackend = "wpe";
+          binaries = arteryBinRust;
+          packageName = "artery-rust";
+          installHelpers = true;
+        };
 
         workstationShell = { engine }: pkgs.mkShell {
           packages = testTools
@@ -615,6 +971,11 @@ EOF
         packages = {
           inherit wpe webkitgtk chromium cef servoshell wpewebkit;
           artery = arteryBin;
+          artery-tetanus = arteryTetanus;
+          artery-rust = arteryRust;
+          artery-tetanus-bin = arteryBinTetanus;
+          artery-rust-bin = arteryBinRust;
+          tetanus-toolchain = tetanusToolchain;
           default = chromium;
         } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           vm = self.nixosConfigurations.vm.config.system.build.vm;

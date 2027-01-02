@@ -1298,6 +1298,111 @@ int32_t artery_sys_inotify_rm_watch(int32_t inotify_fd, int32_t wd) {
 
 /* ---- Child process spawn & lifecycle ---- */
 
+/* Explicit session environment overlay passed to child processes. Values are
+ * applied by build_envp_overrides() in the parent before fork/exec/spawn; the
+ * compositor process never mutates its own environ. */
+typedef struct {
+    const char *wayland_display;
+    const char *ipc_socket;
+    const char *xdg_current_desktop;
+    const char *xdg_session_type;
+    int32_t display_set;
+    const char *display;
+    const char *viewport_log;
+} ArteryChildEnvView;
+
+#define ARTERY_CHILD_ENV_WAYLAND_CAP 256u
+#define ARTERY_CHILD_ENV_IPC_CAP 4096u
+#define ARTERY_CHILD_ENV_XDG_CAP 128u
+#define ARTERY_CHILD_ENV_DISPLAY_CAP 256u
+#define ARTERY_CHILD_ENV_LOG_CAP 64u
+
+typedef struct {
+    int32_t display_set;
+    char wayland_display[ARTERY_CHILD_ENV_WAYLAND_CAP];
+    char ipc_socket[ARTERY_CHILD_ENV_IPC_CAP];
+    char xdg_current_desktop[ARTERY_CHILD_ENV_XDG_CAP];
+    char xdg_session_type[ARTERY_CHILD_ENV_XDG_CAP];
+    char display[ARTERY_CHILD_ENV_DISPLAY_CAP];
+    char viewport_log[ARTERY_CHILD_ENV_LOG_CAP];
+} ArteryChildEnvBuf;
+
+static void child_env_copy_field(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    snprintf(dst, cap, "%s", src);
+}
+
+static void child_env_buf_set(
+    ArteryChildEnvBuf *b,
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log
+) {
+    if (!b) return;
+    child_env_copy_field(b->wayland_display, sizeof(b->wayland_display), wayland_display);
+    child_env_copy_field(b->ipc_socket, sizeof(b->ipc_socket), ipc_socket);
+    child_env_copy_field(b->xdg_current_desktop, sizeof(b->xdg_current_desktop), xdg_current_desktop);
+    child_env_copy_field(b->xdg_session_type, sizeof(b->xdg_session_type), xdg_session_type);
+    child_env_copy_field(b->display, sizeof(b->display), display);
+    child_env_copy_field(b->viewport_log, sizeof(b->viewport_log), viewport_log);
+    b->display_set = display_set ? 1 : 0;
+}
+
+static ArteryChildEnvView child_env_view_from_buf(const ArteryChildEnvBuf *b) {
+    ArteryChildEnvView v;
+    v.wayland_display = b ? b->wayland_display : NULL;
+    v.ipc_socket = b ? b->ipc_socket : NULL;
+    v.xdg_current_desktop = b ? b->xdg_current_desktop : NULL;
+    v.xdg_session_type = b ? b->xdg_session_type : NULL;
+    v.display_set = b ? b->display_set : 0;
+    v.display = b ? b->display : NULL;
+    v.viewport_log = b ? b->viewport_log : NULL;
+    return v;
+}
+
+static size_t append_child_env_overrides(
+    const char **keys,
+    const char **vals,
+    size_t n,
+    size_t max,
+    const ArteryChildEnvView *env,
+    int include_artery_ipc_socket
+) {
+    if (!env) return n;
+    if (n < max && env->wayland_display && env->wayland_display[0]) {
+        keys[n] = "WAYLAND_DISPLAY"; vals[n++] = env->wayland_display;
+    }
+    if (env->ipc_socket && env->ipc_socket[0]) {
+        if (n < max) { keys[n] = "ARTERY_SOCKET"; vals[n++] = env->ipc_socket; }
+        if (n < max) { keys[n] = "VIEWPORT_SOCKET"; vals[n++] = env->ipc_socket; }
+        if (n < max) { keys[n] = "VIEWPORT_IPC_SOCKET"; vals[n++] = env->ipc_socket; }
+        if (include_artery_ipc_socket && n < max) {
+            keys[n] = "ARTERY_IPC_SOCKET"; vals[n++] = env->ipc_socket;
+        }
+    }
+    if (n < max && env->xdg_current_desktop && env->xdg_current_desktop[0]) {
+        keys[n] = "XDG_CURRENT_DESKTOP"; vals[n++] = env->xdg_current_desktop;
+    }
+    if (n < max && env->xdg_session_type && env->xdg_session_type[0]) {
+        keys[n] = "XDG_SESSION_TYPE"; vals[n++] = env->xdg_session_type;
+    }
+    if (env->display_set && env->display && n < max) {
+        keys[n] = "DISPLAY"; vals[n++] = env->display;
+    }
+    if (n < max && env->viewport_log && env->viewport_log[0]) {
+        keys[n] = "VIEWPORT_LOG"; vals[n++] = env->viewport_log;
+    }
+    return n;
+}
+
 /* Build a heap-allocated environment vector with key=value overrides applied in
  * the parent, so the post-fork child never calls setenv()/snprintf().
  * Returns NULL on allocation failure. Caller must free via free_owned_envp(). */
@@ -1491,16 +1596,6 @@ int32_t artery_sys_kill(int32_t pid, int32_t sig) {
     return 0;
 }
 
-int32_t artery_sys_setenv(const char *key, const char *val) {
-    if (!key || !key[0] || !val) {
-        return -EINVAL;
-    }
-    if (setenv(key, val, 1) != 0) {
-        return -errno;
-    }
-    return 0;
-}
-
 void artery_sys_zero(void *ptr, size_t len) {
     if (!ptr || len == 0) {
         return;
@@ -1557,6 +1652,11 @@ int32_t artery_sys_spawn_shell(
     const char *ipc_socket,
     const char *shell_url,
     const char *runtime_dir,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log,
     int32_t wayland_fd_src,
     int32_t *out_pid
 ) {
@@ -1573,26 +1673,23 @@ int32_t artery_sys_spawn_shell(
 
     char fd_str[32];
     fd_str[0] = '\0';
-    const char *keys[12] = { 0 };
-    const char *vals[12] = { 0 };
-    size_t n = 0;
-    if (runtime_dir && runtime_dir[0]) {
+    ArteryChildEnvView env = {
+        wayland_display, ipc_socket, xdg_current_desktop, xdg_session_type,
+        display_set, display, viewport_log
+    };
+    const char *keys[16] = { 0 };
+    const char *vals[16] = { 0 };
+    size_t n = append_child_env_overrides(keys, vals, 0, 16, &env, 1);
+    if (n < 16 && runtime_dir && runtime_dir[0]) {
         keys[n] = "XDG_RUNTIME_DIR"; vals[n++] = runtime_dir;
     }
-    if (wayland_display && wayland_display[0]) {
-        keys[n] = "WAYLAND_DISPLAY"; vals[n++] = wayland_display;
-    }
-    if (ipc_socket && ipc_socket[0]) {
-        keys[n] = "VIEWPORT_IPC_SOCKET"; vals[n++] = ipc_socket;
-        keys[n] = "ARTERY_IPC_SOCKET"; vals[n++] = ipc_socket;
-        keys[n] = "VIEWPORT_SOCKET"; vals[n++] = ipc_socket;
-        keys[n] = "ARTERY_SOCKET"; vals[n++] = ipc_socket;
-    }
-    if (shell_url && shell_url[0]) {
+    if (n < 16 && shell_url && shell_url[0]) {
         keys[n] = "VIEWPORT_SHELL_URL"; vals[n++] = shell_url;
     }
-    keys[n] = "GDK_BACKEND"; vals[n++] = "wayland";
-    if (dup_fd >= 0) {
+    if (n < 16) {
+        keys[n] = "GDK_BACKEND"; vals[n++] = "wayland";
+    }
+    if (dup_fd >= 0 && n < 16) {
         snprintf(fd_str, sizeof(fd_str), "%d", dup_fd);
         keys[n] = "WAYLAND_SOCKET"; vals[n++] = fd_str;
     }
@@ -1716,11 +1813,34 @@ static void close_non_stdio_fds_child(void) {
     }
 }
 
-int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
+int32_t artery_sys_spawn_sh(
+    const char *cmd,
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log,
+    int32_t *out_pid
+) {
     if (!cmd || !cmd[0] || !out_pid) return -EINVAL;
+    ArteryChildEnvView env = {
+        wayland_display, ipc_socket, xdg_current_desktop, xdg_session_type,
+        display_set, display, viewport_log
+    };
+    const char *keys[12] = { 0 };
+    const char *vals[12] = { 0 };
+    size_t n = append_child_env_overrides(keys, vals, 0, 12, &env, 0);
+    char **child_envp = build_envp_overrides(NULL, keys, vals, n);
+    if (!child_envp) {
+        return -(errno ? errno : ENOMEM);
+    }
     pid_t pid = fork();
     if (pid < 0) {
-        return -errno;
+        int err = errno;
+        free_owned_envp(child_envp);
+        return -err;
     }
     if (pid == 0) {
         sigset_t empty_mask;
@@ -1729,10 +1849,11 @@ int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid) {
         signal(SIGPIPE, SIG_DFL);
         close_non_stdio_fds_child();
         char *argv[] = { (char *)"sh", (char *)"-c", (char *)cmd, NULL };
-        execv("/bin/sh", argv);
-        execvp("sh", argv);
+        execve("/bin/sh", argv, child_envp);
+        execvpe("sh", argv, child_envp);
         _exit(127);
     }
+    free_owned_envp(child_envp);
     *out_pid = (int32_t)pid;
     return 0;
 }
@@ -3128,8 +3249,24 @@ static int desktop_exec_tokenize(const char *exec, char *argv[DESKTOP_EXEC_MAX_A
     return (int)argc;
 }
 
-int32_t artery_sys_launch_desktop_app(const char *app_id) {
+int32_t artery_sys_launch_desktop_app_env(
+    const char *app_id,
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log
+) {
     if (!desktop_app_id_valid(app_id)) return -EINVAL;
+    ArteryChildEnvView env = {
+        wayland_display, ipc_socket, xdg_current_desktop, xdg_session_type,
+        display_set, display, viewport_log
+    };
+    const char *env_keys[12] = { 0 };
+    const char *env_vals[12] = { 0 };
+    size_t env_n = append_child_env_overrides(env_keys, env_vals, 0, 12, &env, 0);
     char dirs[64][512];
     size_t ndirs = collect_app_dirs(dirs);
     for (size_t di = 0; di < ndirs; di++) {
@@ -3171,16 +3308,26 @@ int32_t artery_sys_launch_desktop_app(const char *app_id) {
         int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
         if (rc == 0) rc = posix_spawnattr_setsigmask(&attr, &empty_mask);
         if (rc == 0) rc = posix_spawnattr_setsigdefault(&attr, &def_sigs);
+        char **child_envp = NULL;
+        if (rc == 0) {
+            child_envp = build_envp_overrides(NULL, env_keys, env_vals, env_n);
+            if (!child_envp) rc = errno ? errno : ENOMEM;
+        }
         pid_t pid = -1;
         if (rc == 0) {
-            rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, environ);
+            rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, child_envp);
         }
+        free_owned_envp(child_envp);
         posix_spawn_file_actions_destroy(&fa);
         posix_spawnattr_destroy(&attr);
         if (rc != 0 || pid <= 0) return -(rc > 0 ? rc : EIO);
         return 0;
     }
     return -ENOENT;
+}
+
+int32_t artery_sys_launch_desktop_app(const char *app_id) {
+    return artery_sys_launch_desktop_app_env(app_id, NULL, NULL, NULL, NULL, 0, NULL, NULL);
 }
 
 void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint8_t r) {
@@ -3203,7 +3350,14 @@ void artery_sys_fill_bg(uint8_t *dst, size_t dst_len, uint8_t b, uint8_t g, uint
 
 static pthread_mutex_t g_sample_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static int spawn_capture_stdout(const char *const argv[], int *out_read_fd, pid_t *out_pid) {
+static void status_child_env_copy(ArteryChildEnvBuf *out);
+
+static int spawn_capture_stdout(
+    const char *const argv[],
+    int *out_read_fd,
+    pid_t *out_pid,
+    const ArteryChildEnvView *env
+) {
     int fds[2] = { -1, -1 };
     if (pipe2(fds, O_CLOEXEC) != 0) {
         return -errno;
@@ -3265,10 +3419,19 @@ static int spawn_capture_stdout(const char *const argv[], int *out_read_fd, pid_
     }
     if (rc == 0) rc = posix_spawn_file_actions_addclose(&fa, fds[1]);
 
+    char **child_envp = NULL;
+    if (rc == 0) {
+        const char *keys[12] = { 0 };
+        const char *vals[12] = { 0 };
+        size_t env_n = append_child_env_overrides(keys, vals, 0, 12, env, 0);
+        child_envp = build_envp_overrides(NULL, keys, vals, env_n);
+        if (!child_envp) rc = errno ? errno : ENOMEM;
+    }
     pid_t pid = -1;
     if (rc == 0) {
-        rc = posix_spawnp(&pid, argv[0], &fa, &attr, (char *const *)argv, environ);
+        rc = posix_spawnp(&pid, argv[0], &fa, &attr, (char *const *)argv, child_envp);
     }
+    free_owned_envp(child_envp);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     close(fds[1]);
@@ -3281,10 +3444,16 @@ static int spawn_capture_stdout(const char *const argv[], int *out_read_fd, pid_
     return 0;
 }
 
-static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t cap, int timeout_ms) {
+static int run_cmd_capture_timeout(
+    const char *const argv[],
+    char *out,
+    size_t cap,
+    int timeout_ms,
+    const ArteryChildEnvView *env
+) {
     int read_fd = -1;
     pid_t pid = -1;
-    int rc = spawn_capture_stdout(argv, &read_fd, &pid);
+    int rc = spawn_capture_stdout(argv, &read_fd, &pid, env);
     if (rc != 0) {
         return rc;
     }
@@ -3347,12 +3516,17 @@ static int run_cmd_capture_timeout(const char *const argv[], char *out, size_t c
     return -EIO;
 }
 
-static void read_wpctl_volume(const char *node, double *out_vol, int *out_muted) {
+static void read_wpctl_volume(
+    const char *node,
+    double *out_vol,
+    int *out_muted,
+    const ArteryChildEnvView *env
+) {
     *out_vol = -1.0;
     *out_muted = 0;
     const char *argv[] = { "wpctl", "get-volume", node, NULL };
     char buf[256];
-    if (run_cmd_capture_timeout(argv, buf, sizeof(buf), 250) != 0) {
+    if (run_cmd_capture_timeout(argv, buf, sizeof(buf), 250, env) != 0) {
         return;
     }
     const char *vp = strstr(buf, "Volume:");
@@ -3499,7 +3673,11 @@ static unsigned long long statvfs_bytes_clamped(unsigned long long blocks, unsig
     return blocks * frsize;
 }
 
-static int32_t sample_status_impl_c(uint8_t *out_buf, size_t out_cap) {
+static int32_t sample_status_impl_c(
+    uint8_t *out_buf,
+    size_t out_cap,
+    const ArteryChildEnvView *env
+) {
     if (!out_buf || out_cap < 32) return -EINVAL;
 
     double cpu = sample_cpu_pct();
@@ -3548,8 +3726,8 @@ static int32_t sample_status_impl_c(uint8_t *out_buf, size_t out_cap) {
 
     double vol = -1.0, mic_vol = -1.0;
     int muted = 0, mic_muted = 0;
-    read_wpctl_volume("@DEFAULT_AUDIO_SINK@", &vol, &muted);
-    read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@", &mic_vol, &mic_muted);
+    read_wpctl_volume("@DEFAULT_AUDIO_SINK@", &vol, &muted, env);
+    read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@", &mic_vol, &mic_muted, env);
 
     char *dst = (char *)out_buf;
     size_t pos = 0;
@@ -3610,12 +3788,16 @@ static int32_t sample_status_impl_c(uint8_t *out_buf, size_t out_cap) {
     return (int32_t)pos;
 }
 
-static int32_t sample_status_impl(uint8_t *out_buf, size_t out_cap) {
+static int32_t sample_status_impl(
+    uint8_t *out_buf,
+    size_t out_cap,
+    const ArteryChildEnvView *env
+) {
     if (!out_buf || out_cap < 32) return -EINVAL;
     locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
     locale_t prev_loc = (locale_t)0;
     if (c_loc != (locale_t)0) prev_loc = uselocale(c_loc);
-    int32_t rc = sample_status_impl_c(out_buf, out_cap);
+    int32_t rc = sample_status_impl_c(out_buf, out_cap, env);
     if (c_loc != (locale_t)0) {
         uselocale(prev_loc);
         freelocale(c_loc);
@@ -3625,8 +3807,11 @@ static int32_t sample_status_impl(uint8_t *out_buf, size_t out_cap) {
 
 int32_t artery_sys_sample_status(uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < 32) return -EINVAL;
+    ArteryChildEnvBuf env_buf;
+    status_child_env_copy(&env_buf);
+    ArteryChildEnvView env = child_env_view_from_buf(&env_buf);
     pthread_mutex_lock(&g_sample_mu);
-    int32_t rc = sample_status_impl(out_buf, out_cap);
+    int32_t rc = sample_status_impl(out_buf, out_cap, &env);
     pthread_mutex_unlock(&g_sample_mu);
     return rc;
 }
@@ -3641,9 +3826,12 @@ int32_t artery_sys_set_volume(const char *target, int32_t delta_pct, int32_t mut
     } else {
         return -EINVAL;
     }
+    ArteryChildEnvBuf env_buf;
+    status_child_env_copy(&env_buf);
+    ArteryChildEnvView env = child_env_view_from_buf(&env_buf);
     if (mute_toggle != 0) {
         const char *argv[] = { "wpctl", "set-mute", node, "toggle", NULL };
-        return run_cmd_capture_timeout(argv, NULL, 0, 500);
+        return run_cmd_capture_timeout(argv, NULL, 0, 500, &env);
     }
     if (delta_pct != 0) {
         int64_t mag = delta_pct < 0 ? -(int64_t)delta_pct : (int64_t)delta_pct;
@@ -3651,7 +3839,7 @@ int32_t artery_sys_set_volume(const char *target, int32_t delta_pct, int32_t mut
         char step[32];
         snprintf(step, sizeof(step), "%lld%%%c", (long long)mag, delta_pct > 0 ? '+' : '-');
         const char *argv[] = { "wpctl", "set-volume", "-l", "1.0", node, step, NULL };
-        return run_cmd_capture_timeout(argv, NULL, 0, 500);
+        return run_cmd_capture_timeout(argv, NULL, 0, 500, &env);
     }
     return 0;
 }
@@ -3682,6 +3870,7 @@ typedef struct {
     int has_cached;
     size_t cached_len;
     char cached_json[ARTERY_STATUS_JSON_CAP];
+    ArteryChildEnvBuf child_env;
 } ArteryStatusAsyncState;
 
 static ArteryStatusAsyncState g_status_async = {
@@ -3697,6 +3886,37 @@ static ArteryStatusAsyncState g_status_async = {
     .has_cached = 0,
     .cached_len = 0,
 };
+
+static void status_child_env_copy(ArteryChildEnvBuf *out) {
+    if (!out) return;
+    pthread_mutex_lock(&g_status_async.mu);
+    *out = g_status_async.child_env;
+    pthread_mutex_unlock(&g_status_async.mu);
+}
+
+int32_t artery_sys_status_async_configure_env(
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log
+) {
+    pthread_mutex_lock(&g_status_async.mu);
+    child_env_buf_set(
+        &g_status_async.child_env,
+        wayland_display,
+        ipc_socket,
+        xdg_current_desktop,
+        xdg_session_type,
+        display_set,
+        display,
+        viewport_log
+    );
+    pthread_mutex_unlock(&g_status_async.mu);
+    return 0;
+}
 
 static void *artery_status_worker_main(void *arg) {
     (void)arg;

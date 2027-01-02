@@ -400,11 +400,6 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             .Trace => "trace"
         }
         artery.sys.log_err("artery: log level $lvl_name")
-        if opts.log_level == .Trace {
-            let _ = artery.sys.ArterySys.setenv(c"VIEWPORT_LOG", c"trace")
-        } else {
-            let _ = artery.sys.ArterySys.setenv(c"VIEWPORT_LOG", c"debug")
-        }
     }
 
     let cfg_path = match opts.config_path {
@@ -431,6 +426,17 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
 
     let state = artery.state.ArteryState.new(opts.width, opts.height)
     state.config_path = cfg_path.clone()
+    state.child_env.xdg_current_desktop = "viewport"
+    state.child_env.xdg_session_type = "wayland"
+    if opts.log_level == .Trace {
+        state.child_env.viewport_log = "trace"
+    } else if opts.log_level == .Debug {
+        state.child_env.viewport_log = "debug"
+    }
+    if std.sys.Env.var("DISPLAY") is .Some(d) {
+        state.child_env.display = d.clone()
+        state.child_env.display_set = true
+    }
     artery.apply.config.apply_config(mut state, cfg)
     if opts.wallpaper is .Some(wp) {
         state.config.wallpaper = .Some(wp.clone())
@@ -501,6 +507,7 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
             return 1
         }
     }
+    state.child_env.wayland_display = rt.socket_name.clone()
 
     // Sync state output list with synthetic headless extra outputs so output
     // configuration validation sees every advertised wlr-output-management head.
@@ -534,7 +541,8 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
         rt.pixel_format = pf_norm
     }
 
-    // Connect nested host window OR DRM/KMS + libseat + libinput BEFORE overwriting WAYLAND_DISPLAY.
+    // Connect nested host window OR DRM/KMS + libseat + libinput BEFORE publishing
+    // Artery's own socket name; nested still selects the parent WAYLAND_DISPLAY.
     let want_drm = opts.backend == .Drm
     if opts.backend == .Nested {
         let has_parent_wl = std.sys.Env.var("WAYLAND_DISPLAY").is_some()
@@ -576,31 +584,26 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     // client binds a wl_keyboard (headless, nested, and DRM paths alike).
     let _ = rt.apply_keyboard_config(mut state);
 
-    let _ = provide { std.mem.Arena } {
-        let cwd = std.ffi.CStr.from_str(rt.socket_name) catch { std.Malformed { .. } => c"" }
-        artery.sys.ArterySys.setenv(c"WAYLAND_DISPLAY", cwd)
-        artery.sys.ArterySys.setenv(c"XDG_CURRENT_DESKTOP", c"viewport")
-        artery.sys.ArterySys.setenv(c"XDG_SESSION_TYPE", c"wayland")
-    }
-
     // Start XWayland BEFORE announcing sockets so clients never race or time out
     // against Xwayland's startup handshake.
     rt.configure_xwayland_from_config(state.config)
     rt.try_start_xwayland()
+    if rt.xwayland is .Some(xw) {
+        state.child_env.display = xw.display_name.clone()
+        state.child_env.display_set = true
+    }
 
     let sock: Option<str> = match opts.socket_path {
         .Some(p) => Option<str>.Some(p.clone())
-        .None => artery.ipc.server.default_socket_path()
+        .None => artery.ipc.server.default_socket_path_for_display(rt.socket_name)
     }
     let bound_sock = ""
     if sock is .Some(sp) {
         match state.ipc.listen(sp) {
             .Ok(_) => {
                 bound_sock = sp.clone()
+                state.child_env.ipc_socket = sp.clone()
                 rt.attach_ipc_fd(state.ipc.listen_fd)
-                let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"ARTERY_SOCKET", csp) }
-                let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"VIEWPORT_SOCKET", csp) }
-                let _ = provide { std.mem.Arena } { let csp = std.ffi.CStr.from_str(sp) catch { std.Malformed { .. } => c"" }; artery.sys.ArterySys.setenv(c"VIEWPORT_IPC_SOCKET", csp) }
             }
             .Err(e) => {
                 artery.sys.log_err("artery: failed to bind control socket $sp: $e")
@@ -631,12 +634,13 @@ priv fn run_compositor(args: [str]) -> i32 needs { std.sys.Stdio, std.sys.Env, s
     artery.runtime_dbus.sync_input_capture_zones(mut rt.dbus_state, state.outputs.list.view_of())
     rt.sync_portal_cursor_from_config(state)
     if want_drm {
-        let has_display = std.sys.Env.var("DISPLAY").is_some()
+        let has_display = state.child_env.display_set
         let has_xcursor_theme = std.sys.Env.var("XCURSOR_THEME").is_some()
         let has_xcursor_size = std.sys.Env.var("XCURSOR_SIZE").is_some()
         let sync_cmd = build_session_portal_sync_cmd(has_display, has_xcursor_theme, has_xcursor_size)
-        let _ = artery.sys.spawn_sh(sync_cmd)
+        let _ = artery.sys.spawn_sh(sync_cmd, state.child_env)
     }
+    let _ = artery.sys.status_async_configure_env(state.child_env)
     rt.last_portals_locked = state.lock_power.locked || rt.handlers.session_lock.locked
 
     // Launch out-of-process shell (explicit VIEWPORT_SHELL_BIN or sibling artery-shell-<backend>).

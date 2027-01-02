@@ -25,6 +25,19 @@ pub struct PeerCred {
     pub gid: u32
 }
 
+/// Explicit session environment for child processes. Values are overlaid on the
+/// parent environment in the parent before fork/exec/spawn, so the compositor
+/// never mutates process-global `environ` after drivers initialize.
+pub struct ChildEnvSpec {
+    pub wayland_display: str = ""
+    pub ipc_socket: str = ""
+    pub xdg_current_desktop: str = ""
+    pub xdg_session_type: str = ""
+    pub display: str = ""
+    pub display_set: bool = false
+    pub viewport_log: str = ""
+}
+
 /// Low-level C shim wrapping POSIX/Linux primitives not in std.sys.
 /// Backed by apps/artery/c/artery_sys.c.
 pub shareable extern service ArterySys {
@@ -97,7 +110,6 @@ pub shareable extern service ArterySys {
 
     fn try_wait(pid: i32, @ptr mut out_status: [i32]) -> i32 = "artery_sys_try_wait";
     fn kill(pid: i32, sig: i32) -> i32 = "artery_sys_kill";
-    fn setenv(key: std.ffi.CStr, val: std.ffi.CStr) -> i32 = "artery_sys_setenv";
     fn sleep_ms(duration_ms: u32) = "artery_sys_sleep_ms";
     fn flush_stdio() = "artery_sys_flush_stdio";
     fn is_debug_build() -> i32 = "artery_sys_is_debug_build";
@@ -108,13 +120,28 @@ pub shareable extern service ArterySys {
         ipc_socket: std.ffi.CStr,
         shell_url: std.ffi.CStr,
         runtime_dir: std.ffi.CStr,
+        xdg_current_desktop: std.ffi.CStr,
+        xdg_session_type: std.ffi.CStr,
+        display_set: i32,
+        display: std.ffi.CStr,
+        viewport_log: std.ffi.CStr,
         wayland_fd_src: i32,
         @ptr mut out_pid: [i32]
     ) -> i32 = "artery_sys_spawn_shell";
     fn create_keymap_fd(@ptr data: [u8], len: u64) -> i32 = "artery_sys_create_keymap_fd";
     fn eprint_raw(@ptr msg: [u8], len: u64) = "artery_sys_eprint_raw";
     fn pipe(@ptr mut out_fds: [i32]) -> i32 = "artery_sys_pipe";
-    fn spawn_sh(cmd: std.ffi.CStr, @ptr mut out_pid: [i32]) -> i32 = "artery_sys_spawn_sh";
+    fn spawn_sh(
+        cmd: std.ffi.CStr,
+        wayland_display: std.ffi.CStr,
+        ipc_socket: std.ffi.CStr,
+        xdg_current_desktop: std.ffi.CStr,
+        xdg_session_type: std.ffi.CStr,
+        display_set: i32,
+        display: std.ffi.CStr,
+        viewport_log: std.ffi.CStr,
+        @ptr mut out_pid: [i32]
+    ) -> i32 = "artery_sys_spawn_sh";
     fn fd_write_all(fd: i32, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_fd_write_all";
     fn file_exists(path: std.ffi.CStr) -> i32 = "artery_sys_file_exists";
     fn read_file_bounded(path: std.ffi.CStr, @ptr mut out_buf: [u8], cap: u64) -> i64 = "artery_sys_read_file_bounded";
@@ -220,13 +247,31 @@ pub shareable extern service ArterySys {
         a: u8
     ) = "artery_sys_draw_border_alpha";
     fn scan_desktop_apps(filter: std.ffi.CStr, @ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_scan_desktop_apps";
-    fn launch_desktop_app(app_id: std.ffi.CStr) -> i32 = "artery_sys_launch_desktop_app";
+    fn launch_desktop_app_env(
+        app_id: std.ffi.CStr,
+        wayland_display: std.ffi.CStr,
+        ipc_socket: std.ffi.CStr,
+        xdg_current_desktop: std.ffi.CStr,
+        xdg_session_type: std.ffi.CStr,
+        display_set: i32,
+        display: std.ffi.CStr,
+        viewport_log: std.ffi.CStr
+    ) -> i32 = "artery_sys_launch_desktop_app_env";
     fn fill_bg(@ptr mut dst: [u8], dst_len: u64, b: u8, g: u8, r: u8) = "artery_sys_fill_bg";
     fn sample_status(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_sample_status";
     fn set_volume(target: std.ffi.CStr, delta_pct: i32, mute_toggle: i32) -> i32 = "artery_sys_set_volume";
     fn status_async_wake_fd() -> i32 = "artery_sys_status_async_wake_fd";
     fn status_async_request() -> i32 = "artery_sys_status_async_request";
     fn status_async_set_volume(target: std.ffi.CStr, delta_pct: i32, mute_toggle: i32) -> i32 = "artery_sys_status_async_set_volume";
+    fn status_async_configure_env(
+        wayland_display: std.ffi.CStr,
+        ipc_socket: std.ffi.CStr,
+        xdg_current_desktop: std.ffi.CStr,
+        xdg_session_type: std.ffi.CStr,
+        display_set: i32,
+        display: std.ffi.CStr,
+        viewport_log: std.ffi.CStr
+    ) -> i32 = "artery_sys_status_async_configure_env";
     fn status_async_poll(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_status_async_poll";
     fn status_async_cached(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = "artery_sys_status_async_cached";
 }
@@ -273,6 +318,20 @@ pub fn status_async_set_volume(target: str, delta_pct: i32, mute_toggle: bool) -
     if rc == 0i32 { .Ok(()) } else { .Err(rc) }
 }
 
+/// Configure the explicit session environment used by status/volume helper children.
+pub fn status_async_configure_env(env: ChildEnvSpec) -> i32 needs { ArterySys } {
+    let dset = if env.display_set { 1i32 } else { 0i32 }
+    provide { std.mem.Arena } {
+        let cway = std.ffi.CStr.from_str(env.wayland_display) catch { std.Malformed { .. } => return 0i32 }
+        let cipc = std.ffi.CStr.from_str(env.ipc_socket) catch { std.Malformed { .. } => return 0i32 }
+        let cxdg = std.ffi.CStr.from_str(env.xdg_current_desktop) catch { std.Malformed { .. } => return 0i32 }
+        let cst = std.ffi.CStr.from_str(env.xdg_session_type) catch { std.Malformed { .. } => return 0i32 }
+        let cdis = std.ffi.CStr.from_str(env.display) catch { std.Malformed { .. } => return 0i32 }
+        let clog = std.ffi.CStr.from_str(env.viewport_log) catch { std.Malformed { .. } => return 0i32 }
+        ArterySys.status_async_configure_env(cway, cipc, cxdg, cst, dset, cdis, clog)
+    }
+}
+
 /// Non-blocking poll for a newly completed background `status.update` JSON payload.
 pub fn status_async_poll() -> Option<str> needs { ArterySys } {
     let buf: [u8; 4096] = [0; 4096]
@@ -310,17 +369,69 @@ pub fn create_pipe() -> Result<FdPair, i32> needs { ArterySys } {
     }
 }
 
-/// Spawn a shell command via `sh -c <cmd>` without blocking.
-pub fn spawn_sh(cmd: str) -> Result<i32, i32> needs { ArterySys } {
+/// Spawn a shell command via `sh -c <cmd>` without blocking, overlaying `env`
+/// onto the parent environment in the parent before fork/exec.
+pub fn spawn_sh(cmd: str, env: ChildEnvSpec) -> Result<i32, i32> needs { ArterySys } {
     let pid: [i32; 1] = [-1]
+    let dset = if env.display_set { 1i32 } else { 0i32 }
     let rc = provide { std.mem.Arena } {
         let cp = std.ffi.CStr.from_str(cmd) catch { std.Malformed { .. } => return .Err(-22) }
-        ArterySys.spawn_sh(cp, mut pid)
+        let cway = std.ffi.CStr.from_str(env.wayland_display) catch { std.Malformed { .. } => return .Err(-22) }
+        let cipc = std.ffi.CStr.from_str(env.ipc_socket) catch { std.Malformed { .. } => return .Err(-22) }
+        let cxdg = std.ffi.CStr.from_str(env.xdg_current_desktop) catch { std.Malformed { .. } => return .Err(-22) }
+        let cst = std.ffi.CStr.from_str(env.xdg_session_type) catch { std.Malformed { .. } => return .Err(-22) }
+        let cdis = std.ffi.CStr.from_str(env.display) catch { std.Malformed { .. } => return .Err(-22) }
+        let clog = std.ffi.CStr.from_str(env.viewport_log) catch { std.Malformed { .. } => return .Err(-22) }
+        ArterySys.spawn_sh(cp, cway, cipc, cxdg, cst, dset, cdis, clog, mut pid)
     }
     if rc == 0 {
         .Ok(pid[0])
     } else {
         .Err(rc)
+    }
+}
+
+/// Spawn the compositor shell with an explicit child environment overlay.
+pub fn spawn_shell(
+    exec_path: str,
+    shell_url: str,
+    runtime_dir: str,
+    env: ChildEnvSpec,
+    wayland_fd_src: i32,
+) -> Result<i32, i32> needs { ArterySys } {
+    let pid: [i32; 1] = [-1]
+    let dset = if env.display_set { 1i32 } else { 0i32 }
+    let rc = provide { std.mem.Arena } {
+        let cbin = std.ffi.CStr.from_str(exec_path) catch { std.Malformed { .. } => return .Err(-22) }
+        let cdisp = std.ffi.CStr.from_str(env.wayland_display) catch { std.Malformed { .. } => return .Err(-22) }
+        let cipc = std.ffi.CStr.from_str(env.ipc_socket) catch { std.Malformed { .. } => return .Err(-22) }
+        let curl = std.ffi.CStr.from_str(shell_url) catch { std.Malformed { .. } => return .Err(-22) }
+        let crt = std.ffi.CStr.from_str(runtime_dir) catch { std.Malformed { .. } => return .Err(-22) }
+        let cxdg = std.ffi.CStr.from_str(env.xdg_current_desktop) catch { std.Malformed { .. } => return .Err(-22) }
+        let cst = std.ffi.CStr.from_str(env.xdg_session_type) catch { std.Malformed { .. } => return .Err(-22) }
+        let cdis = std.ffi.CStr.from_str(env.display) catch { std.Malformed { .. } => return .Err(-22) }
+        let clog = std.ffi.CStr.from_str(env.viewport_log) catch { std.Malformed { .. } => return .Err(-22) }
+        ArterySys.spawn_shell(cbin, cdisp, cipc, curl, crt, cxdg, cst, dset, cdis, clog, wayland_fd_src, mut pid)
+    }
+    if rc == 0 {
+        .Ok(pid[0])
+    } else {
+        .Err(rc)
+    }
+}
+
+/// Launch a .desktop application with the explicit child environment overlay.
+pub fn launch_desktop_app(app_id: str, env: ChildEnvSpec) -> i32 needs { ArterySys } {
+    let dset = if env.display_set { 1i32 } else { 0i32 }
+    provide { std.mem.Arena } {
+        let cid = std.ffi.CStr.from_str(app_id) catch { std.Malformed { .. } => return -22i32 }
+        let cway = std.ffi.CStr.from_str(env.wayland_display) catch { std.Malformed { .. } => return -22i32 }
+        let cipc = std.ffi.CStr.from_str(env.ipc_socket) catch { std.Malformed { .. } => return -22i32 }
+        let cxdg = std.ffi.CStr.from_str(env.xdg_current_desktop) catch { std.Malformed { .. } => return -22i32 }
+        let cst = std.ffi.CStr.from_str(env.xdg_session_type) catch { std.Malformed { .. } => return -22i32 }
+        let cdis = std.ffi.CStr.from_str(env.display) catch { std.Malformed { .. } => return -22i32 }
+        let clog = std.ffi.CStr.from_str(env.viewport_log) catch { std.Malformed { .. } => return -22i32 }
+        ArterySys.launch_desktop_app_env(cid, cway, cipc, cxdg, cst, dset, cdis, clog)
     }
 }
 

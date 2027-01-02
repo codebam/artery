@@ -188,9 +188,6 @@ int32_t artery_sys_try_wait(int32_t pid, int32_t *out_status);
 /* Send a POSIX signal to pid. Returns 0 or -errno. */
 int32_t artery_sys_kill(int32_t pid, int32_t sig);
 
-/* Set an environment variable (before spawning threads). Returns 0 or -errno. */
-int32_t artery_sys_setenv(const char *key, const char *val);
-
 /* Volatile zero memory (for clearing password buffers before drop). */
 void artery_sys_zero(void *ptr, size_t len);
 
@@ -206,8 +203,10 @@ int32_t artery_sys_is_debug_build(void);
 /* Canonicalize path via realpath(3). Returns length >= 0 or -errno. */
 int32_t artery_sys_realpath(const char *path, char *out_buf, size_t out_cap);
 
-/* Spawn an out-of-process shell executable with WAYLAND_DISPLAY / VIEWPORT_IPC_SOCKET
- * / VIEWPORT_SHELL_URL / GDK_BACKEND=wayland and optional inherited WAYLAND_SOCKET fd.
+/* Spawn an out-of-process shell executable with explicit WAYLAND_DISPLAY / IPC
+ * socket / XDG session / DISPLAY / VIEWPORT_LOG / VIEWPORT_SHELL_URL /
+ * GDK_BACKEND=wayland and optional inherited WAYLAND_SOCKET fd overlays built in
+ * the parent (never via global setenv).
  * Writes child pid to *out_pid. Returns 0 on success or -errno. */
 int32_t artery_sys_spawn_shell(
     const char *exec_path,
@@ -215,6 +214,11 @@ int32_t artery_sys_spawn_shell(
     const char *ipc_socket,
     const char *shell_url,
     const char *runtime_dir,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log,
     int32_t wayland_fd_src,
     int32_t *out_pid
 );
@@ -229,8 +233,19 @@ void artery_sys_eprint_raw(const char *msg, size_t len);
 /* Create a nonblocking CLOEXEC pipe pair (out_fds[0]=read, out_fds[1]=write). */
 int32_t artery_sys_pipe(int32_t *out_fds);
 
-/* Spawn `/bin/sh -c cmd` in the background (inherits env including WAYLAND_DISPLAY). */
-int32_t artery_sys_spawn_sh(const char *cmd, int32_t *out_pid);
+/* Spawn `/bin/sh -c cmd` in the background with explicit session env overlays
+ * built in the parent. Returns 0 on success or -errno. */
+int32_t artery_sys_spawn_sh(
+    const char *cmd,
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log,
+    int32_t *out_pid
+);
 
 /* Write all bytes to fd (handles EINTR/EAGAIN with short poll timeout). Returns 0 or -errno. */
 int32_t artery_sys_fd_write_all(int32_t fd, const uint8_t *buf, size_t len);
@@ -363,7 +378,20 @@ void artery_sys_draw_border_alpha(
 /* Scan XDG .desktop files matching filter (case-insensitive) into JSON array out_buf. */
 int32_t artery_sys_scan_desktop_apps(const char *filter, uint8_t *out_buf, size_t out_cap);
 
-/* Launch a .desktop app by its desktop file id (e.g. "firefox.desktop"). Returns 0 or -errno. */
+/* Launch a .desktop app by its desktop file id (e.g. "firefox.desktop") with
+ * explicit session env overlays built in the parent. Returns 0 or -errno. */
+int32_t artery_sys_launch_desktop_app_env(
+    const char *app_id,
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log
+);
+
+/* Compatibility wrapper launching with the inherited parent environ. */
 int32_t artery_sys_launch_desktop_app(const char *app_id);
 
 /* Fast C 32-bit BGRA framebuffer fill. */
@@ -384,6 +412,18 @@ int32_t artery_sys_status_async_wake_fd(void);
 /* Queue a non-blocking telemetry sample on the background status worker thread.
  * Returns 0 on success or -errno. Never blocks on /proc, statvfs, or wpctl. */
 int32_t artery_sys_status_async_request(void);
+
+/* Configure the explicit session env overlays used by status/volume helper
+ * child processes (wpctl). Values are copied into worker state under its mutex. */
+int32_t artery_sys_status_async_configure_env(
+    const char *wayland_display,
+    const char *ipc_socket,
+    const char *xdg_current_desktop,
+    const char *xdg_session_type,
+    int32_t display_set,
+    const char *display,
+    const char *viewport_log
+);
 
 /* Queue a non-blocking PipeWire volume/mute adjustment followed immediately by a fresh
  * telemetry sample on the serialized background status worker thread.
